@@ -5,17 +5,35 @@ import type { GraphCacheQueryPredicate } from "./sqlite-store.js";
 const LIST_FIELDS: Partial<Record<GraphCacheResourceKind, readonly string[]>> = {
   managedDevices: ["id", "deviceName", "operatingSystem", "osVersion", "complianceState", "lastSyncDateTime", "userPrincipalName", "managedDeviceOwnerType", "isEncrypted"],
   entraDevices: ["id", "displayName", "operatingSystem", "operatingSystemVersion", "trustType", "isManaged", "isCompliant", "approximateLastSignInDateTime"],
-  users: ["id", "displayName", "userPrincipalName", "accountEnabled", "userType"],
+  users: ["id", "displayName", "userPrincipalName", "accountEnabled", "userType", "signInActivity"],
   mobileApps: ["id", "displayName", "publisher", "@odata.type", "isAssigned", "assignmentIntents", "availableInCompanyPortal"],
 };
 
-/** A listed row with its identifying fields, or the compacted row for resources without a field list. */
-export function listedCacheRow(resource: GraphCacheResourceKind, row: unknown): unknown {
+/**
+ * A listed row with its identifying fields, or the compacted row for resources without a field list.
+ * For the model, request identifiers are left out; a table keeps them (forModel false).
+ */
+export function listedCacheRow(resource: GraphCacheResourceKind, row: unknown, forModel = true): unknown {
   const fields = LIST_FIELDS[resource];
-  if (!fields || !row || typeof row !== "object") return compactValue(row);
+  if (!fields || !row || typeof row !== "object") return forModel ? compactValue(row) : row;
   const record = row as Record<string, unknown>;
-  return Object.fromEntries(fields.filter((field) => Object.hasOwn(record, field)).map((field) => [field, record[field]]));
+  return Object.fromEntries(fields.filter((field) => Object.hasOwn(record, field)).map((field) => [field, forModel ? withoutNoiseKeys(record[field]) : record[field]]));
 }
+
+/** A value without request identifiers, otherwise unchanged (no truncation: listed rows also feed tables). */
+function withoutNoiseKeys(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(withoutNoiseKeys);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).filter(([key]) => !MODEL_NOISE_KEY.test(key)).map(([key, child]) => [key, withoutNoiseKeys(child)]));
+}
+
+/**
+ * Request and correlation identifiers (signInActivity's last*RequestId)
+ * never answer an admin question, and next to the dates they belong to a
+ * small model misread which value was which (it reported a guest with a
+ * dated sign-in as having none). They stay in the cache.
+ */
+const MODEL_NOISE_KEY = /RequestId$/;
 
 export const COUNT_CACHED_LIST_CAP = 50;
 export const CHAT_TABLE_ROW_CAP = 10_000;
@@ -104,7 +122,7 @@ export function chatCacheTable(
   rawRows: unknown[],
   partial = false,
 ): ChatDataTable | undefined {
-  const records = rawRows.map(row => listedCacheRow(resource, row) as Record<string, unknown>);
+  const records = rawRows.map(row => listedCacheRow(resource, row, false) as Record<string, unknown>);
   const columns = [...new Set(records.flatMap(row => Object.keys(row)))];
   if (columns.length > 64) return undefined;
   let bytes = Buffer.byteLength(JSON.stringify(columns));
@@ -140,7 +158,7 @@ export function compactValue(value: unknown, depth = 0): unknown {
     if (depth >= 4) return "[object truncated]";
     const out: Record<string, unknown> = {};
     for (const [key, child] of Object.entries(value)) {
-      if (key === "@odata.context") continue;
+      if (key === "@odata.context" || MODEL_NOISE_KEY.test(key)) continue;
       out[key] = compactValue(child, depth + 1);
       if (Object.keys(out).length >= 40) {
         out.__truncatedKeys = true;
