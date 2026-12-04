@@ -6,6 +6,9 @@ All notable changes to OpenAdminOS are recorded here. Format follows [Keep a Cha
 
 ### Added
 
+- Chat answers "which users or guests have not signed in for N days" from the users cache's `signInActivity`, lists users with no recorded sign-in separately, and says when the tenant's licence or consent does not allow it.
+- `OPENADMINOS_CHAT_DEBUG_LOG` writes every Chat tool-loop model call (prompt, reply schema, raw reply) and the loop's end reason to a local JSONL file for debugging.
+
 - Added a full-size BitLocker answer screenshot with tenant, user, and device identifiers redacted to the Intune portal blog post.
 
 - Added a blog post by Ugur Koc about moving from the Intune and Entra portals to asking questions in plain language.
@@ -22,6 +25,11 @@ All notable changes to OpenAdminOS are recorded here. Format follows [Keep a Cha
 
 ### Changed
 
+- Chat on local models: cache results carry exact per-value counts and their scope, sign-in error codes and Conditional Access status are explained in the schema, cached groups get `isMicrosoft365Group`, admin terms in a question are linked to their filters, timestamps cannot be grouped, and a rejected call is not retried unchanged (Qwen3.5-9B: 42/45 on the earlier eval, 49/50 after it grew to 50 stricter questions).
+- Chat on local models: a placeholder protocol example (models copied the concrete one), short value meanings next to listed values in the cache schema (`"Unified" (Microsoft 365 group)`, sign-in error codes), and a person's display name in a UPN filter resolved through the users cache.
+- Chat tool loop on local models: one system prompt per run with per-turn notes appended to the prompt, ordered fixed-to-volatile, so hybrid models such as Qwen3.5 on llama.cpp reuse their prompt cache between turns; MCP params schemas left to the query writer, compact observations without the UI trace, required `kind`/`sources` while classifying, order-insensitive repeat detection that also covers endpoint lookups and row-by-row paging, and cache reads that wait only for their own resource's refresh.
+- Chat tool-loop system prompt is smaller: cache schemas list paths, types and values without Graph property descriptions, leave out objects, OData annotations and object IDs, and tool parameters are one line each with the cache resource names listed once.
+- Tenant-data fence nonces are keyed HMACs instead of fresh random values, so Chat tool-loop prompts keep a stable prefix and local servers reuse their prompt cache (about 13 s saved per turn on a 9B model).
 - Clarified what Sophos Central Preview supports in Connections, Marketplace, and the service guide.
 
 - Nova plays on-device speech in shorter chunks, pronounces common Microsoft administration terms, and uses an installed system voice for non-English answers.
@@ -34,6 +42,8 @@ All notable changes to OpenAdminOS are recorded here. Format follows [Keep a Cha
 
 ### Fixed
 
+- Chat cache tools: tool calls whose parameters sit beside `tool` (with no `params`) now run with them, and a `params` that is not an object is refused; nested `where` objects read as field paths and a list value as `in`; filters that can only match nothing (a scalar against an object such as signIn `status`, text or numeric strings against a number field, a bare `*` with eq/neq/in, a field no cached row has, a tool parameter inside `where`) fail with the fix in the error; a filter that matched nothing returns the cached values as structured, tenant-indexed `cachedValues` or the `contains` match count; `select` drops filter aliases but reports unknown names; a guessed users sign-in field points at `signInActivity`, never at the 7-day `signIns` log.
+- Chat cache schema: each cache refresh stores the resource's queryable schema, the prompt lists it, and local models decode tool calls against it. Day windows (`withinLastDays`, `olderThanDays`) are computed by the app. On the new chat cache eval, the local openadmin-8b went from 7/24 to 20/24 on the dev questions.
 - Fixed server errors on the blog index and article pages caused by missing embedded images in the website deployment.
 
 - Keep Chat’s privacy footer on one line and show model destinations, tool hosts, and privacy details on demand.
