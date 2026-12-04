@@ -536,8 +536,8 @@ describe("agentic loop sources", () => {
       const fallback = await runAgenticChat(loopInput(store, scripted(['{"final":true,"answer":"From memory."}', '{"kind":"Docs?","final":true,"answer":"From memory."}'], prompts),
         learnContext(async () => ({ text: "", truncated: false })), { questionKind: "docs", classify: classify(false), ensureTenantData: async () => { refreshes += 1; } }));
       assert.equal(fallback.ok, true);
-      assert.match(prompts[0]!.system!, /kind is "docs" when the answer needs only public product knowledge and no fact about this tenant/);
-      assert.match(prompts[0]!.system!, /When unsure, choose "mixed"/);
+      assert.match(prompts[0]!.prompt, /kind is "docs" when the answer needs only public product knowledge and no fact about this tenant/);
+      assert.match(prompts[0]!.prompt, /When unsure, choose "mixed"/);
       assert.match(prompts[1]!.prompt, /That reply did not give the question kind/);
       assert.equal(prompts.length, 2, "one repair, then the keyword kind");
       assert.deepEqual(decided, ["docs:fallback"]);
@@ -568,10 +568,10 @@ describe("agentic loop sources", () => {
       }), { questionKind: "docs", requiredServerIds: ["microsoft-learn"] }));
       assert.equal(result.ok, true);
       if (!result.ok) return;
-      assert.match(prompts[0]!.system!, /Call Microsoft Learn before you answer/);
+      assert.match(prompts[0]!.prompt, /Call Microsoft Learn before you answer/);
       assert.match(prompts[1]!.prompt, /Call Microsoft Learn before answering/);
       assert.deepEqual(calls, ["Defender for Endpoint on macOS"]);
-      assert.match(prompts[2]!.prompt, /"cite": "\[1\]"/);
+      assert.match(prompts[2]!.prompt, /"cite": ?"\[1\]"/);
       assert.deepEqual(result.documentationSources?.map((source) => [source.citation, source.kind, source.url]), [[1, "mcp", "https://learn.microsoft.com/defender-endpoint/microsoft-defender-endpoint-mac"]]);
       assert.deepEqual(result.followUps, ["Check our Macs for the system extension profile"]);
       // The tenant name and observed values are rejected the same way as MCP queries.

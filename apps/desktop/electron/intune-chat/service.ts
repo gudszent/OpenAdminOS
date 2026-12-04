@@ -2001,11 +2001,11 @@ export class IntuneChatService {
             .replace(/\.\d{3}Z$/, "Z");
           query.$filter = `${request.windowField} ge ${since}`;
         }
-        const pageResult = await fetchGraphCachePages(
+        const fetchPages = (pageQuery: Record<string, string>) => fetchGraphCachePages(
           graph,
           {
             path: request.path,
-            query,
+            query: pageQuery,
             ...(Object.keys(headers).length > 0 ? { headers } : {}),
           },
           signal,
@@ -2016,6 +2016,18 @@ export class IntuneChatService {
             ? complete ? GRAPH_CACHE_LOG_ROW_LIMIT : GRAPH_CACHE_ROW_LIMIT
             : undefined,
         );
+        // Optional properties (signInActivity needs Entra ID P1 and AuditLog.Read.All) are asked for, and
+        // when Graph refuses the request for them, the refresh runs again without them; the cache schema
+        // then lacks them and Chat says what they need.
+        const optional = request.optionalSelect;
+        let refusedOptional: string[] = [];
+        const pageResult = await fetchPages(query).catch(async (error: unknown) => {
+          if (!optional || !request.select || !isGraphAccessRefusal(error)) throw error;
+          signal?.throwIfAborted();
+          log("warn", `GET ${request.path} refused ${optional.fields.join(", ")}; refreshing without ${optional.fields.length === 1 ? "it" : "them"}`, { error: error instanceof Error ? error.message : String(error) });
+          refusedOptional = optional.fields;
+          return fetchPages({ ...query, $select: request.select.filter((field) => !optional.fields.includes(field)).join(",") });
+        });
         signal?.throwIfAborted();
         const existing = store.getGraphCacheStatus(tenant.id, [definition])[0];
         // A log window moves with time, so an older complete window is
@@ -2044,6 +2056,7 @@ export class IntuneChatService {
             ? { tenantTotal: pageResult.totalCount }
             : {}),
           refreshedAt,
+          ...(optional ? { optionalSelect: { requested: optional.fields, refused: refusedOptional } } : {}),
         });
         slots[slot] = {
           resource,
@@ -2301,12 +2314,13 @@ export class IntuneChatService {
     // Refreshing Graph data first only delays that answer (measured at
     // tens of seconds live) and spends tenant reads on a reply that
     // cannot use them.
-    const refreshPlanned = once(async () => {
+    const refreshStaleOf = async (candidates: readonly GraphCacheResourceKind[]) => {
       if (input.refreshIfStale !== false && !planned.hasWriteIntent) {
         const before = store.getGraphCacheStatus(tenant.id, [...GRAPH_CACHE_RESOURCES]);
-        const staleResources = planned.resources.filter((resource) => {
+        const staleResources = candidates.filter((resource) => {
           const status = before.find((entry) => entry.resource === resource);
           if (!status?.refreshedAt || status.lastError || (status.pageLimitReached && !isGraphCacheLogResource(resource)) || (status.tenantTotal !== undefined && status.rows < status.tenantTotal)) return true;
+          if (missesOptionalSelect(store, tenant.id, resource)) return true;
           return (
             Date.now() - new Date(status.refreshedAt).getTime() >
             resourceStalenessMs(resource)
@@ -2314,27 +2328,29 @@ export class IntuneChatService {
         });
         if (staleResources.length > 0) {
           const refreshStep = this.refreshStep(steps, staleResources);
-          refreshResult = await this.refreshGraphCache({
+          const result = await this.refreshGraphCache({
             tenantId: tenant.id,
             resources: staleResources,
           }).catch(refreshStep.fail);
-          refreshStep.finish(refreshResult);
+          refreshResult = mergeRefreshResults(refreshResult, result);
+          refreshStep.finish(result);
           store.insertToolCall({
             id: `tool_${randomUUID()}`,
             conversationId: conversation.id,
             messageId: userMessage.id,
             type: "graph-cache-refresh",
-            status: refreshResult.resources.some((resource) => resource.ok)
+            status: result.resources.some((resource) => resource.ok)
               ? "completed"
               : "failed",
             createdAt: now,
-            completedAt: refreshResult.finishedAt,
+            completedAt: result.finishedAt,
             input: { resources: staleResources },
-            output: refreshResult,
+            output: result,
           });
         }
       }
-    });
+    };
+    const refreshPlanned = once(() => refreshStaleOf(planned.resources));
     if (!lazyRefresh && !roadmapQuestion) await refreshPlanned();
 
     const answerGeneratedAt = new Date().toISOString();
@@ -2374,6 +2390,10 @@ export class IntuneChatService {
       await refreshPlanned().catch(() => undefined);
       lazyPack = readPack();
     });
+    const ensureTenantData = tenantDataLoader(loadTenantData, async (resource) => {
+      if (accessBlock.deferred) throw new TenantAccessBlockedError(accessBlock.deferred);
+      await refreshStaleOf([resource]).catch(() => undefined);
+    }, planned.resources);
     const prepareDeterministic = async () => {
       if (!lazyRefresh) return;
       answerPlan.settleKind();
@@ -2525,7 +2545,7 @@ export class IntuneChatService {
               ...(indexLater ? { documentationFallback: (reason?: string) => this.searchDocsIndex(modelQuestion, steps, reason) } : {}),
               questionKind: answerPlan.sources.kind,
               requiredServerIds: answerPlan.sources.requiredServerIds,
-              ...(lazyRefresh ? modelClassification(veto, answerPlan.kind, loadTenantData) : noTenant ? noTenantUpgrade(answerPlan.kind, loadTenantData) : {}),
+              ...(lazyRefresh ? modelClassification(veto, answerPlan.kind, ensureTenantData) : noTenant ? noTenantUpgrade(answerPlan.kind, ensureTenantData) : {}),
               tenant,
               ...(noTenant ? { noTenant: true } : {}),
               providerId,
@@ -3028,12 +3048,13 @@ export class IntuneChatService {
 
     // Same short-circuit as the non-streaming path: the write block
     // answers without tenant data, so no refresh runs first.
-    const refreshPlanned = once(async () => {
+    const refreshStaleOf = async (candidates: readonly GraphCacheResourceKind[]) => {
       if (input.refreshIfStale !== false && !planned.hasWriteIntent) {
         const before = store.getGraphCacheStatus(tenant.id, [...GRAPH_CACHE_RESOURCES]);
-        const staleResources = planned.resources.filter((resource) => {
+        const staleResources = candidates.filter((resource) => {
           const status = before.find((entry) => entry.resource === resource);
           if (!status?.refreshedAt || status.lastError || (status.pageLimitReached && !isGraphCacheLogResource(resource)) || (status.tenantTotal !== undefined && status.rows < status.tenantTotal)) return true;
+          if (missesOptionalSelect(store, tenant.id, resource)) return true;
           return (
             Date.now() - new Date(status.refreshedAt).getTime() >
             resourceStalenessMs(resource)
@@ -3046,7 +3067,7 @@ export class IntuneChatService {
             stage: "refreshing-cache",
           });
           const refreshStep = this.refreshStep(steps, staleResources);
-          refreshResult = await this.refreshGraphCacheInternal(
+          const result = await this.refreshGraphCacheInternal(
             {
               tenantId: tenant.id,
               resources: staleResources,
@@ -3078,19 +3099,20 @@ export class IntuneChatService {
             // away. The signal now reaches the requests themselves.
             options.signal,
           ).catch(refreshStep.fail);
-          refreshStep.finish(refreshResult);
+          refreshResult = mergeRefreshResults(refreshResult, result);
+          refreshStep.finish(result);
           store.insertToolCall({
             id: `tool_${randomUUID()}`,
             conversationId: conversation.id,
             messageId: userMessage.id,
             type: "graph-cache-refresh",
-            status: refreshResult.resources.some((resource) => resource.ok)
+            status: result.resources.some((resource) => resource.ok)
               ? "completed"
               : "failed",
             createdAt: now,
-            completedAt: refreshResult.finishedAt,
+            completedAt: result.finishedAt,
             input: { resources: staleResources },
-            output: refreshResult,
+            output: result,
           });
           sendProgress({
             message: "Building answer context from local cache.",
@@ -3110,7 +3132,8 @@ export class IntuneChatService {
           });
         }
       }
-    });
+    };
+    const refreshPlanned = once(() => refreshStaleOf(planned.resources));
     if (!lazyRefresh && !roadmapQuestion) {
       // Stop during the refresh ends in the designed cancelled answer below, as on the lazy path,
       // never as an abort error out of the send.
@@ -3174,6 +3197,12 @@ export class IntuneChatService {
       });
       lazyPack = readPack();
     });
+    const ensureTenantData = tenantDataLoader(loadTenantData, async (resource) => {
+      if (accessBlock.deferred) throw new TenantAccessBlockedError(accessBlock.deferred);
+      await refreshStaleOf([resource]).catch((error: unknown) => {
+        if (isCancelled()) throw error;
+      });
+    }, planned.resources);
     /** Before a deterministic answer in a tool-loop run, the kind is settled and a tenant or mixed question reads the tenant. */
     const prepareDeterministic = async () => {
       if (!lazyRefresh) return;
@@ -3426,7 +3455,7 @@ export class IntuneChatService {
               documentation,
               ...(indexLater ? { documentationFallback: (reason?: string) => this.searchDocsIndex(modelQuestion, steps, reason) } : {}),
               ...(answerPlan ? { questionKind: answerPlan.sources.kind, requiredServerIds: answerPlan.sources.requiredServerIds } : {}),
-              ...(answerPlan && lazyRefresh ? modelClassification(veto, answerPlan.kind, loadTenantData) : answerPlan && noTenant ? noTenantUpgrade(answerPlan.kind, loadTenantData) : {}),
+              ...(answerPlan && lazyRefresh ? modelClassification(veto, answerPlan.kind, ensureTenantData) : answerPlan && noTenant ? noTenantUpgrade(answerPlan.kind, ensureTenantData) : {}),
               tenant,
               ...(noTenant ? { noTenant: true } : {}),
               providerId,
@@ -4535,6 +4564,54 @@ function once(run: () => Promise<void>): () => Promise<void> {
   return () => (pending ??= run());
 }
 
+/**
+ * A snapshot whose refresh never asked for the resource's optional
+ * properties (written before they were added) is refreshed once. One that
+ * asked and was refused is not: the refusal is recorded with it.
+ */
+function missesOptionalSelect(store: IntelligenceSqliteStore, tenantId: string, resource: GraphCacheResourceKind): boolean {
+  const optional = pathForResource(resource).optionalSelect;
+  if (!optional) return false;
+  const requested = store.graphCacheOptionalSelect(tenantId, resource)?.requested ?? [];
+  return optional.fields.some((field) => !requested.includes(field));
+}
+
+/**
+ * Graph refused the request with 403 (typed by the Graph adapter): a
+ * missing licence or permission for an optional property. Only then is the
+ * refresh repeated without the optional properties; a 401, a timeout or a
+ * server error is never retried that way.
+ */
+function isGraphAccessRefusal(error: unknown): boolean {
+  return error instanceof Error && error.name === "GraphAccessDeniedError";
+}
+
+/** One answer's refreshes, in order: the planned set and any single resources a tool read refreshed. */
+function mergeRefreshResults(previous: GraphCacheRefreshResult | undefined, next: GraphCacheRefreshResult): GraphCacheRefreshResult {
+  return previous ? { ...next, startedAt: previous.startedAt, resources: [...previous.resources, ...next.resources] } : next;
+}
+
+/**
+ * Tenant data for the tool loop: the planned set once, or one resource
+ * once when a cache read names it. A resource the planned refresh already
+ * covers waits for that refresh instead of starting its own.
+ */
+function tenantDataLoader(
+  loadTenantData: () => Promise<void>,
+  refreshOne: (resource: GraphCacheResourceKind) => Promise<void>,
+  plannedResources: readonly GraphCacheResourceKind[],
+): (resource?: GraphCacheResourceKind) => Promise<void> {
+  let planned: Promise<void> | undefined;
+  const single = new Map<GraphCacheResourceKind, Promise<void>>();
+  return (resource) => {
+    // The planned refresh covers only the planned resources; any other one a tool reads is refreshed on its own.
+    if (!resource || (planned && plannedResources.includes(resource))) return (planned ??= loadTenantData());
+    let pending = single.get(resource);
+    if (!pending) single.set(resource, (pending = refreshOne(resource)));
+    return pending;
+  };
+}
+
 function refreshedResourceSet(result: GraphCacheRefreshResult | undefined): Set<GraphCacheResourceKind> {
   return new Set(result?.resources.filter((resource) => resource.ok).map((resource) => resource.resource) ?? []);
 }
@@ -4562,7 +4639,7 @@ function indexWaits(sources: ChatSourcePlan, modelClassifies: boolean): boolean 
 function modelClassification(
   veto: string | undefined,
   kind: QuestionKindTracker,
-  loadTenantData: () => Promise<void>,
+  loadTenantData: NonNullable<RunAgenticChatInput["ensureTenantData"]>,
 ): Pick<RunAgenticChatInput, "classify" | "onUpgrade" | "ensureTenantData"> {
   return {
     classify: { tenantReference: Boolean(veto), onKind: (decided, reason, declared) => kind.resolve(decided, reason, declared) },
@@ -4577,7 +4654,7 @@ function modelClassification(
  */
 function noTenantUpgrade(
   kind: QuestionKindTracker,
-  loadTenantData: () => Promise<void>,
+  loadTenantData: NonNullable<RunAgenticChatInput["ensureTenantData"]>,
 ): Pick<RunAgenticChatInput, "onUpgrade" | "ensureTenantData"> {
   return { onUpgrade: () => { kind.upgrade(); }, ensureTenantData: loadTenantData };
 }

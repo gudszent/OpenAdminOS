@@ -14,6 +14,7 @@ import {
 
 import { executeIntuneChatTool, type IntuneChatToolContext } from "./tools.js";
 import { IntelligenceSqliteStore } from "./sqlite-store.js";
+import { collectTenantValues, TenantValueIndex } from "./tenant-values.js";
 
 describe("resolve_intune_access", () => {
   it("uses the current tenant role cache and returns a deterministic action result with optional coverage gaps", async () => {
@@ -212,6 +213,223 @@ describe("Intune Chat read-only tools", () => {
         where: { lastSyncDateTime: { approx: "2026-05-20" } },
       });
       assert.match(wrongOp.trace.error ?? "", /Unsupported query_cache operator: approx/);
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("query_cache reads nested where objects as paths and drops alias projections", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "openadminos-chat-tools-"));
+    const store = seededStore(dir, 0);
+    try {
+      store.replaceGraphResources({
+        tenantId: "tenant-1", resource: "signIns", label: "Sign-in logs",
+        scopeSet: ["AuditLog.Read.All"], refreshedAt: new Date().toISOString(),
+        rows: [
+          { id: "s1", userPrincipalName: "a@example.invalid", createdDateTime: new Date().toISOString(), deviceDetail: { isManaged: true } },
+          { id: "s2", userPrincipalName: "b@example.invalid", createdDateTime: new Date().toISOString(), deviceDetail: { isManaged: false } },
+        ],
+      });
+      const ctx = toolContext(store);
+
+      const nested = await executeIntuneChatTool(ctx, "query_cache", {
+        resource: "signIns", where: { deviceDetail: { isManaged: true } },
+      });
+      assert.equal(nested.trace.error, undefined);
+      assert.equal((nested.result as { totalCount: number }).totalCount, 1);
+
+      const wrongKey = await executeIntuneChatTool(ctx, "query_cache", {
+        resource: "signIns", where: { deviceDetail: { deviceManaged: true } },
+      });
+      assert.match(wrongKey.trace.error ?? "", /deviceDetail\.deviceManaged\. deviceDetail has: isManaged/);
+
+      const aliasSelect = await executeIntuneChatTool(ctx, "query_cache", {
+        resource: "signIns", select: ["graphId", "searchText", "userPrincipalName"],
+      });
+      assert.equal(aliasSelect.trace.error, undefined);
+      const row = (aliasSelect.result as { rows: Array<{ row: Record<string, unknown> }> }).rows[0]!.row;
+      assert.ok("userPrincipalName" in row);
+      assert.ok(!("searchText" in row));
+      assert.ok(!("id" in row));
+
+      const onlyAliases = await executeIntuneChatTool(ctx, "query_cache", { resource: "signIns", select: ["graphId"] });
+      assert.match(onlyAliases.trace.error ?? "", /select named only filter aliases, which cannot be projected\. Projectable fields: .*userPrincipalName/);
+
+      // A typo is reported, never silently dropped, and no id is added unasked.
+      const typo = await executeIntuneChatTool(ctx, "query_cache", { resource: "signIns", select: ["userPrincipalName", "userPrincipalNmae"] });
+      assert.match(typo.trace.error ?? "", /select names unknown fields: userPrincipalNmae/);
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("cache filters reject comparisons that can only match nothing, with a fix in the error", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "openadminos-chat-tools-"));
+    const store = seededStore(dir, 0);
+    try {
+      // Shapes follow the Graph signIn resource: status is signInStatus, deviceDetail is deviceDetail.
+      const signIn = (id: string, upn: string, errorCode: number, os: string, riskState: string) => ({
+        id, userPrincipalName: upn, createdDateTime: new Date().toISOString(), riskState,
+        status: { errorCode, failureReason: errorCode ? "Invalid username or password." : "Other." },
+        deviceDetail: { operatingSystem: os, isManaged: os === "Windows 10" },
+      });
+      store.replaceGraphResources({
+        tenantId: "tenant-1", resource: "signIns", label: "Sign-in logs",
+        scopeSet: ["AuditLog.Read.All"], refreshedAt: new Date().toISOString(),
+        rows: [
+          signIn("s1", "anna@contoso.example", 0, "Windows 10", "none"),
+          signIn("s2", "bela@contoso.example", 50126, "Ios 17", "atRisk"),
+        ],
+      });
+      const ctx = toolContext(store);
+      const error = async (params: Record<string, unknown>, tool: "query_cache" | "count_cached" = "count_cached") =>
+        (await executeIntuneChatTool(ctx, tool, { resource: "signIns", ...params })).trace.error ?? "";
+
+      assert.match(await error({ where: { status: "success" } }), /status is an object, not a single value\. Filter one of its fields instead: status\.errorCode, status\.failureReason/);
+      assert.match(await error({ where: { userPrincipalName: "*" } }), /userPrincipalName: \* is not a wildcard here/);
+      assert.match(await error({ where: { status: { errorCode: "AccessDenied" } } }), /status\.errorCode is a number field/);
+      // A numeric string would be compared as text by SQLite ("0" never equals 0).
+      assert.match(await error({ where: { status: { errorCode: "0" } } }), /status\.errorCode is a number field/);
+      assert.match(await error({ where: { status: { errorCode: { lt: "0" } } } }), /status\.errorCode is a number field/);
+      assert.match(await error({ groupBy: ["operatingSystem"] }), /It exists nested as deviceDetail\.operatingSystem/);
+      assert.match(await error({ where: { riskLevelAggregated: "high" } }), /No cached signIns row has a value for riskLevelAggregated/);
+      // A tool parameter written inside where is an error that says where it goes, never a silent rewrite.
+      assert.match(await error({ where: { riskState: "none", groupBy: ["riskState"] } }), /groupBy is a tool parameter, not a signIns field\. Put it next to where/);
+      // Text equality ignores a trailing period.
+      assert.equal(((await executeIntuneChatTool(ctx, "count_cached", { resource: "signIns", where: { "status.failureReason": "Invalid username or password" } })).result as { totalCount: number }).totalCount, 1);
+      // Text equality ignores case.
+      assert.equal(((await executeIntuneChatTool(ctx, "count_cached", { resource: "signIns", where: { riskState: "ATRISK" } })).result as { totalCount: number }).totalCount, 1);
+      // A field both filtered to one value and grouped gives one group: the count over every value of it comes along.
+      const pinned = (await executeIntuneChatTool(ctx, "count_cached", { resource: "signIns", where: { riskState: "none" }, groupBy: ["riskState"] })).result as { totalCount: number; groups: unknown; comparison?: unknown; comparisonNote?: string };
+      assert.equal(pinned.totalCount, 1);
+      assert.deepEqual(pinned.groups, { riskState: { none: 1 } });
+      assert.deepEqual(pinned.comparison, { riskState: { atRisk: 1, none: 1 } });
+      assert.match(pinned.comparisonNote ?? "", /riskState is filtered to one value/);
+      assert.equal(((await executeIntuneChatTool(ctx, "count_cached", { resource: "signIns", where: { riskState: { neq: "none" } }, groupBy: ["riskState"] })).result as { comparison?: unknown }).comparison, undefined);
+      // A row-list parameter on count_cached is refused with the supported ones, never ignored.
+      assert.match(await error({ where: { riskState: "none" }, select: ["id"] }), /Unsupported count_cached parameters: select/);
+
+      const inList = await executeIntuneChatTool(ctx, "count_cached", { resource: "signIns", where: { status: { errorCode: [50126, 50053] } } });
+      assert.equal(inList.trace.error, undefined);
+      assert.equal((inList.result as { totalCount: number }).totalCount, 1);
+
+      const wrongEnum = await executeIntuneChatTool(ctx, "count_cached", { resource: "signIns", where: { riskState: "compliant" } });
+      const enumResult = wrongEnum.result as { note: string; cachedValues: unknown };
+      // Values stay structured, keyed by the field name, for tenant-value indexing; never in the note text.
+      assert.deepEqual(enumResult.cachedValues, [{ field: "riskState", riskState: ["atRisk", "none"] }]);
+      assert.match(enumResult.note, /riskState matched nothing; its cached values are listed in cachedValues\./);
+      assert.doesNotMatch(enumResult.note, /atRisk/);
+
+      // Part of a cached value ("ios" in "Ios 17"): the contains variant is counted in the same result.
+      const partOf = await executeIntuneChatTool(ctx, "count_cached", { resource: "signIns", where: { "deviceDetail.operatingSystem": "ios" } });
+      assert.match((partOf.result as { note: string }).note, /Some contain that text: with \{"contains":"ios"\} instead, 1 cached row matches\./);
+
+      // A miss caused by another filter gives no value advice for a field that does match.
+      const otherMiss = await executeIntuneChatTool(ctx, "count_cached", { resource: "signIns", where: { riskState: "none", userPrincipalName: "nobody@contoso.example" } });
+      assert.deepEqual((otherMiss.result as { cachedValues?: Array<{ field: string }> }).cachedValues?.map(entry => entry.field), ["userPrincipalName"]);
+
+      // A value asked of the wrong field: the field that holds it is named and the same query counted there, without the value in the note.
+      const wrongField = await executeIntuneChatTool(ctx, "count_cached", { resource: "signIns", where: { riskState: "windows 10", "status.errorCode": 0 } });
+      const wrongFieldNote = (wrongField.result as { note: string }).note;
+      assert.match(wrongFieldNote, /riskState matched nothing, but deviceDetail\.operatingSystem holds that value: with the filter on deviceDetail\.operatingSystem instead, 1 cached row matches\./);
+      assert.doesNotMatch(wrongFieldNote, /windows 10/i);
+
+      // contains keeps * as a literal character.
+      assert.equal(await error({ where: { userPrincipalName: { contains: "*" } } }), "");
+
+      const missingNull = await executeIntuneChatTool(ctx, "count_cached", { resource: "signIns", where: { riskLevelAggregated: null } });
+      assert.equal((missingNull.result as { totalCount: number }).totalCount, 2);
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("cached values in a miss hint are indexed as tenant values", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "openadminos-chat-tools-"));
+    const store = seededStore(dir, 3);
+    try {
+      const result = await executeIntuneChatTool(toolContext(store), "query_cache", { resource: "managedDevices", where: { displayName: "Nope" } });
+      const index = new TenantValueIndex();
+      collectTenantValues(result.result, index);
+      assert.equal(index.matches("look up WIN-01 online"), true);
+      assert.doesNotMatch((result.result as { note: string }).note, /WIN-01/);
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a field that is an object only in some rows still matches its scalar rows", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "openadminos-chat-tools-"));
+    const store = seededStore(dir, 0);
+    try {
+      store.replaceGraphResources({
+        tenantId: "tenant-1", resource: "signIns", label: "Sign-in logs",
+        scopeSet: ["AuditLog.Read.All"], refreshedAt: new Date().toISOString(),
+        rows: [
+          { id: "s1", userPrincipalName: "a@example.invalid", createdDateTime: new Date().toISOString(), status: "success" },
+          { id: "s2", userPrincipalName: "b@example.invalid", createdDateTime: new Date().toISOString(), status: { errorCode: 0 } },
+        ],
+      });
+      const result = await executeIntuneChatTool(toolContext(store), "count_cached", { resource: "signIns", where: { status: "success" } });
+      assert.equal(result.trace.error, undefined);
+      assert.equal((result.result as { totalCount: number }).totalCount, 1);
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves day windows from the host clock and reads comparisons written into a value", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "openadminos-chat-tools-"));
+    const store = seededStore(dir, 0);
+    try {
+      const day = 86_400_000;
+      store.replaceGraphResources({
+        tenantId: "tenant-1", resource: "managedDevices", label: "Intune managed devices", scopeSet: ["DeviceManagementManagedDevices.Read.All"],
+        refreshedAt: new Date().toISOString(),
+        rows: [3, 20, 45, 90].map((days, i) => ({ id: `d${i}`, deviceName: `D-${i}`, lastSyncDateTime: new Date(Date.now() - days * day).toISOString() })),
+      });
+      const ctx = toolContext(store);
+      const total = async (where: Record<string, unknown>) => {
+        const result = await executeIntuneChatTool(ctx, "count_cached", { resource: "managedDevices", where });
+        assert.equal(result.trace.error, undefined, JSON.stringify(where));
+        return (result.result as { totalCount: number }).totalCount;
+      };
+      assert.equal(await total({ lastSyncDateTime: { olderThanDays: 30 } }), 2);
+      assert.equal(await total({ lastSyncDateTime: { withinLastDays: 30 } }), 2);
+      assert.equal(await total({ lastSyncDateTime: `>=${new Date(Date.now() - 50 * day).toISOString()}` }), 3);
+      const bad = await executeIntuneChatTool(ctx, "count_cached", { resource: "managedDevices", where: { lastSyncDateTime: { olderThanDays: "a month" } } });
+      assert.match(bad.trace.error ?? "", /olderThanDays needs a number of days/);
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("an exact text filter that misses says when contains would match", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "openadminos-chat-tools-"));
+    const store = seededStore(dir, 12);
+    try {
+      const result = await executeIntuneChatTool(toolContext(store), "query_cache", { resource: "managedDevices", where: { deviceName: "WIN-0" } });
+      assert.match((result.result as { note: string }).note, /10 cached rows contain that text in deviceName; eq matches whole values only, so use contains\./);
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("query_cache points users sign-in fields at signInActivity, not the 7-day sign-in log", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "openadminos-chat-tools-"));
+    const store = seededStore(dir, 1);
+    try {
+      const result = await executeIntuneChatTool(toolContext(store), "query_cache", {
+        resource: "users", where: { lastSignInDateTime: { lt: "2026-01-01" } },
+      });
+      assert.match(result.trace.error ?? "", /Unsupported users field: lastSignInDateTime\. Last sign-in times are under signInActivity, for example signInActivity\.lastSuccessfulSignInDateTime\. The signIns resource holds only the last 7 days/);
     } finally {
       store.close();
       await rm(dir, { recursive: true, force: true });
@@ -824,7 +1042,7 @@ describe("Intune Chat read-only tools", () => {
       const invalid = await executeIntuneChatTool(ctx, "query_drift", {
         resource: "managedDevices",
       });
-      assert.match(invalid.trace.error ?? "", /drift-tracked resource/);
+      assert.match(invalid.trace.error ?? "", /managedDevices has no change history; query_drift covers configuration resources only, so changes to managedDevices over time cannot be shown\. For managedDevices created in a period, use count_cached on managedDevices with \{"enrolledDateTime"/);
     } finally {
       store.close();
       await rm(dir, { recursive: true, force: true });
@@ -1278,4 +1496,121 @@ describe("count_cached", () => {
       assert.equal(uncached.trace.resultSummary, "nothing is cached for this resource yet");
     } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
   });
+});
+
+describe("guest sign-in activity", () => {
+  const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+  const users = (withActivity: boolean) => [
+    { id: "g1", displayName: "Old Guest", userPrincipalName: "old_example.com#EXT#@contoso.example", userType: "Guest", ...(withActivity ? { signInActivity: { lastSuccessfulSignInDateTime: daysAgo(200), lastSignInDateTime: daysAgo(200) } } : {}) },
+    { id: "g2", displayName: "Recent Guest", userPrincipalName: "new_example.com#EXT#@contoso.example", userType: "Guest", ...(withActivity ? { signInActivity: { lastSuccessfulSignInDateTime: daysAgo(3), lastSignInDateTime: daysAgo(3) } } : {}) },
+    { id: "g3", displayName: "Never Guest", userPrincipalName: "never_example.com#EXT#@contoso.example", userType: "Guest", ...(withActivity ? { signInActivity: null } : {}) },
+    { id: "m1", displayName: "Old Member", userPrincipalName: "member@contoso.example", userType: "Member", ...(withActivity ? { signInActivity: { lastSuccessfulSignInDateTime: daysAgo(300) } } : {}) },
+  ];
+  const cacheUsers = (store: IntelligenceSqliteStore, withActivity: boolean, refused = !withActivity) => store.replaceGraphResources({
+    tenantId: "tenant-1", resource: "users", label: "Users", scopeSet: ["User.Read.All"], refreshedAt: new Date().toISOString(), rows: users(withActivity),
+    optionalSelect: { requested: ["signInActivity"], refused: refused ? ["signInActivity"] : [] },
+  });
+  const inactiveGuests = { resource: "users", where: { userType: "Guest", "signInActivity.lastSuccessfulSignInDateTime": { olderThanDays: 90 } }, list: true };
+
+  it("counts guests inactive for 90 days and reports guests with no sign-in date separately", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "openadminos-chat-guests-"));
+    const store = seededStore(dir, 1);
+    try {
+      cacheUsers(store, true);
+      const result = await executeIntuneChatTool(toolContext(store), "count_cached", inactiveGuests);
+      assert.equal(result.trace.error, undefined);
+      const counted = result.result as { totalCount: number; rows: Array<{ displayName?: string }>; missingValues: Array<{ field: string; rows: number }>; note: string };
+      assert.equal(counted.totalCount, 1);
+      assert.deepEqual(counted.rows.map(row => row.displayName), ["Old Guest"]);
+      assert.deepEqual(counted.missingValues, [{ field: "signInActivity.lastSuccessfulSignInDateTime", rows: 1, names: ["Never Guest"] }]);
+      assert.match(counted.note, /1 row matching the other filters has no signInActivity\.lastSuccessfulSignInDateTime value and is not in totalCount \(no recorded sign-in/);
+      const never = await executeIntuneChatTool(toolContext(store), "count_cached", { resource: "users", where: { userType: "Guest", "signInActivity.lastSuccessfulSignInDateTime": null }, list: true });
+      assert.deepEqual((never.result as { rows: Array<{ displayName?: string }> }).rows.map(row => row.displayName), ["Never Guest"]);
+    } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+  });
+
+  it("says what sign-in activity needs when Graph did not return it, and never points to the 7-day log", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "openadminos-chat-guests-missing-"));
+    const store = seededStore(dir, 1);
+    try {
+      cacheUsers(store, false);
+      const result = await executeIntuneChatTool(toolContext(store), "count_cached", inactiveGuests);
+      assert.match(result.trace.error ?? "", /signInActivity is not in the users cache: Graph refused it for this tenant\. It needs Microsoft Entra ID P1 or P2 and the AuditLog\.Read\.All permission/);
+      const guessed = await executeIntuneChatTool(toolContext(store), "count_cached", { resource: "users", where: { lastSignIn: { olderThanDays: 90 } } });
+      assert.match(guessed.trace.error ?? "", /signInActivity is not in the users cache|Last sign-in times are under signInActivity/);
+      assert.doesNotMatch(guessed.trace.error ?? "", /query the signIns resource/);
+      // A snapshot that was never asked for the property says nothing about a refusal.
+      cacheUsers(store, false, false);
+      const unasked = await executeIntuneChatTool(toolContext(store), "count_cached", inactiveGuests);
+      assert.doesNotMatch(unasked.trace.error ?? "", /refused/);
+    } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+  });
+
+  it("reports missing dates only for upper bounds, and keeps them for a range on the same field", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "openadminos-chat-guests-range-"));
+    const store = seededStore(dir, 1);
+    try {
+      cacheUsers(store, true);
+      const field = "signInActivity.lastSuccessfulSignInDateTime";
+      const recent = await executeIntuneChatTool(toolContext(store), "count_cached", { resource: "users", where: { userType: "Guest", [field]: { withinLastDays: 30 } } });
+      assert.equal((recent.result as { missingValues?: unknown }).missingValues, undefined);
+      const range = await executeIntuneChatTool(toolContext(store), "count_cached", { resource: "users", where: { userType: "Guest" }, filters: [{ field, op: "gte", value: "2000-01-01" }, { field, op: "lt", value: new Date(Date.now() - 90 * 86_400_000).toISOString() }] });
+      assert.deepEqual((range.result as { missingValues?: unknown }).missingValues, [{ field, rows: 1, names: ["Never Guest"] }]);
+    } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe("display name in a user principal name filter", () => {
+  it("returns the users' principal names as structured data, never in the note", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "openadminos-chat-resolve-"));
+    const store = seededStore(dir, 1);
+    try {
+      store.replaceGraphResources({
+        tenantId: "tenant-1", resource: "users", label: "Users", scopeSet: ["User.Read.All"], refreshedAt: new Date().toISOString(),
+        rows: [{ id: "u1", displayName: "Eva Horvath", userPrincipalName: "eva.horvath@contoso.example", userType: "Member" }],
+      });
+      const result = await executeIntuneChatTool(toolContext(store), "count_cached", { resource: "managedDevices", where: { userPrincipalName: { contains: "Eva Horvath" } } });
+      const counted = result.result as { totalCount: number; resolvedNames?: unknown; note: string };
+      assert.equal(counted.totalCount, 0);
+      assert.deepEqual(counted.resolvedNames, [{ displayName: "Eva Horvath", userPrincipalNames: ["eva.horvath@contoso.example"] }]);
+      assert.doesNotMatch(counted.note, /eva\.horvath@contoso\.example/);
+      // The count under the resolved names is in the same result (no seeded device belongs to her).
+      assert.match(counted.note, /With their principal names in userPrincipalName instead, 0 cached rows match\./);
+    } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+  });
+});
+
+it("adds isMicrosoft365Group to cached groups so the condition is one filter", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "openadminos-chat-m365-"));
+  const store = seededStore(dir, 1);
+  try {
+    store.replaceGraphResources({
+      tenantId: "tenant-1", resource: "groups", label: "Groups", scopeSet: ["GroupMember.Read.All"], refreshedAt: new Date().toISOString(),
+      rows: [
+        { id: "g1", displayName: "Team", groupTypes: ["Unified"], securityEnabled: false },
+        { id: "g2", displayName: "Admins", groupTypes: [], securityEnabled: true },
+        { id: "g3", displayName: "Dynamic team", groupTypes: ["Unified", "DynamicMembership"], securityEnabled: true },
+      ],
+    });
+    const both = await executeIntuneChatTool(toolContext(store), "count_cached", { resource: "groups", where: { isMicrosoft365Group: true, securityEnabled: true } });
+    assert.equal((both.result as { totalCount: number }).totalCount, 1);
+    // Groups cached before the field existed get it when the store opens, without a refresh.
+    (store as unknown as { db: { exec(sql: string): void } }).db.exec("UPDATE graph_resources SET raw_json = json_remove(raw_json, '$.isMicrosoft365Group'); DELETE FROM graph_cache_schemas;");
+    store.close();
+    const reopened = new IntelligenceSqliteStore(join(dir, "openadminos.db"));
+    try {
+      const again = await executeIntuneChatTool(toolContext(reopened), "count_cached", { resource: "groups", where: { isMicrosoft365Group: true } });
+      assert.equal((again.result as { totalCount: number }).totalCount, 2);
+      assert.ok(reopened.graphCacheSchema("tenant-1", "groups")?.fields.some(field => field.path === "isMicrosoft365Group"));
+    } finally { reopened.close(); }
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+it("refuses grouping by a timestamp and points at a day-window filter", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "openadminos-chat-group-date-"));
+  const store = seededStore(dir, 3);
+  try {
+    const result = await executeIntuneChatTool(toolContext(store), "count_cached", { resource: "managedDevices", groupBy: ["lastSyncDateTime"] });
+    assert.match(result.trace.error ?? "", /groupBy lastSyncDateTime counts each timestamp separately\. For a period, filter it instead/);
+  } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
 });
