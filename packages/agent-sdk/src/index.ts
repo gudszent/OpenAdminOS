@@ -4811,6 +4811,13 @@ export interface LlmOptions {
   enforceContextWindow?: boolean;
   /** Host check before an Ollama adapter resends a request internally. */
   beforeOllamaResend?: () => Promise<void>;
+  /**
+   * JSON Schema the reply must match. Providers with constrained decoding
+   * (Ollama `format`, OpenAI-compatible `response_format`) enforce it;
+   * the others ignore it, so callers still validate the reply.
+   */
+  // TODO(ugur): confirm the public name of this LlmOptions field.
+  responseSchema?: Record<string, unknown>;
 }
 
 export interface LlmTokenUsage {

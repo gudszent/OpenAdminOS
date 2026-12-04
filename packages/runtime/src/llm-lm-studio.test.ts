@@ -69,6 +69,18 @@ describe("probeLmStudioLlm reads an unexpected list as a failed check", () => {
 });
 
 describe("createLmStudioLlm", () => {
+  it("sends a response schema as json_schema response_format", async () => {
+    let capturedBody: Record<string, unknown> | undefined;
+    await withFetch(async (_input, init) => {
+      capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return jsonResponse({ model: "local-model-a", choices: [{ message: { content: "{}" } }] });
+    }, async () => {
+      const schema = { type: "object", properties: { final: { const: true } } };
+      await createLmStudioLlm({ defaultModel: "local-model-a" }).complete({ prompt: "p", responseSchema: schema });
+      assert.deepEqual(capturedBody?.response_format, { type: "json_schema", json_schema: { name: "reply", strict: true, schema } });
+    });
+  });
+
   it("posts chat completions with system and user messages", async () => {
     let capturedBody: Record<string, unknown> | undefined;
     await withFetch(async (_input, init) => {

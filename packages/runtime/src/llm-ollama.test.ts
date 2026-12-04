@@ -1188,6 +1188,17 @@ describe("Ollama reasoning models", () => {
     }
   });
 
+  it("sends a response schema as format for constrained decoding", async () => {
+    const fake = await fakeChat([{ model: "qwen3:8b", message: { content: "{}" }, done: true, eval_count: 1 }]);
+    try {
+      const schema = { type: "object", properties: { final: { const: true } } };
+      await createOllamaLlm({ endpoint: fake.endpoint, defaultModel: "qwen3:8b" }).complete({ prompt: "p", responseSchema: schema });
+      assert.deepEqual((fake.bodies[0] as { format?: unknown }).format, schema);
+    } finally {
+      await fake.close();
+    }
+  });
+
   it("fails, without yielding the reasoning, when the token limit ends the reply mid-reasoning", async () => {
     const fake = await fakeChat([
       thinking("We need to produce a concise report. Must not invent policies."),
