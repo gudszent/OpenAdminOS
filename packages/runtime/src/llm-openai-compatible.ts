@@ -574,6 +574,9 @@ function createChatRequestBody(
   if (typeof opts.maxTokens === "number") {
     body.max_tokens = opts.maxTokens;
   }
+  if (opts.responseSchema) {
+    body.response_format = { type: "json_schema", json_schema: { name: "reply", strict: true, schema: opts.responseSchema } };
+  }
   return body;
 }
 

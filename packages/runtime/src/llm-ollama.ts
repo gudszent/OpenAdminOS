@@ -180,6 +180,8 @@ export function createOllamaLlm(options: OllamaProviderOptions = {}): RunLlmApi 
         // (it rejected the level, or reasoned anyway) overrides its name.
         // Set by captureThink just before a send.
         think: false,
+        // Constrained decoding: Ollama takes the JSON Schema as format.
+        ...(opts.responseSchema ? { format: opts.responseSchema } : {}),
       };
       // What Ollama's answers show applies only to the version this request was sent to.
       let sentDigest: string | undefined;
