@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import type { RunLlmApi } from "@openadminos/agent-sdk";
 
 export const TENANT_DATA_INSTRUCTIONS =
@@ -10,14 +10,22 @@ export function withTenantDataInstructions(system?: string): string {
     : [system, TENANT_DATA_INSTRUCTIONS].filter(Boolean).join("\n");
 }
 
+/**
+ * Keys fence nonces for this process. A nonce is an HMAC of the fenced source
+ * and body, so it cannot be predicted without this key, while the same data
+ * gets the same fence on every prompt rebuild. That keeps prompt prefixes
+ * identical across tool-loop turns, so a local server reuses its prompt cache.
+ */
+const NONCE_KEY = randomBytes(32);
+
 /** Escape angle brackets as JSON escapes, preserving structured values and keys. */
 export function fenceTenantData(content: unknown, source: string): string {
-  const nonce = randomBytes(8).toString("hex");
   const text = typeof content === "string" ? content : JSON.stringify(content) ?? "null";
   const body = text.replace(/[<>\uff1c\uff1e\ufe64\ufe65\u2329\u232a\u27e8\u27e9\u2039\u203a]/gu,
     char => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
   const attribute = source.replace(/&/g, "&amp;").replace(/"/g, "&quot;")
     .replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/[\r\n]/g, " ");
+  const nonce = createHmac("sha256", NONCE_KEY).update(attribute).update("\0").update(body).digest("hex").slice(0, 16);
   return `<tenant_data source="${attribute}" nonce="${nonce}">\n${body}\n</tenant_data nonce="${nonce}">`;
 }
 
