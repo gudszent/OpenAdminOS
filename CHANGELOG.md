@@ -6,15 +6,28 @@ All notable changes to OpenAdminOS are recorded here. Format follows [Keep a Cha
 
 ### Added
 
+- Chat answers "which users or guests have not signed in for N days" from the users cache's `signInActivity`, lists users with no recorded sign-in separately, and says when the tenant's licence or consent does not allow it.
+- Chat with a small local model (Qwen3.5-4B) answers counts, breakdowns and "which" questions more reliably: the reply schema follows the question's wording (count questions use `count_cached`, the filters its terms name are required, largest-group questions are grouped), and a zero result carries the count for the corrected filter. Synthetic Chat cache eval, now 59 questions: 59/59 in three runs on Qwen3.5-4B (45 to 46 of 50 before) and 59/59 on Qwen3.5-9B.
+- Recorded Inkling 2 Mini llama.cpp findings on Apple Silicon in SPEC.md: `parallel = 1` cuts cold 17k-token prefill from 77.8 s to 60.4 s; upstream b12977 regressed Metal flash attention (prefill -42 to -46%, decode 33.8 to 9.1 t/s at 8k), fix pending in PR #32808; local testing stays on a pinned llama.cpp build (b12774). No app change.
+
 - Added a read-only Intune RBAC auditor and Chat access lookup for device actions, approval coverage, and hardening steps.
 
 - Added the Intune RBAC Hardener to review and confirm custom roles, scope tags, assignments, and approval policies.
 
 ### Changed
 
+- Chat on local models: sign-in error codes and Conditional Access status are explained in the schema, cached groups get `isMicrosoft365Group`, admin terms in a question are linked to their filters, and timestamps cannot be grouped (Qwen3.5-9B: 42/45 on the earlier eval, 49/50 after it grew to 50 stricter questions).
+- Chat on local models: a placeholder protocol example (models copied the concrete one), short value meanings next to listed values in the cache schema (`"Unified" (Microsoft 365 group)`, sign-in error codes), and a person's display name in a UPN filter resolved through the users cache.
+- Chat tool loop on local models: one system prompt per run with per-turn notes appended to the prompt, ordered fixed-to-volatile, so hybrid models such as Qwen3.5 on llama.cpp reuse their prompt cache between turns; MCP params schemas left to the query writer, compact observations without the UI trace, required `kind`/`sources` while classifying, order-insensitive repeat detection that also covers endpoint lookups and row-by-row paging, and cache reads that wait only for their own resource's refresh.
+- Chat tool-loop system prompt is smaller: cache schemas list paths, types and values without Graph property descriptions, leave out objects, OData annotations and object IDs, and tool parameters are one line each with the cache resource names listed once.
+- Tenant-data fence nonces are keyed HMACs instead of fresh random values, so Chat tool-loop prompts keep a stable prefix and local servers reuse their prompt cache (about 13 s saved per turn on a 9B model).
+
 ### Removed
 
 ### Fixed
+
+- Chat cache tools: tool calls whose parameters sit beside `tool` (with no `params`) now run with them, and a `params` that is not an object is refused; nested `where` objects read as field paths and a list value as `in`; filters that can only match nothing (a scalar against an object such as signIn `status`, text or numeric strings against a number field, a bare `*` with eq/neq/in, a field no cached row has, a tool parameter inside `where`) fail with the fix in the error; a filter that matched nothing returns the cached values as structured, tenant-indexed `cachedValues` or the `contains` match count; `select` drops filter aliases but reports unknown names; a guessed users sign-in field points at `signInActivity`, never at the 7-day `signIns` log.
+- Chat cache schema: each cache refresh stores the resource's queryable schema, the prompt lists it, and local models decode tool calls against it. Day windows (`withinLastDays`, `olderThanDays`) are computed by the app. On the new chat cache eval, the local openadmin-8b went from 7/24 to 20/24 on the dev questions.
 
 - Fixed the Intune RBAC audit to include scope tag auto-assignment groups and report unread assignments as coverage gaps.
 - Fixed Intune RBAC role and device scope-tag reads, and reported when unread tags make device access results an upper bound.

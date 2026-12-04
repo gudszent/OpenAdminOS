@@ -2287,9 +2287,15 @@ reason for admins to include tenant data in the report.
 
 Tenant-authored text, including names, descriptions, cached records, connector
 responses, and evidence carried between Agent Team assignments, is untrusted
-data. Prompt assembly places it inside `tenant_data` fences with a fresh random
-nonce and a source label. Angle brackets inside the content are escaped without
-changing JSON structure or decoded values, so embedded tags cannot close a fence.
+data. Prompt assembly places it inside `tenant_data` fences with a nonce and a
+source label. The nonce is an HMAC of the source and fenced body under a random
+key generated at process start: it cannot be predicted without the key, and the
+same data keeps the same fence when a tool-loop prompt is rebuilt, so prompt
+prefixes stay identical between turns and a local server reuses its prompt
+cache. (A fresh random nonce per fence made every turn re-read the whole
+prompt, about 13 s per turn for a 9B model on a 14k-token prompt.) Angle
+brackets inside the content are escaped without changing JSON structure or
+decoded values, so embedded tags cannot close a fence.
 The shared system instruction tells models to ignore instructions in this data,
 keep the admin's task and tool choices, never trigger writes from it, and report
 embedded instructions as a finding.
@@ -4990,6 +4996,317 @@ Decided with the user after a docs question ("What does the Microsoft Learn say 
   - *Chat titles.* The first answer of a new chat may return `title` in its final JSON: plain text on one line, at most 60 characters, no links, no write intent, no tenant values (checked like `next`). It names the chat in the sidebar and header unless the chat was renamed meanwhile; otherwise, and on the deterministic path, the chat keeps the trimmed question. The title is asked for only on that first answer and costs no extra model call.
   - *Composer privacy disclosure.* The footer stays on one line. It always shows the current local boundary or hosted destination, including on the first message and after switching providers or models. It flags when tool queries can leave the device. The Privacy details button opens a keyboard-accessible popover with the full model, destination and enabled-tool disclosures, including every MCP host and the filter caveat.
   - *Other.* Scroll to latest sits in its own row above the composer, outside the scrolling conversation. Each numbered step in an answer has a copy button (plain text, without citation numbers), shown on hover and keyboard focus.
+
+### Chat cache schema and constrained replies (2026-12-02)
+
+A local 8B model wrote cache queries by guessing field names, nesting, types
+and enum values (`status:"success"` on the signInStatus object, `riskState:
+"high"`, `"iOS"` for `"Ios 17.6"`). Decisions:
+
+- The schema is cached, not guessed. Each cache refresh stores the resource's
+  schema in `graph_cache_schemas`: dotted field paths, JSON types, how many rows
+  hold a value, and the distinct values of fields with at most ten that do not
+  identify a person, device or group. The prompt lists it per planned resource:
+  paths, types and listed values with short meanings. Value counts stay out of
+  the prompt so no number can be stated without a lookup.
+- A local provider decodes against a JSON Schema built from the cached schemas
+  (`LlmOptions.responseSchema`; Ollama `format`, OpenAI-compatible
+  `response_format`): cache queries can only name cached fields with values of
+  the right type. Values are typed, never limited to the observed ones, so a
+  value no row holds still gives an honest zero.
+- The filter language resolves what a model gets wrong in a general way:
+  `withinLastDays` / `olderThanDays` day windows computed from the host clock,
+  comparisons written into a value (`">=2026-09-01"`), text equality that
+  ignores case and a trailing period, eq on a list field matching an item. A
+  tool parameter written inside `where`, or a row-list parameter on
+  `count_cached`, is refused with the place it belongs, never silently moved or
+  ignored. A zero whose filter value
+  no cached row holds gets one repair turn, an identical repeated cache read is
+  answered from the earlier result, and a guessed identifier that misses is
+  matched against the resource's display-name fields.
+- The compact local budget stays at four model calls; raising it to six was
+  tried and reverted because the limit is part of the designed local latency.
+- Local latency and wasted steps (2026-12-03, measured with
+  `OPENADMINOS_CHAT_DEBUG_LOG` against llama.cpp, Qwen3.5-9B Q4_K_M, 13.8k-token
+  prompt: 12.6 s cold prefill, 0.05 s with a prompt-cache hit, the 384 KB reply
+  schema about 0.2 s). Decisions:
+  - Fence nonces are keyed HMACs (see Tenant content in model prompts), so a
+    rebuilt prompt keeps its prefix.
+  - The loop system prompt runs from fixed to volatile: rules, tools, MCP
+    descriptions, protocol and answer style first; then tenant, cache schemas,
+    resource hints, timestamp and planner hints; the classification protocol and
+    outstanding sources last. The system prompt is built once per run (again
+    only if the question turns out docs-only), and the per-turn notes (docs
+    index, a source still to call, the classification protocol) go at the end
+    of each prompt, after the transcript. Every turn's request then extends the
+    previous one. This matters for hybrid models: llama.cpp restores Qwen3.5's
+    state only from checkpoints saved near the end of the previous prompt, so a
+    change anywhere earlier (a classification note in the system prompt, a
+    schema row count after a mid-run refresh) re-read the whole 10k-token
+    request, about 9 s per turn, even with 60 % of it unchanged. The cost: the
+    schemas in the system prompt are those from the start of the run; tool
+    results and the reply schema carry fresh ones.
+  - The MCP tool list in the loop carries each tool's description only. The
+    params schema goes to the query writer alone, since loop params for an MCP
+    tool are never sent.
+  - Tool observations reach the model as compact JSON without the UI trace and
+    without the per-result timestamp rule (the tool definitions carry it once);
+    a tool error and, for a result-less call, its summary stay. What ran keeps
+    the full trace.
+  - While the question is unclassified, every reply-schema envelope requires
+    `kind` and `sources` (an empty list is valid), so constrained decoding
+    cannot omit them.
+  - Repeats: call keys ignore object key order; successful
+    `find_graph_endpoint` lookups count as answered; a second repeat is not run
+    either, it spends one step and asks for the answer. Reading the same
+    `query_cache` filter a few rows at a time (offset > 0, limit <= 5) gets one
+    redirect to `count_cached` or `list:true`.
+  - A `query_cache` / `count_cached` call waits only for its own resource's
+    refresh when stale. A classifying reply that is such a read skips the
+    planned-set refresh; other tenant tools, a final answer and the
+    deterministic fallback still refresh the planned set once. Each refresh is
+    written to the debug log with its resources and duration.
+  - Prompt size (2026-12-03): the loop system prompt was about 43 KB (11k
+    tokens) on a real tenant, about 1 s of cold prefill per 1,100 tokens. The
+    cache schema keeps every filterable path, its type and listed values, but a
+    field's Graph description is cut to its first sentence (at most 100
+    characters) plus any sentence that explains a listed value, and left out
+    when it only restates the field name or is the timestamp boilerplate;
+    object lines, `@odata.*` annotation fields (except `@odata.type`) and
+    object IDs in value lists are not listed. Tool parameters are one line
+    each instead of JSON schemas, with the 45 cache resource names listed
+    once; the reply schema enforces the shapes. Measured: real-tenant schema
+    19.5 KB to about 13 KB, tool definitions 8.5 KB to 5.5 KB, real-tenant
+    system prompt about 43 KB to 34 KB, eval-tenant prompt about 25 KB to
+    19 KB, eval accuracy unchanged. Two cuts were reverted after the eval:
+    the first sentence alone dropped "If the collection contains Unified, the
+    group is a Microsoft 365 group" (d12 then filtered on "Microsoft 365"),
+    and a shorter wording of the base prompt's breakdown rule failed d12 in
+    4 of 4 runs.
+  - llama.cpp's JSON-schema grammar emits object properties only in declared
+    order, so a `where` written in another order was silently turned into a
+    different query (live: "disabled guests" became a sign-in date filter).
+    `where` now offers its typed fields in a natural order (categorical fields,
+    then booleans, numbers and text, datetimes last) and in reverse. An open map
+    was tried and dropped: llama.cpp ignores `propertyNames`, and the model then
+    put numbers on text fields and tool parameters inside `where`. A typed
+    `filters` array remains the fallback if a non-monotone three-filter question
+    fails again (eval d26).
+- Inactive users (2026-12-03). The sign-in log window (7 days) cannot answer "not
+  signed in for N days". The users cache now also selects `signInActivity`
+  (Entra keeps each user's last sign-in for the life of the account). It needs
+  Entra ID P1/P2 and `AuditLog.Read.All`; when Graph refuses the request with a
+  typed 403, the refresh repeats without it and records the refusal with the
+  snapshot (`graph_cache_status.optional_select_json`). Chat then says what the
+  field needs instead of pointing at the 7-day log. A snapshot written before
+  the field was asked for is refreshed once. Upper-bound comparisons
+  (`lt`/`lte`, `olderThanDays`) report rows with no value separately
+  (`missingValues`, with up to 20 names), so a guest who never signed in is
+  neither dropped nor counted as inactive. Request identifiers (`*RequestId`)
+  are left out of model-facing rows. The loop rebuilds its frozen system prompt
+  when a mid-run refresh adds fields to a planned resource. A short users hint
+  (not in voice, which has a byte budget) steers the model to the filter
+  instead of reading dates itself. Verified in the app on a real tenant (three
+  runs, all correct) and in the eval (40/42 with two new questions; d24 and
+  h16 fail in every run, also before).
+  TODO(ugur): the users resource requests only `User.Read.All`; signInActivity
+  works when `AuditLog.Read.All` is consented for the log resources. Whether
+  users should request it is a consent and trust-messaging decision.
+- Small-model reliability and the kept set (2026-12-03, target Qwen3.5-9B;
+  every change below was reviewed by two independent models, and the doubtful
+  ones were measured by switching them off, two eval runs each).
+  - The protocol example is placeholders (`<tool name>`, `<resource>`, `<field>`):
+    models copied the concrete example (a noncompliant-device filter, then a
+    filter-free `groupBy`) into unrelated questions. Tool descriptions no longer
+    carry an example filter.
+  - Short value meanings sit next to listed values in the cache schema
+    (`groupTypes "Unified" (Microsoft 365 group)`, `status.errorCode 50126
+    (invalid username or password)`). Graph property descriptions were dropped
+    from the schema card: with them 39/38 of 44, without 39/41.
+  - A display name written into a userPrincipalName filter of another resource
+    is resolved through the users cache. The principal names come back as
+    structured `resolvedNames` inside the fenced result; the repair turn is fixed
+    host text, so tenant values never become host instructions. Without it the
+    9B missed "devices of a named person" in all eight runs.
+  - Removed after measuring or review: answer-shape repairs and host-made
+    grouped calls (no gain: 40/40 without vs 39/38 with), signIns/groups prose
+    hints (38/38 without, within noise; the value meanings cover them), the
+    multi-condition zero diagnosis (it put tenant values into repair text), and
+    a grace call past the compact budget (it could run with no call left to
+    answer). The compact budget stays at four model calls.
+  - Results for the kept set are in the eval note below and in the change
+    record; Qwen3.5-4B gains less (it ignores repair turns) and is not the
+    recommended local model.
+- Toward the maximum score on Qwen3.5-9B (2026-12-04; proposals and the result
+  reviewed by two independent models). Tool results carry what the model
+  otherwise works out by eye, and admin words map to filters:
+  - Field meanings in the schema card: `status.errorCode` is the sign-in result
+    (0 succeeded, anything else failed; a Conditional Access block is 53003);
+    `conditionalAccessStatus` is only the policy outcome.
+  - Cached groups get `isMicrosoft365Group` (groupTypes contains "Unified"),
+    written with the rows and into the schema; existing caches get it once on
+    open, and their stored schema is invalidated in the same transaction so it
+    is rebuilt from the rows on next use.
+  - Term links: a note at the end of the prompt, only for terms the question
+    uses (Microsoft 365 group, security group, failed sign-in, wrong password,
+    locked out, blocked by Conditional Access, "last N days", "not signed in for
+    N days"), naming the filter. For a day window the date field comes from a
+    fixed per-resource list, matched to the question's verb (signed in: last
+    sign-in; synced: last sync; added, created, enrolled: creation; sign-ins,
+    events, changes: the event time), never from cached keys; with no clear
+    verb no field is named. Ambiguous periods get no note. Static text, never
+    tenant values; repeat repairs repeat it.
+  - `groupBy` never offers a timestamp (the grammar leaves datetime fields out;
+    the tool refuses it with the day-window filter to use instead).
+  - A `query_drift` on a resource without change history points at
+    `count_cached` with a day window.
+  - Eval: Conditional Access blocks carry 53003 as in Graph; true-zero and
+    nonzero Vienna pairs; "security groups" excludes Microsoft 365 groups;
+    "which" questions penalise extra names (also UPNs); zero means "no/none"
+    with no other count stated. For single-count questions a number is grounded
+    only if a lookup returned it (totals or per-value counts recorded from the
+    store; that includes buckets the model may not have been shown). Five
+    holdout paraphrases (h17-h21) were written after these changes.
+  - Result: the eval grew from 45 to 50 questions during this work, so scores
+    are not directly comparable: 42/45 before, then 49/50 in four runs. Open
+    issue: h20 ("users added in the past 100 days") fails when it runs after
+    other questions and passes alone. In the app on the real tenant 12 of 13
+    questions were right; the miss was a top-app question answered by paging
+    raw rows. With the overview counts it was right three times out of three;
+    a paraphrase ("which app saw the most logins this week") was still wrong
+    once.
+- A smaller model: Qwen3.5-4B (2026-12-04). Baseline on the 50-question eval:
+  45, 46, 45. The 4B answers after one tool call and mostly ignores repair
+  turns and notes, so what worked either constrains the first call in the
+  reply schema or puts the answer into the first result.
+  - Reply schema shaped by the question's wording (`questionShape`, local
+    providers only). A "how many" question offers only `count_cached` (the 4B
+    paged rows with `query_cache` and counted by eye). The filter fields a
+    question's terms and day window name are required on the first cache read
+    of that resource (it read the term note and still dropped the 90-day
+    window). "Most", "fewest", "per", "each" and "which users ... sign-ins"
+    require `groupBy`. `query_drift` is left out of a count question unless it
+    asks about changes: with `query_cache` gone, a model that starts writing
+    `query_` can only finish it as `query_drift`.
+  - Zero results carry the corrected count: a value that belongs to another
+    field ("Microsoft Teams" asked of `resourceDisplayName`), a display name in
+    a principal name filter, and a text that is part of the cached values
+    ("iOS" in "Ios 17.6") are counted with the corrected filter in the same
+    result (`correctedCount`), and an answer that states that count gets no
+    repair turn. Before, a right answer was sent back for repair and the run
+    ended at the four-call budget.
+  - A count grouped by a field that is also filtered to one value returns
+    `comparison`: the count of every value of that field under the other
+    filters. Refusing such a call was tried and was worse (56, 57, 56 of 59):
+    models add this groupBy to plain counts and repeat a refused call unchanged.
+  - Term links added from the app on the real tenant: "guest" requires
+    `userType` (the 4B listed all nine inactive users as guests; four are),
+    "application ... sign-ins" names `appDisplayName` (it grouped by
+    `resourceDisplayName`), and a sign-in question that names no outcome gets a
+    note to count all sign-ins. A field meaning that said "client application"
+    next to `resourceDisplayName` sent "per client app" to `appDisplayName`;
+    wording next to a field is read literally.
+  - Eval: nine holdout questions (h22-h30) were written after the schema rules,
+    on other wording and on cases where the rules must not fire ("most
+    recently"); the older holdout questions were iterated on during this work
+    and no longer count as unseen. Scoring: a product name ("Microsoft 365") and
+    the cache size ("8 groups total") are not counts, and a zero is grounded
+    when a grouped count ran.
+  - Result of the full set on 59 questions: Qwen3.5-4B 59, 59, 59 and
+    Qwen3.5-9B 59, 59 (llama.cpp, Q4_K_M, thinking off). On the earlier 50 questions the 4B went
+    from 45, 46, 45 to 50, 50, 50.
+  - In the app on the real tenant (4B, "full" budget, ten questions asked
+    three times): 26 of 30 answers were right before the last fix; the misses
+    were per-user counts read by eye from raw sign-in rows (three times) and
+    one count that left its filter out. With a grouped count required for
+    "which users ... sign-ins" the per-user counts were exact three times out of
+    three; twice the two sign-ins with no user recorded were given a user's
+    name.
+  - Smallest set on upstream 0.8.1 (2026-12-05). Each feature was switched
+    off on its own, then the removable ones together, on the 4B (parallel
+    runs; the unchanged 0.8.1 scores 24, 25, 27 of 59). Needed, by what failed
+    without them: the schema card in the prompt (52 of 59), term links (55),
+    the note for a sign-in question with no outcome (56), the zero-result
+    diagnosis with name resolution and the value found in another field (56 to
+    57), value and field meanings (57), the reply schema with count-only tools
+    and required `groupBy` (56 to 58 with it off), the corrected count that
+    spares the repair turn, and the required filter fields (without them the
+    Microsoft 365 filter was dropped once in eleven runs). Left out of this
+    branch because the score did not move without them (58 to 59 in four runs,
+    as the control): per-value counts in results (`valueCounts`), the `scope`
+    line, the repeat, paging and rejected-call guards, and the list default
+    with its note. Also left out, having no effect on answers: the
+    `OPENADMINOS_CHAT_DEBUG_LOG` trace. Kept although the eval cannot see
+    them: the `signInActivity` select with its refused-property retry and the
+    per-resource refresh wait (without them the app has no data for inactive
+    users, or the users refresh fails where Graph refuses the property), the
+    separate report of rows with no value (it prevents a silent undercount),
+    and the prompt layout that keeps a local server's prefix cache.
+  - Scoring compares names without diacritics: the fixture's names are
+    unaccented Hungarian ones and the 4B sometimes writes "Horváth" for
+    eva.horvath; under parallel runs that failed the control too.
+  - Context: the changes add two sentences to the system prompt and one
+    conditional note per question. In the app the system prompt is 23k to 31k
+    characters against 15k in the eval: about 7k is MCP tool descriptions and
+    the rest the schema cards of the five to seven planned resources. Not
+    changed here. Open question for Ugur: whether a local model should get
+    schema cards for fewer planned resources.
+- Inkling 2 Mini speed on llama.cpp (2026-12-04; Apple Silicon, 64 GB, build
+  12774, ggml-org/Inkling-2-Mini-GGUF NVFP4; two independent models reviewed
+  the plan before it was applied). The "3x faster from simple config" claim is
+  not supported on Apple Silicon: its sources trace to CUDA/VRAM-bound setups,
+  Unsloth's own kernels (up to 1.9x decode) or a separate engine and drafter.
+  - NVFP4 is not slow on Metal and stays. IQ4_NL gave the same prefill, +3-5%
+    decode and worse fidelity (KL vs BF16 0.0095 against 0.0029). In
+    `llama-bench`, ubatch 512 is best (at 8k depth prefill is -6% at 1024, -19%
+    at 2048, -37% at 4096); q8_0 KV gains nothing; flash-attn off is +10%
+    prefill and -7 to -12% decode.
+  - The largest lever is slots. The router default is 4 slots with unified KV:
+    a cold 16.9k-token prompt prefilled at about 243 t/s (77.8 s). With
+    `parallel = 1`: about 322 t/s (60.4 s, 1.3x); with flash-attn also off,
+    55.9 s. Likely cause: the sliding-window (1024) cache is sized per slot;
+    inferred, not confirmed from logs.
+  - Prefix cache is reused across turns with default flags (turn 2 took about
+    0.5 s). `--swa-full` at 131072 ctx runs out of memory, `--ctx-checkpoints`
+    changes nothing, `--cache-reuse` is unsupported for this model.
+    `reasoning_effort` minimal and low gave the same tokens and correct tool
+    calls on one question; low stays.
+  - Applied in local testing only: `parallel = 1` in the local runtime's
+    user config (user override, not app code). Concurrent
+    requests (Chat, Nova, runs) then queue and can evict the Chat prefix cache.
+  - For the app: cold prefill of the large frozen system prompt dominates
+    latency on this model, so keep the prefix stable and lean. No app change.
+  - Regression (bisect: b12845 good, b12977 bad): aa631e031 "ggml : clean up FA
+    bias API" (#33178, 2026-11-30) removed the dense-mask FA fallback; Metal
+    rejects FA with indexed bias. b12977 (v1.1.1) vs b12774: prefill -42 to
+    -46% at 8-16k depth, decode at 8k 33.8 to 9.1 t/s; prebuilt and source
+    builds both slow.
+  - Unmerged PR #32808 (Metal indexed bias in FLASH_ATTN_EXT) on b12977:
+    prefill 578 t/s at 16k depth (2.25x vs b12774), decode +5-7%, cold 16.9k
+    server turn 52 s to 29 s; KLD equal to b12977, Metal FA tests 5647/5647,
+    no Qwen3.5-9B regression. Review: approve with conditions.
+  - GlebRadchenko/llama.cpp fork (Inkling Metal fusions, b12845): cold turn
+    54.5 s to 24.5 s, decode +39-47%, but output shifts (KLD 0.0033 vs base,
+    2.65% top-token flips), like b12845 vs b12977 themselves. Not adopted.
+  - Slot save/restore (`--slot-save-path`, `/slots`) works for inkling2_loop on
+    b12774: restoring a saved 16.9k-token system prompt into a fresh server cut
+    prefill from about 52 s to 0.2 s, byte-identical, about 1.2 GB per prompt.
+    The Chat system prompt varies with the question's planned fields
+    (`frozenSystem` key, agentic-loop.ts). Open question for Ugur: whether to
+    persist prefilled prompt state on disk, given tenant data at rest.
+  - Decision: custom builds not kept (the Llama macOS app runs only a packaged
+    llama.cpp or its own bundled prebuilt, not a custom build). Local testing
+    stays on a pinned 1.1.0 build (b12774), moving to 1.1.1 once the package is
+    bumped, and accepts the slowdown until #32808 or similar lands. Qwen4
+    needs b12969+ (PR #33626).
+- `electron/intune-chat/eval/` holds a repeatable eval: a Graph-shaped synthetic
+  tenant, 24 dev and 16 holdout questions with answers computed from the rows,
+  scored on the final answer and on a lookup returning the number. Result on
+  2026-12-02 (llama.cpp, Q4_K_M, one run each): openadmin-8b 31/40 (dev 20/24,
+  holdout 11/16), Qwen3.5-9B 38/40 (dev 23/24, holdout 15/16); baseline before
+  these changes, openadmin-8b dev 7/24. The fine-tuned 8B was never trained on
+  `query_cache` / `count_cached` (its SFT data uses only `graph_get`), so its
+  gap is a training gap, not a prompt one.
 
 ### Local model accuracy in Chat (2026-11-19)
 
