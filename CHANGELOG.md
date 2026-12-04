@@ -8,24 +8,12 @@ All notable changes to OpenAdminOS are recorded here. Format follows [Keep a Cha
 
 - Chat answers "which users or guests have not signed in for N days" from the users cache's `signInActivity`, lists users with no recorded sign-in separately, and says when the tenant's licence or consent does not allow it.
 - `OPENADMINOS_CHAT_DEBUG_LOG` writes every Chat tool-loop model call (prompt, reply schema, raw reply) and the loop's end reason to a local JSONL file for debugging.
-
 - Chat with a small local model (Qwen3.5-4B) answers counts, breakdowns and "which" questions more reliably: the reply schema follows the question's wording (count questions use `count_cached`, the filters its terms name are required, largest-group questions are grouped), and a zero result carries the count for the corrected filter. Synthetic Chat cache eval, now 59 questions: 59/59 in three runs on Qwen3.5-4B (45 to 46 of 50 before) and 59/59 on Qwen3.5-9B.
-
 - Recorded Inkling 2 Mini llama.cpp findings on Apple Silicon in SPEC.md: `parallel = 1` cuts cold 17k-token prefill from 77.8 s to 60.4 s; upstream b12977 regressed Metal flash attention (prefill -42 to -46%, decode 33.8 to 9.1 t/s at 8k), fix pending in PR #32808; local testing stays on a pinned llama.cpp build (b12774). No app change.
 
-- Added a full-size BitLocker answer screenshot with tenant, user, and device identifiers redacted to the Intune portal blog post.
+- Added a read-only Intune RBAC auditor and Chat access lookup for device actions, approval coverage, and hardening steps.
 
-- Added a blog post by Ugur Koc about moving from the Intune and Entra portals to asking questions in plain language.
-
-- Nova local voice offers hands-free conversations with interruption, a live microphone indicator, inactivity timeout, and optional response timings. Hold to talk is available in Settings > Nova.
-
-- The floating Nova window supports local voice setup, streamed playback and typed questions alongside screen questions.
-
-- Nova can answer questions about a screen region using on-device OCR, with an editable, byte-counted preview, per-share consent for hosted reasoning, and a question-only handoff to Chat.
-
-- Open Nova over other apps with a configurable system-wide shortcut for voice and typed questions, including public Microsoft questions without an organization.
-- Nova answers public Microsoft feature and how-to questions without a connected organization, using the local documentation index when available and explaining when it is missing, unavailable for search, or has no matching passages.
-- Nova local voice: download verified speech models from the panel and use the built-in Whisper and Kokoro runtimes. Type a question while setting up voice, hear the remainder with an installed device voice if synthesis fails, or select your own local servers in Settings.
+- Added the Intune RBAC Hardener to review and confirm custom roles, scope tags, assignments, and approval policies.
 
 ### Changed
 
@@ -34,13 +22,6 @@ All notable changes to OpenAdminOS are recorded here. Format follows [Keep a Cha
 - Chat tool loop on local models: one system prompt per run with per-turn notes appended to the prompt, ordered fixed-to-volatile, so hybrid models such as Qwen3.5 on llama.cpp reuse their prompt cache between turns; MCP params schemas left to the query writer, compact observations without the UI trace, required `kind`/`sources` while classifying, order-insensitive repeat detection that also covers endpoint lookups and row-by-row paging, and cache reads that wait only for their own resource's refresh.
 - Chat tool-loop system prompt is smaller: cache schemas list paths, types and values without Graph property descriptions, leave out objects, OData annotations and object IDs, and tool parameters are one line each with the cache resource names listed once.
 - Tenant-data fence nonces are keyed HMACs instead of fresh random values, so Chat tool-loop prompts keep a stable prefix and local servers reuse their prompt cache (about 13 s saved per turn on a 9B model).
-- Clarified what Sophos Central Preview supports in Connections, Marketplace, and the service guide.
-
-- Nova plays on-device speech in shorter chunks, pronounces common Microsoft administration terms, and uses an installed system voice for non-English answers.
-- Nova selects Small for CPU-only transcription, labels Turbo as slow in Settings, trims quiet edges from recordings, and speeds up short recordings with Small.
-
-- Stable releases require approval for the exact version. Nightly builds continue automatically while stable approval is pending.
-- CI, documentation, and release workflows opt out of build-tool telemetry.
 
 ### Removed
 
@@ -48,16 +29,44 @@ All notable changes to OpenAdminOS are recorded here. Format follows [Keep a Cha
 
 - Chat cache tools: tool calls whose parameters sit beside `tool` (with no `params`) now run with them, and a `params` that is not an object is refused; nested `where` objects read as field paths and a list value as `in`; filters that can only match nothing (a scalar against an object such as signIn `status`, text or numeric strings against a number field, a bare `*` with eq/neq/in, a field no cached row has, a tool parameter inside `where`) fail with the fix in the error; a filter that matched nothing returns the cached values as structured, tenant-indexed `cachedValues` or the `contains` match count; `select` drops filter aliases but reports unknown names; a guessed users sign-in field points at `signInActivity`, never at the 7-day `signIns` log.
 - Chat cache schema: each cache refresh stores the resource's queryable schema, the prompt lists it, and local models decode tool calls against it. Day windows (`withinLastDays`, `olderThanDays`) are computed by the app. On the new chat cache eval, the local openadmin-8b went from 7/24 to 20/24 on the dev questions.
-- Fixed server errors on the blog index and article pages caused by missing embedded images in the website deployment.
 
-- Keep Chat’s privacy footer on one line and show model destinations, tool hosts, and privacy details on demand.
+- Fixed the Intune RBAC audit to include scope tag auto-assignment groups and report unread assignments as coverage gaps.
+- Fixed Intune RBAC role and device scope-tag reads, and reported when unread tags make device access results an upper bound.
+- The Intune RBAC Hardener recognizes delegated approval roles with Default scope tag access and uses the Intune device and app management role type when creating roles.
+- Fixed Intune RBAC Hardener scope tag auto-assignment to use the selected security group's ID in a group assignment target.
+- The Intune RBAC Hardener requires two distinct enabled approvers for device actions and Scripts approval policies.
+
+### Security
+
+## [0.8.1] - 2026-12-04
+
+Nova can answer public Microsoft questions by voice without a connected organization and read selected screen regions on-device, and OpenAdminOS redacts tenant identifiers before sending prompts to hosted models.
+
+### Added
+
+- Hosted model requests replace tenant identifiers by default, with category switches, managed policy controls, and a local Chat inspector. Blocked requests explain how to recover.
+- Nova answers public Microsoft feature and how-to questions without a connected organization, using the local documentation index when available and explaining when it cannot find relevant passages. Consent for hosted voice in this mode is saved in Chat and audit history.
+- Open the floating Nova window over other apps with a configurable system-wide shortcut to ask questions by voice or by typing.
+- Nova can answer questions about a selected screen region using on-device OCR, with an editable text preview, per-share consent for hosted reasoning, and a question-only handoff to Chat.
+- Download verified speech models from the floating Nova window and use the built-in Whisper and Kokoro runtimes for local voice. Nova streams playback and can fall back to an installed device voice if synthesis fails. You can also select your own local speech servers in Settings.
+- Nova local voice offers hands-free conversations with interruption, a live microphone indicator, an inactivity timeout, and optional response timings. Hold to talk is available in Settings > Nova.
+
+### Changed
+
+- Chat's compact privacy footer shows model destinations, tool hosts, and privacy details on demand.
+- Clarified what Sophos Central Preview supports in Connections, Marketplace, and the service guide.
+- Nova plays on-device speech in shorter chunks, pronounces common Microsoft administration terms, and uses an installed system voice for non-English answers.
+- Nova selects Small for CPU-only transcription, labels Turbo as slow in Settings, trims quiet edges from recordings, and speeds up short recordings with Small.
+- Stable releases require approval for the exact version. Nightly builds continue automatically while stable approval is pending.
+- CI, documentation, and release workflows opt out of build-tool telemetry.
+
+### Fixed
+
+- Codex CLI failures in Chat and Settings explain what failed and how to recover.
 - Nova keeps utterances together while a local answer is pending and keeps the floating microphone active when focus changes.
 - Nova keeps a live session while the floating window awaits consent, recovers when its global shortcut is unavailable, and reopens the main window for answer links and conversations.
 - Nova can repair corrupt local voice models and uses more reliable language detection for short answers.
-
 - An approved stable release can be retried from Auto-tag when its tag is on the current main commit and publication has not completed.
-
-### Security
 
 ## [0.8.0] - 2026-11-25
 

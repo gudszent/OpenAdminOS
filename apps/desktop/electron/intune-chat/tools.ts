@@ -1,3 +1,4 @@
+import { resolveIntuneAccess } from "./rbac-access.js";
 import { CHAT_TABLE_ROW_CAP, COUNT_CACHED_LIST_CAP, chatCacheTable, cacheListLimitNotice, chatTableNote, describeCacheFilters, compactValue, listedCacheRow } from "./cache-table.js";
 import { isSophosReadTool, SOPHOS_READ_TOOLS, type SophosReadTool } from "../sophos/reads.js";
 import { formatCacheRefreshTime, type ChatDateTimeLocale } from "../../src/shared/chat-date-time.js";
@@ -18,7 +19,7 @@ import type {
 } from "@openadminos/agent-sdk";
 
 import { GRAPH_CACHE_LOG_WINDOW_DAYS, graphAccessDenialFromError, graphAccessDenialText, isGraphCacheLogResource, missingServiceCopy, omittedSnapshotsCopy } from "@openadminos/agent-sdk";
-import { fenceTenantData, reasoningWithoutAnswerInChain } from "@openadminos/runtime";
+import { fenceTenantData, HostedRedactionResidueError, reasoningWithoutAnswerInChain } from "@openadminos/runtime";
 
 import { lookupEndpoint, searchEndpoints } from "../graph-catalog.js";
 import { mcpHost, type McpCatalogEntry, type McpItemIdForm, type McpItemIdRule, type McpResultFormat, type McpResultShape } from "../mcp/catalog.js";
@@ -226,7 +227,7 @@ export const MCP_ARGS_LIMIT = 2_000;
  * do not.
  */
 const TENANT_RESULT_TOOLS = new Set<string>([
-  "list_cached_resources", "query_cache", "count_cached", "graph_get", "refresh_resource", "query_drift",
+  "list_cached_resources", "query_cache", "count_cached", "graph_get", "refresh_resource", "query_drift", "resolve_intune_access",
   ...Object.keys(SOPHOS_READ_TOOLS),
   ...SPLASHTOP_READ_TOOLS.map((tool) => tool.name),
 ]);
@@ -728,6 +729,20 @@ export const INTUNE_CHAT_TOOL_DEFINITIONS: readonly IntuneChatToolDefinition[] =
     params: { type: "object", required: ["query"], properties: { query: { type: "string", maxLength: 1000 } } },
   },
   {
+    name: "resolve_intune_access",
+    description: "Compute who can wipe, retire, delete or Fresh Start a device from Intune and Entra evidence. Use for tenant access questions. Report the supplied coverage gaps and distinguish direct, eligible and indirect paths.",
+    params: {
+      type: "object", required: ["target", "action"],
+      properties: {
+        target: { type: "string", description: "Exact managed device name or ID, any-server, any-tier0 or any-device." },
+        action: { enum: ["wipe", "retire", "delete", "freshStart"] },
+        tier0NamePattern: { type: "string", description: "User-supplied Tier-0 device name glob." },
+        tier0GroupIds: { type: "array", items: { type: "string" }, description: "User-supplied Tier-0 group IDs." },
+        serverNamePattern: { type: "string", description: "User-supplied server device name glob." },
+      },
+    },
+  },
+  {
     name: "list_cached_resources",
     description:
       "List active-tenant Graph cache resources, row counts, freshness, staleness, and last errors.",
@@ -893,7 +908,9 @@ export const INTUNE_CHAT_TOOL_DEFINITIONS: readonly IntuneChatToolDefinition[] =
 
 export function toolDefinitionsForPrompt(webSearch = false, compact = false, tenantTools = true): string {
   if (compact) return [
-    ...(tenantTools ? ["- list_cached_resources {}: list available resource names, counts, freshness and errors.",
+    ...(tenantTools ? [
+      '- resolve_intune_access {target,action}: compute Intune access. Target is a device name or ID, any-server, any-tier0 or any-device. Action is wipe, retire, delete or freshStart.',
+      "- list_cached_resources {}: list available resource names, counts, freshness and errors.",
       '- query_cache {resource, where?:{field:value}, filters?:[{field,op,value}], select?:string[], limit?:number, offset?:number}: read a page of up to 50 cached rows; default 25. Use nextOffset while hasMore is true. Filters support eq,neq,contains,startsWith,in,lt,lte,gt,gte. Use managedDevices for Intune devices, entraDevices for directory devices. Empty matches do not prove an empty tenant.',
       '- count_cached {resource, where?, filters?, groupBy?:string[], list?:boolean}: exact counts over every cached row, with a breakdown per groupBy field; Use list:true for complete lists. The host can add a table for larger lists within its limits. Use it for every count and breakdown. For mobileApps, appPlatform filters by cached app type (for example Windows). For Company Portal availability use availableInCompanyPortal:true, covering available, availableWithoutEnrollment and required assignments.'] : []),
     '- find_graph_endpoint {query, limit?:number}: discover permitted GET paths; do not guess unknown paths.',
@@ -1059,7 +1076,7 @@ export async function executeIntuneChatTool(
   } catch (caught) {
     // Not a tool result: a model that reasoned without answering fails the
     // Chat message with that cause instead of handing the loop a fallback.
-    if (reasoningWithoutAnswerInChain(caught)) throw caught;
+    if (caught instanceof HostedRedactionResidueError || reasoningWithoutAnswerInChain(caught)) throw caught;
     const completedAtMs = Date.now();
     const message = caught instanceof Error ? caught.message : String(caught);
     const trace: IntuneChatToolTraceEntry = {
@@ -1129,6 +1146,8 @@ function executeToolUnchecked(
       return refreshResource(ctx, params);
     case "query_drift":
       return queryDrift(ctx, params);
+    case "resolve_intune_access":
+      return resolveIntuneAccess(ctx, params);
   }
   return Promise.reject(new Error(`Chat has no tool named ${String(tool)}.`));
 }
@@ -1278,7 +1297,7 @@ async function executeMcpTool(ctx: IntuneChatToolContext, tool: McpChatToolName,
   } catch (caught) {
     ctx.signal?.throwIfAborted();
     // A model that reasoned without answering fails the Chat message with that cause.
-    if (reasoningWithoutAnswerInChain(caught)) throw caught;
+    if (caught instanceof HostedRedactionResidueError || reasoningWithoutAnswerInChain(caught)) throw caught;
     throw new Error(`the ${entry.serverName} query could not be written: ${caught instanceof Error ? caught.message : String(caught)}. Nothing was sent to ${entry.host}.`);
   }
   const validated = validateMcpArgs(entry, proposed);

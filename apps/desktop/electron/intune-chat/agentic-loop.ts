@@ -18,7 +18,7 @@ import type {
 
 import { GRAPH_CACHE_RESOURCES, asksAboutMicrosoftRoadmap, asksHowTo, pathForResource, resolveQuestionKind } from "./planner.js";
 import { buildIntuneChatSystemPrompt } from "../state-helpers.js";
-import { fenceTenantData, reasoningWithoutAnswerInChain, stripTenantDataFences } from "@openadminos/runtime";
+import { fenceTenantData, HostedRedactionResidueError, reasoningWithoutAnswerInChain, stripTenantDataFences } from "@openadminos/runtime";
 import { missingOptionalFieldNote, tenantDataSourceForTool } from "./tools.js";
 import { writeMcpQuery } from "./mcp-query-writer.js";
 import { writeChatDebugEntry } from "./debug-log.js";
@@ -121,6 +121,7 @@ const EVIDENCE_TOOLS = new Set<string>([
   "graph_get",
   "refresh_resource",
   "query_drift",
+  "resolve_intune_access",
   ...Object.keys(SOPHOS_READ_TOOLS) as IntuneChatInvestigationToolName[],
   ...SPLASHTOP_READ_TOOLS.map((tool) => tool.name),
 ]);
@@ -535,7 +536,7 @@ export async function runAgenticChat(
       writeChatDebugEntry({ kind: "model-call", iteration, attempt: attempts, durationMs: Date.now() - callStarted, schemaMs, system, prompt, responseSchema, error: caught instanceof Error ? caught.message : String(caught) });
       // A reply with reasoning and no answer has its own typed cause: the
       // message fails with it, whatever its text (a model name) matches.
-      if (reasoningWithoutAnswerInChain(caught)) throw caught;
+      if (caught instanceof HostedRedactionResidueError || reasoningWithoutAnswerInChain(caught)) throw caught;
       // A local prompt that overflowed the context window falls back; any other error is the provider's.
       const detail = caught instanceof Error ? caught.message : String(caught);
       // The agent runtime's own prompt fit refusal (ContextTooSmallError, PR #214) is a context limit too.
@@ -1753,7 +1754,7 @@ function localReplySchema(input: RunAgenticChatInput, questionKind: IntuneChatQu
     resources: typed,
     otherResources: GRAPH_CACHE_RESOURCES.map(entry => entry.resource).filter(resource => !typedNames.has(resource)),
     otherTools: [
-      "list_cached_resources", "find_graph_endpoint", "graph_get", "refresh_resource",
+      "list_cached_resources", "find_graph_endpoint", "graph_get", "refresh_resource", "resolve_intune_access",
       // With query_cache gone, a model that starts writing "query_" can only finish it as query_drift:
       // the 4B asked for the change history of managedDevices on a device count. Offered only when changes are asked about.
       ...(shape.countOnly && !/\b(chang\w*|modif\w*|drift\w*|removed|deleted)\b/i.test(input.adminQuestion ?? input.question) ? [] : ["query_drift"]),
@@ -1778,7 +1779,8 @@ function isToolName(value: string, mcp: McpChatContext | undefined, splashtop?: 
     value === "graph_get" ||
     value === "refresh_resource" ||
     value === "web_search" ||
-    value === "query_drift"
+    value === "query_drift" ||
+    value === "resolve_intune_access"
   );
 }
 

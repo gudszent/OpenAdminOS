@@ -1,37 +1,37 @@
 {
-  "updatedAt": "2026-12-02T09:00:43.903Z",
+  "updatedAt": "2026-12-04T18:00:43.974Z",
   "agents": {
     "find-inactive-devices": {
-      "installs": 36,
-      "installs7d": 0
+      "installs": 38,
+      "installs7d": 2
     },
     "intune-device-posture-auditor": {
-      "installs": 12,
-      "installs7d": 0
+      "installs": 13,
+      "installs7d": 1
     },
     "offboarding-agent": {
-      "installs": 23,
-      "installs7d": 0
+      "installs": 25,
+      "installs7d": 2
     },
     "compliance-overview": {
       "installs": 64,
       "installs7d": 1
     },
     "os-update-posture": {
-      "installs": 26,
-      "installs7d": 0
+      "installs": 27,
+      "installs7d": 1
     },
     "tenant-health-report": {
-      "installs": 39,
-      "installs7d": 1
+      "installs": 41,
+      "installs7d": 3
     },
     "user-license-overview": {
       "installs": 41,
       "installs7d": 1
     },
     "conditional-access-explainer": {
-      "installs": 63,
-      "installs7d": 0
+      "installs": 65,
+      "installs7d": 2
     },
     "dormant-app-registrations": {
       "installs": 45,
@@ -42,27 +42,35 @@
       "installs7d": 1
     },
     "secure-score-prioritizer": {
-      "installs": 32,
-      "installs7d": 1
+      "installs": 33,
+      "installs7d": 2
     },
     "sign-in-failure-explainer": {
       "installs": 30,
       "installs7d": 0
     },
     "stale-guest-cleanup": {
-      "installs": 27,
-      "installs7d": 0
-    },
-    "tenant-change-audit": {
-      "installs": 23,
-      "installs7d": 0
-    },
-    "team-evidence-review": {
-      "installs": 19,
+      "installs": 28,
       "installs7d": 1
     },
+    "tenant-change-audit": {
+      "installs": 24,
+      "installs7d": 1
+    },
+    "team-evidence-review": {
+      "installs": 20,
+      "installs7d": 2
+    },
     "team-script-draft": {
-      "installs": 15,
+      "installs": 16,
+      "installs7d": 1
+    },
+    "intune-rbac-auditor": {
+      "installs": 0,
+      "installs7d": 0
+    },
+    "intune-rbac-hardener": {
+      "installs": 0,
       "installs7d": 0
     }
   }

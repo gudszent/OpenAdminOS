@@ -1,9 +1,11 @@
+import type { RedactionDisclosure, RedactionSettingChange, RedactionSettings } from "./redaction.js";
 import type { NotGrantedService, ServiceId } from "./services.js";
 import type { ManagedPolicyStatus } from "./managed-policy.js";
 
 export * from "./services.js";
 export * from "./organizations.js";
 export * from "./managed-policy.js";
+export * from "./redaction.js";
 export * from "./splashtop.js";
 export * from "./sophos.js";
 
@@ -243,6 +245,7 @@ export interface GraphOperation {
   path: string;
   select?: string[];
   notes?: string;
+  optionalScopes?: string[];
 }
 
 export interface AgentContract {
@@ -1368,6 +1371,7 @@ export interface TenantCleanupSummary {
 }
 
 export interface AppState {
+  redaction?: RedactionSettings;
   appVersion: string;
   activeProviderId: ProviderId;
   /**
@@ -1534,6 +1538,7 @@ export interface ChatDataTable {
 }
 
 export interface IntuneChatMessage {
+  redaction?: RedactionDisclosure;
   dataTables?: ChatDataTable[];
   id: string;
   conversationId: string;
@@ -1709,6 +1714,7 @@ export type IntuneChatInvestigationToolName =
   | "graph_get"
   | "refresh_resource"
   | "query_drift"
+  | "resolve_intune_access"
   | "web_search"
   | SophosReadTool
   | SplashtopChatToolName
@@ -1895,6 +1901,11 @@ export const GRAPH_CACHE_RESOURCE_KINDS = [
   "groupPolicyConfigurations",
   "assignmentFilters",
   "roleScopeTags",
+  "intuneRoleDefinitions",
+  "intuneRoleAssignments",
+  "operationApprovalPolicies",
+  "rbacPimEligible",
+  "rbacPimActive",
   "managedDeviceOverview",
   "managedDeviceEncryptionStates",
   "troubleshootingEvents",
@@ -3871,6 +3882,7 @@ export interface OpenAdminOSApi {
   getChatInvestigationSettings(): Promise<ChatInvestigationSettings>;
   setChatInvestigationMode(mode: ChatInvestigationMode): Promise<ChatInvestigationSettings>;
   getSelfTrainingSettings(): Promise<SelfTrainingSettings>;
+  setRedaction(input: RedactionSettingChange): Promise<RedactionSettings>;
   setSelfTrainingEnabled(enabled: boolean): Promise<SelfTrainingSettings>;
   listSelfTrainingSuggestions(status?: SelfTrainingSuggestionStatus): Promise<SelfTrainingSuggestion[]>;
   approveSelfTrainingSuggestion(id: string): Promise<SelfTrainingSuggestion>;
@@ -4470,6 +4482,8 @@ export interface GraphStep {
     /** Optional extra HTTP headers (e.g. `ConsistencyLevel: eventual`). */
     headers?: Record<string, string>;
     scopes: string[];
+    /** For script reads only. Uses previously granted consent. */
+    optionalScopes?: string[];
   };
 }
 
@@ -4771,6 +4785,8 @@ export interface RunGraphApi {
 }
 
 export interface GraphRequestInput {
+  /** Host-selected, previously consented scopes for an optional read. */
+  optionalScopes?: string[];
   method: "GET" | WriteHttpMethod;
   path: string;
   /** Map of `$select`, `$filter`, `$top`, etc. Encoded into the URL. */
@@ -4792,6 +4808,8 @@ export interface GraphRequestInput {
 }
 
 export interface LlmOptions {
+  /** Keep response pseudonyms for queries bound for a public reference. */
+  preserveRedactionTokens?: boolean;
   prompt: string;
   system?: string;
   model?: string;
@@ -4809,6 +4827,8 @@ export interface LlmOptions {
    * of sending. Chat leaves it unset, so a provider may raise its context.
    */
   enforceContextWindow?: boolean;
+  /** Host check of the destination immediately before each Ollama prompt request. */
+  beforeOllamaSend?: () => Promise<void>;
   /** Host check before an Ollama adapter resends a request internally. */
   beforeOllamaResend?: () => Promise<void>;
   /**

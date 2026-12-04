@@ -3928,6 +3928,32 @@ These are visible in the mockups and need to be built as proper React components
 
 The status strip and Chat composer explain where model processing happens. With a local model and no enabled public reference, the strip says "tenant data and prompts stay here" on wide windows. The note remains in the accessible name at narrower widths. With No organization and no public references, Chat privacy details say "Local model. No organization. Questions and answers stay on this device." The first-run model scan describes local prompts and responses. When a hosted model is selected, the derived trust state names its destination everywhere. When public references are enabled, show their query destinations even with a local model. Connections lists update checks, registry refresh, docs index and install counts under App traffic and links to the network calls reference.
 
+Text requests to hosted models redact tenant identifiers by default. Settings >
+Privacy > Redaction controls application-wide categories and an organization-level
+hosted switch. On-device text models use the same categories only when the
+local-model setting is enabled. Hosted requests always remove recognized
+secrets, including when organization redaction is off. Write confirmation
+continues to show the values that the admin will approve. Model output is
+restored before a template uses it to build the write plan.
+
+Detection uses structured fields, the local tenant cache, and patterns for
+common identifier formats. Pseudonyms stay stable in a Chat thread and are
+stored locally. Answers restore known values on this device. Chat can show
+the prompt and system text handed to the adapter and the local pseudonym key.
+The inspector keeps up to 256,000 characters and 50 calls per answer.
+Enabled categories are checked again before dispatch. If the check finds a
+known sensitive value or matching pattern, the model request is blocked. Chat
+marks the answer as failed. The error names the provider when known and explains
+how to rephrase the request, use a local model, or review the redaction category.
+Free-text names missing from the index may be sent if they match no pattern.
+Posture is visible by default. Enabling posture redaction withholds the values
+of covered fields, which limits questions the model can answer about posture.
+The scripts category replaces recognized script bodies with a hash, byte
+count and line count.
+
+IT can force organization redaction on with `redaction.forceOn`, set individual
+`redaction.categories` switches, and force `redaction.localModels` on or off.
+
 Ollama can list local and cloud models from the same on-device server. Cloud
 tags ending in `-cloud` or `:cloud`, and aliases with remote metadata in
 `/api/tags`, are hosted. The status strip, Chat, and run review name Ollama
@@ -3972,6 +3998,10 @@ These were debated and decided. Don't relitigate without explicit reason.
 | Failed write agent recovery | Show diff of partial state, suggest manual review | Never auto-rollback |
 | Scheduled background runs | Per-user OS scheduler after tenant sign-in | Agents never run without a tenant; macOS uses LaunchAgent, Windows uses Task Scheduler |
 | Run notifications | Manual runs notify only when app is not focused; scheduled runs follow per-agent notification preferences | Admins get background completion/failure visibility without duplicating visible manual-run state |
+
+**Intune RBAC audit.** The read-only auditor and Intune Chat share a deterministic engine for destructive device action access and indirect administrative paths. The report supports server and Tier-0 targets, distinguishes MDE-only devices, and shows possible permission merging, activity and Multi Admin Approval coverage. PIM uses separately selected read consent and the report lists missing or capped evidence. Graph skills require at least one scope. Only script agents can declare a skill with optional scopes alone. The collector reads individual role assignments to resolve their role definitions and caps relationship reads at 600 with four concurrent requests. It reads auto-assignments for each custom scope tag, includes their target groups in the audit, and reports failed assignment reads as coverage gaps. It reads device scope tags separately for up to 1,000 devices, prioritizing an explicitly selected device, Tier-0 candidates and known server candidates. Unread tags make tag-scoped access an upper bound and leave tag-based server classification unevaluated. The audit reports possible deployment reach when an assignment filter is present and only applies definite exclusions. The model summarizes counts. Hardening recommendations carry stable IDs and open the hardener settings with the selected step prefilled.
+
+**Intune RBAC hardening.** The verified bundled MXC hardener creates custom roles, scoped role assignments, scope tags with device-group auto-assignment, and Multi Admin Approval policies. The beta scope-tag assign action targets direct security group membership using `groupAssignmentTarget` with `groupId`. It uses the auditor's blueprints and collector. The host independently rebuilds the plan using current tenant reads and explicit settings, checks manifest operations and write limits, requires typed confirmation and separate RBAC write consent, and verifies the plan again before apply. Device actions and Scripts approval policies need two distinct enabled human approvers across the selected groups because requesters cannot approve their own requests. Every Roles policy group needs two enabled direct human members who are tenant-wide Intune Administrators or whose approver group is assigned an Intune role that grants Approval for Multi Admin Approval with Default scope tag access. Global Administrators and break-glass principals are protected. Existing names are skipped, and each attempted change has its own outcome. Scoped permissions, Allow unlicensed admins, and approval requests remain manual. The hardener's confirmation is deterministic. The model summarizes only counts in the run log. Only scripts with an explicit bundled host policy can submit a write plan.
 
 macOS notification caveat: Electron 42 uses Apple's `UNNotification` framework. Native notifications require a code-signed app bundle on macOS; unsigned `electron .` dev runs can fail to deliver notifications even when `launchd` successfully runs the scheduler. The app must listen for native notification `failed` events so this is visible during development. Production verification must be done from the signed/notarized DMG.
 
@@ -4405,6 +4435,10 @@ They disable project instructions, skill instructions, hooks, plugins, apps, she
 browser/computer tools, web search and subagents. Unsupported isolation flags fail
 with an instruction to update Codex CLI. This prevents a global terminal setup from
 changing the app's evidence review or opening a separate action path.
+Codex failures in Chat and Settings use the CLI's error events and recent process
+output to explain how to recover. Chat shows a short sanitized reason and records
+the bounded, sanitized diagnostics in the main process log. Failure diagnostics
+keep hosted redaction identifiers masked.
 
 ## 5a. v0.1: Public preview foundation
 
