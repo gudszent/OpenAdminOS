@@ -5161,6 +5161,54 @@ and enum values (`status:"success"` on the signInStatus object, `riskState:
     raw rows. With the overview counts it was right three times out of three;
     a paraphrase ("which app saw the most logins this week") was still wrong
     once.
+- Inkling 2 Mini speed on llama.cpp (2026-12-04; Apple Silicon, 64 GB, build
+  12774, ggml-org/Inkling-2-Mini-GGUF NVFP4; two independent models reviewed
+  the plan before it was applied). The "3x faster from simple config" claim is
+  not supported on Apple Silicon: its sources trace to CUDA/VRAM-bound setups,
+  Unsloth's own kernels (up to 1.9x decode) or a separate engine and drafter.
+  - NVFP4 is not slow on Metal and stays. IQ4_NL gave the same prefill, +3-5%
+    decode and worse fidelity (KL vs BF16 0.0095 against 0.0029). In
+    `llama-bench`, ubatch 512 is best (at 8k depth prefill is -6% at 1024, -19%
+    at 2048, -37% at 4096); q8_0 KV gains nothing; flash-attn off is +10%
+    prefill and -7 to -12% decode.
+  - The largest lever is slots. The router default is 4 slots with unified KV:
+    a cold 16.9k-token prompt prefilled at about 243 t/s (77.8 s). With
+    `parallel = 1`: about 322 t/s (60.4 s, 1.3x); with flash-attn also off,
+    55.9 s. Likely cause: the sliding-window (1024) cache is sized per slot;
+    inferred, not confirmed from logs.
+  - Prefix cache is reused across turns with default flags (turn 2 took about
+    0.5 s). `--swa-full` at 131072 ctx runs out of memory, `--ctx-checkpoints`
+    changes nothing, `--cache-reuse` is unsupported for this model.
+    `reasoning_effort` minimal and low gave the same tokens and correct tool
+    calls on one question; low stays.
+  - Applied in local testing only: `parallel = 1` in the local runtime's
+    user config (user override, not app code). Concurrent
+    requests (Chat, Nova, runs) then queue and can evict the Chat prefix cache.
+  - For the app: cold prefill of the large frozen system prompt dominates
+    latency on this model, so keep the prefix stable and lean. No app change.
+  - Regression (bisect: b12845 good, b12977 bad): aa631e031 "ggml : clean up FA
+    bias API" (#33178, 2026-11-30) removed the dense-mask FA fallback; Metal
+    rejects FA with indexed bias. b12977 (v1.1.1) vs b12774: prefill -42 to
+    -46% at 8-16k depth, decode at 8k 33.8 to 9.1 t/s; prebuilt and source
+    builds both slow.
+  - Unmerged PR #32808 (Metal indexed bias in FLASH_ATTN_EXT) on b12977:
+    prefill 578 t/s at 16k depth (2.25x vs b12774), decode +5-7%, cold 16.9k
+    server turn 52 s to 29 s; KLD equal to b12977, Metal FA tests 5647/5647,
+    no Qwen3.5-9B regression. Review: approve with conditions.
+  - GlebRadchenko/llama.cpp fork (Inkling Metal fusions, b12845): cold turn
+    54.5 s to 24.5 s, decode +39-47%, but output shifts (KLD 0.0033 vs base,
+    2.65% top-token flips), like b12845 vs b12977 themselves. Not adopted.
+  - Slot save/restore (`--slot-save-path`, `/slots`) works for inkling2_loop on
+    b12774: restoring a saved 16.9k-token system prompt into a fresh server cut
+    prefill from about 52 s to 0.2 s, byte-identical, about 1.2 GB per prompt.
+    The Chat system prompt varies with the question's planned fields
+    (`frozenSystem` key, agentic-loop.ts). Open question for Ugur: whether to
+    persist prefilled prompt state on disk, given tenant data at rest.
+  - Decision: custom builds not kept (the Llama macOS app runs only a packaged
+    llama.cpp or its own bundled prebuilt, not a custom build). Local testing
+    stays on a pinned 1.1.0 build (b12774), moving to 1.1.1 once the package is
+    bumped, and accepts the slowdown until #32808 or similar lands. Qwen4
+    needs b12969+ (PR #33626).
 - `electron/intune-chat/eval/` holds a repeatable eval: a Graph-shaped synthetic
   tenant, 24 dev and 16 holdout questions with answers computed from the rows,
   scored on the final answer and on a lookup returning the number. Result on
