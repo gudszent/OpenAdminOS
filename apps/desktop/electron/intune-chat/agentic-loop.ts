@@ -427,6 +427,8 @@ export async function runAgenticChat(
   const invalidQueries = new Map<string, string>();
   // The value-miss note of the latest cache read that matched nothing, and whether its repair turn was used.
   let missedValues: string | undefined;
+  // The count that result gave for the corrected query; an answer that states it needs no repair.
+  let correctedCount: number | undefined;
   let missedValuesRepaired = false;
   // Successful cache reads, by tool and params, and the ones already repeated once.
   // A repeat repair names the filters the question's terms map to (static text, no tenant values).
@@ -497,7 +499,7 @@ export async function runAgenticChat(
       }
     }
     const schemaStarted = Date.now();
-    const responseSchema = input.providerIsLocal ? localReplySchema(input, questionKind) : undefined;
+    const responseSchema = input.providerIsLocal ? localReplySchema(input, questionKind, evidenceToolCalls === 0) : undefined;
     const schemaMs = Date.now() - schemaStarted;
     const options = {
       system,
@@ -783,7 +785,7 @@ export async function runAgenticChat(
     // A zero whose filter named a value no cached row holds is not an
     // answer yet: the tool listed the values the field does hold. The
     // model gets one turn to correct the filter or to say the value is absent.
-    if (action.kind === "final" && missedValues && !missedValuesRepaired) {
+    if (action.kind === "final" && missedValues && !missedValuesRepaired && !(correctedCount !== undefined && new RegExp(`(^|\\D)${correctedCount}(\\D|$)`).test(action.answer))) {
       missedValuesRepaired = true;
       await settleModelStep({ kind: "repair", reason: "lookup" });
       turns.push({ role: "repair", content: `The last lookup matched nothing because ${missedValues} Correct the filter and run it, or answer that no cached row has the value the admin asked about.` });
@@ -886,6 +888,12 @@ export async function runAgenticChat(
       await settleModelStep({ kind: "repair", reason: "roadmap-first" });
       turns.push({ role: "repair", content: "The public roadmap lookup failed. Retry it or report the lookup failure before checking tenant data." });
       continue;
+    }
+    // "Which accounts got locked out?" answered by a bare count has no rows to name: a small local
+    // model then said the accounts were not available. The rows come with the count.
+    if (input.providerIsLocal && action.tool === "count_cached" && action.params && typeof action.params === "object" && !Array.isArray(action.params)
+      && !("list" in action.params) && !("groupBy" in action.params) && questionShape(input.adminQuestion ?? input.question).listRows) {
+      action.params = { ...action.params, list: true };
     }
     await settleModelStep({ kind: "tool", tool: action.tool, params: action.params });
     if (isTenantTool(action.tool)) {
@@ -1022,7 +1030,8 @@ export async function runAgenticChat(
       } else { invalidQueries.delete(key); failedGraphFields.delete(key); }
     }
     if (action.tool === "query_cache" || action.tool === "count_cached") {
-      const read = execution.result as { cachedValues?: Array<{ field: string }>; resolvedNames?: unknown[]; totalCount?: number } | undefined;
+      const read = execution.result as { cachedValues?: Array<{ field: string }>; resolvedNames?: unknown[]; totalCount?: number; correctedCount?: number } | undefined;
+      correctedCount = execution.trace.error || read?.totalCount !== 0 ? undefined : read.correctedCount;
       // Fixed host text only: the resolved names are tenant data and stay in the fenced observation.
       missedValues = execution.trace.error || read?.totalCount !== 0
         ? undefined
@@ -1111,14 +1120,21 @@ function modelFacingResult(result: unknown): unknown {
  * naming the filter at the end of the prompt, only for terms the question
  * contains, is where a model reads it. Static text: no tenant values.
  */
-const TERM_LINKS: ReadonlyArray<{ term: RegExp; filter: string }> = [
-  { term: /\b(microsoft 365|m365|office 365|unified) groups?\b/i, filter: 'Microsoft 365 group: groups where {"isMicrosoft365Group":true}' },
-  { term: /\bsecurity groups?\b/i, filter: 'security group: groups where {"securityEnabled":true,"isMicrosoft365Group":false}' },
-  { term: /\bsecurity[- ]enabled\b/i, filter: 'security enabled: groups where {"securityEnabled":true}' },
-  { term: /\b(failed|unsuccessful|failing)\s+(sign[- ]?ins?|log[- ]?ins?|log[- ]?ons?)\b|\b(sign[- ]?ins?|log[- ]?ins?)\s+(that\s+)?(failed|were unsuccessful)\b|\bsign[- ]?in (errors?|failures?)\b|\bcould(n'?t| not) sign in\b/i, filter: 'failed sign-in: signIns where {"status.errorCode":{"neq":0}}; conditionalAccessStatus is only the policy outcome' },
-  { term: /\b(wrong|bad|invalid|incorrect) (password|credentials)\b/i, filter: 'wrong password: signIns where {"status.errorCode":50126}' },
-  { term: /\blocked(-| )out\b|\blocked accounts?\b|\baccounts? (is |was |were )?locked\b|\block-?outs?\b/i, filter: 'locked account: signIns where {"status.errorCode":50053}' },
-  { term: /\b(blocked|denied) by conditional access\b|\bconditional access (blocked|block|denied)/i, filter: 'blocked by Conditional Access: signIns where {"conditionalAccessStatus":"failure"}' },
+const TERM_LINKS: ReadonlyArray<{ term: RegExp; filter: string; resource: GraphCacheResourceKind; fields: readonly string[]; grouped?: boolean }> = [
+  // On the real tenant the 4B listed "guests not signed in for 90 days" without the guest filter, and split
+  // "which application had the most sign-ins" by the resource the app called.
+  { term: /\bguests?\b/i, filter: 'guest: users where {"userType":"Guest"}', resource: "users", fields: ["userType"] },
+  { term: /(?<!client )\b(apps?|applications?)\b.*\b(sign[- ]?ins?|log[- ]?ins?|log[- ]?ons?)\b|\b(sign[- ]?ins?|log[- ]?ins?|log[- ]?ons?)\b.*(?<!client )\b(apps?|applications?)\b/i, filter: 'application signed in to: signIns field appDisplayName; resourceDisplayName is the API that app called', resource: "signIns", fields: [] },
+  // One user has many sign-in rows: the 4B read 8 raw rows (14k characters) and miscounted them per user. The note
+  // alone changed nothing in the app, so the reply schema also requires a grouped count (see questionShape).
+  { term: /\b(which|what) (users?|accounts?|people)\b.*\b(sign(ed)?[- ]?ins?|log(ged)?[- ]?ins?|locked)\b|\bwho\b.*\b(sign(ed)?[- ]?in|logged[- ]?in|locked)/i, filter: 'users in sign-in logs: count_cached on signIns with groupBy ["userPrincipalName"] names each user once with an exact count', resource: "signIns", fields: [], grouped: true },
+  { term: /\b(microsoft 365|m365|office 365|unified) groups?\b/i, filter: 'Microsoft 365 group: groups where {"isMicrosoft365Group":true}', resource: "groups", fields: ["isMicrosoft365Group"] },
+  { term: /\bsecurity groups?\b/i, filter: 'security group: groups where {"securityEnabled":true,"isMicrosoft365Group":false}', resource: "groups", fields: ["securityEnabled", "isMicrosoft365Group"] },
+  { term: /\bsecurity[- ]enabled\b/i, filter: 'security enabled: groups where {"securityEnabled":true}', resource: "groups", fields: ["securityEnabled"] },
+  { term: /\b(failed|unsuccessful|failing)\s+(sign[- ]?ins?|log[- ]?ins?|log[- ]?ons?)\b|\b(sign[- ]?ins?|log[- ]?ins?)\s+(that\s+)?(failed|were unsuccessful)\b|\bsign[- ]?in (errors?|failures?)\b|\bcould(n'?t| not) sign in\b/i, filter: 'failed sign-in: signIns where {"status.errorCode":{"neq":0}}; conditionalAccessStatus is only the policy outcome', resource: "signIns", fields: ["status.errorCode"] },
+  { term: /\b(wrong|bad|invalid|incorrect) (password|credentials)\b/i, filter: 'wrong password: signIns where {"status.errorCode":50126}', resource: "signIns", fields: ["status.errorCode"] },
+  { term: /\blocked(-| )out\b|\blocked accounts?\b|\baccounts? (is |was |were )?locked\b|\block-?outs?\b/i, filter: 'locked account: signIns where {"status.errorCode":50053}', resource: "signIns", fields: ["status.errorCode"] },
+  { term: /\b(blocked|denied) by conditional access\b|\bconditional access (blocked|block|denied)/i, filter: 'blocked by Conditional Access: signIns where {"conditionalAccessStatus":"failure"}', resource: "signIns", fields: ["conditionalAccessStatus"] },
 ];
 
 /** Only unambiguous periods: "in the last 30 days" and "not signed in for 90 days"; anything else gets no note. */
@@ -1161,6 +1177,42 @@ function plannedDateFields(input: RunAgenticChatInput): string[] {
   });
 }
 
+/**
+ * What the wording of a question fixes about its cache query, for the reply
+ * schema of a local model, which follows a grammar more reliably than a note:
+ * a "how many" question is answered by count_cached, and the fields its
+ * terms and its day window name must be filtered on. Field names only, from
+ * the fixed lists above; never a tenant value.
+ */
+export function questionShape(question: string, dateFields: readonly string[] = []): { countOnly: boolean; grouped: boolean; listRows: boolean; requiredFilters: Record<string, string[]> } {
+  const requiredFilters: Record<string, string[]> = {};
+  const require = (resource: string, field: string) => {
+    const fields = (requiredFilters[resource] ??= []);
+    if (!fields.includes(field)) fields.push(field);
+  };
+  for (const link of TERM_LINKS) if (link.term.test(question)) for (const field of link.fields) require(link.resource, field);
+  if (IDLE_DAYS.test(question) || RECENT_DAYS.test(question)) {
+    for (const field of dateFields.slice(0, 3)) { const dot = field.indexOf("."); require(field.slice(0, dot), field.slice(dot + 1)); }
+  }
+  const asksCount = /^\s*(how many|count|what is the (number|count) of|what's the (number|count) of)\b/i.test(question);
+  const asksRows = /^\s*(which|who|list)\b/i.test(question);
+  // The largest group or a split is one grouped count ("most recent" is a sort, not a group).
+  const grouped = (/\b(most|least|fewest|per|break ?down|broken down|each)\b/i.test(question) && !/\b(most|least) recent/i.test(question))
+    || TERM_LINKS.some(link => link.grouped && link.term.test(question));
+  return { countOnly: grouped || (asksCount && !/\b(which|who|list|name them)\b/i.test(question)), grouped, listRows: asksRows && !grouped, requiredFilters };
+}
+
+/**
+ * A small model split "sign-ins per city" over the successful ones only. When a
+ * question about sign-ins names no outcome, the note says to count them all.
+ * A note, not a schema rule: an outcome word this list misses must stay askable.
+ */
+export function unaskedOutcomeNote(question: string): string {
+  if (!/\b(sign[- ]?ins?|log[- ]?ins?|log[- ]?ons?)\b/i.test(question)) return "";
+  if (/fail|success|error|wrong|invalid|incorrect|lock|block|denied|reject|refus|password|credential|mfa|result|outcome|status|reason|could(n'?t| not)|unable|problem|issue/i.test(question)) return "";
+  return "The question names no sign-in result: count all sign-ins, successful and failed, with no filter on status.errorCode.";
+}
+
 export function termLinks(question: string, dateFields: readonly string[] = []): string {
   const links = TERM_LINKS.filter(link => link.term.test(question)).map(link => link.filter);
   // A period relative to today is a day window on the date field, which the host resolves from its clock.
@@ -1172,7 +1224,7 @@ export function termLinks(question: string, dateFields: readonly string[] = []):
   const candidates = dateFields.slice(0, 3);
   const window = idleDays ? `{"olderThanDays":${idleDays}}` : recentDays ? `{"withinLastDays":${recentDays}}` : undefined;
   if (window) {
-    const label = idleDays ? `"${idleDays} days" without it` : `"last ${recentDays} days"`;
+    const label = idleDays ? `"${idle![0].toLowerCase()}"` : `"last ${recentDays} days"`;
     const filters = candidates.map(field => { const dot = field.indexOf("."); return `${field.slice(0, dot)} where {"${field.slice(dot + 1)}":${window}}`; });
     links.push(`${label}: ${filters.length ? filters.join(" or ") : `${window} on the date field`}`);
   }
@@ -1398,6 +1450,9 @@ function agenticSystemParts(input: RunAgenticChatInput, questionKind: IntuneChat
     docsIndexInPlay ? "Local docs index (on this device): Intune, Entra and Defender documentation passages, numbered in the prompt. It is loaded when no installed server covers the question, or when the servers chosen for it did not answer." : "",
     missing.length > 0 ? `Call ${missing.join(" and ")} before you answer: it is the source chosen for this question.` : "",
     docsOnly || input.noTenant ? "" : termLinks(input.adminQuestion ?? input.question, plannedDateFields(input)),
+    // A small model answered "which users" with the counts alone, although the rows were in the result.
+    !docsOnly && !input.noTenant && input.providerIsLocal && questionShape(input.adminQuestion ?? input.question).listRows ? "The question asks which ones: name every matching row in the answer, not only how many." : "",
+    !docsOnly && !input.noTenant && input.providerIsLocal ? unaskedOutcomeNote(input.adminQuestion ?? input.question) : "",
     questionKind === undefined ? kindProtocol([...servers.map((server) => server.id), ...(docsIndexInPlay ? ["docs-index"] : [])]) : "",
   ].filter(Boolean).join("\n");
   return { fixed, notes };
@@ -1678,7 +1733,7 @@ function findBalancedJsonCandidates(text: string): string[] {
  * cache queries name only cached fields with values of the right type.
  * A docs question, or a tenant with nothing cached yet, decodes freely.
  */
-function localReplySchema(input: RunAgenticChatInput, questionKind: IntuneChatQuestionKind | undefined): Record<string, unknown> | undefined {
+function localReplySchema(input: RunAgenticChatInput, questionKind: IntuneChatQuestionKind | undefined, firstRead: boolean): Record<string, unknown> | undefined {
   if (questionKind === "docs" || input.noTenant) return undefined;
   // Every cached resource is typed, planned or not: the planner can miss a
   // resource the question needs, and its fields are known either way.
@@ -1688,13 +1743,20 @@ function localReplySchema(input: RunAgenticChatInput, questionKind: IntuneChatQu
   });
   if (!typed.length) return undefined;
   const typedNames = new Set<string>(typed.map(entry => entry.resource));
+  const shape = questionShape(input.adminQuestion ?? input.question, plannedDateFields(input));
   return buildReplySchema({
+    countOnly: shape.countOnly,
+    // Only until a read has answered: a follow-up may need the same resource without the term's filter.
+    ...(firstRead ? { requiredFilters: shape.requiredFilters, requireGroupBy: shape.grouped } : {}),
     // The classifying reply must carry the kind and its sources.
     requireKind: questionKind === undefined,
     resources: typed,
     otherResources: GRAPH_CACHE_RESOURCES.map(entry => entry.resource).filter(resource => !typedNames.has(resource)),
     otherTools: [
-      "list_cached_resources", "find_graph_endpoint", "graph_get", "refresh_resource", "query_drift",
+      "list_cached_resources", "find_graph_endpoint", "graph_get", "refresh_resource",
+      // With query_cache gone, a model that starts writing "query_" can only finish it as query_drift:
+      // the 4B asked for the change history of managedDevices on a device count. Offered only when changes are asked about.
+      ...(shape.countOnly && !/\b(chang\w*|modif\w*|drift\w*|removed|deleted)\b/i.test(input.adminQuestion ?? input.question) ? [] : ["query_drift"]),
       ...(input.tools.webSearch ? ["web_search"] : []),
       ...(input.tools.mcp?.tools.map(tool => tool.name) ?? []),
       ...(input.tools.splashtop?.tools ?? []),

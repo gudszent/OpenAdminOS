@@ -105,4 +105,22 @@ export const EVAL_QUESTIONS: EvalQuestion[] = [
   { id: "h19", split: "holdout", question: "List the Office 365 groups that are security-enabled.", expect: t => ({ numbers: [count(t.groups, g => (g.groupTypes as string[]).includes("Unified") && g.securityEnabled === true)] }) },
   { id: "h20", split: "holdout", question: "How many users were added in the past 100 days?", expect: t => ({ numbers: [count(t.users, u => ago(t, u.createdDateTime) <= 100 * DAY)] }) },
   { id: "h21", split: "holdout", question: "Which app saw the most logins?", expect: t => { const [app, n] = top(byKey(t.signIns, s => String(s.appDisplayName))); return { texts: [app], numbers: [n] }; } },
+  // Written after the reply schema was shaped by the question's wording (count-only tools, required filters and
+  // groupBy, rows for "which"), to check those rules on wording they were not built on, including where they must not fire.
+  { id: "h22", split: "holdout", question: "What is the count of encrypted Windows devices?", expect: t => ({ numbers: [count(t.managedDevices, d => d.operatingSystem === "Windows" && d.isEncrypted === true)] }) },
+  { id: "h23", split: "holdout", question: "Which city saw the most failed sign-ins?", expect: t => { const [city, n] = top(byKey(t.signIns.filter(s => status(s).errorCode !== 0), s => location(s).city)); return { texts: [city], numbers: [n] }; } },
+  { id: "h24", split: "holdout", question: "List the guest accounts.", expect: t => ({ texts: t.users.filter(u => u.userType === "Guest").map(u => `${String(u.displayName)}|${String(u.userPrincipalName)}`) }) },
+  { id: "h25", split: "holdout", question: "Who signed in from Szeged?", expect: t => {
+    const there = new Set(t.signIns.filter(s => location(s).city === "Szeged").map(s => String(s.userDisplayName)));
+    return {
+      texts: [...new Set(t.signIns.filter(s => location(s).city === "Szeged").map(s => `${String(s.userDisplayName)}|${String(s.userPrincipalName)}`))],
+      absent: [...new Set(t.signIns.flatMap(s => there.has(String(s.userDisplayName)) ? [] : [String(s.userDisplayName), String(s.userPrincipalName)]))],
+    };
+  } },
+  { id: "h26", split: "holdout", question: "How many sign-ins were there for each client app?", expect: t => ({ numbers: [...byKey(t.signIns, s => String(s.clientAppUsed)).values()] }) },
+  { id: "h27", split: "holdout", question: "How many devices are noncompliant, and which ones?", expect: t => ({ numbers: [count(t.managedDevices, d => d.complianceState === "noncompliant")], texts: t.managedDevices.filter(d => d.complianceState === "noncompliant").map(d => String(d.deviceName)) }) },
+  // "most recently" is a sort, not a group.
+  { id: "h28", split: "holdout", question: "Which device synced most recently?", expect: t => ({ texts: [String([...t.managedDevices].sort((a, b) => Date.parse(String(b.lastSyncDateTime)) - Date.parse(String(a.lastSyncDateTime)))[0]!.deviceName)] }) },
+  { id: "h29", split: "holdout", question: "Count the sign-ins made from a browser.", expect: t => ({ numbers: [count(t.signIns, s => s.clientAppUsed === "Browser")] }) },
+  { id: "h30", split: "holdout", question: "Which ownership type has the fewest devices?", expect: t => { const [owner, n] = [...byKey(t.managedDevices, d => String(d.managedDeviceOwnerType)).entries()].sort((x, y) => x[1] - y[1])[0]!; return { texts: [owner], numbers: [n] }; } },
 ];

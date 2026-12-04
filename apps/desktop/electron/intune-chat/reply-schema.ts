@@ -22,6 +22,24 @@ export interface ReplySchemaInput {
    * decoder cannot omit them and no repair turn is spent asking again.
    */
   requireKind?: boolean;
+  /**
+   * A "how many" question: only count_cached reads the cache. A small model
+   * otherwise paged rows with query_cache and counted them by eye.
+   */
+  countOnly?: boolean;
+  /**
+   * A question about the largest group or a split ("which app had the most
+   * sign-ins", "per city"): count_cached must carry groupBy. Without it a
+   * small model listed every row and named the wrong winner.
+   */
+  requireGroupBy?: boolean;
+  /**
+   * Filter fields the question's terms name, per resource ("locked out" is
+   * signIns status.errorCode). A cache query on that resource must filter
+   * on them; the value stays the model's. A small model read the note that
+   * names the filter and still left the condition out.
+   */
+  requiredFilters?: Readonly<Record<string, readonly string[]>>;
 }
 
 type Schema = Record<string, unknown>;
@@ -62,11 +80,12 @@ function valueSchema(field: CacheSchemaField): Schema {
  * tried: it let the model put a number on a text field and tool parameters
  * inside where, and the eval got worse.)
  */
-function whereSchema(paths: readonly string[], fields: ReadonlyMap<string, CacheSchemaField>): Schema {
+function whereSchema(paths: readonly string[], fields: ReadonlyMap<string, CacheSchemaField>, mustFilter: readonly string[]): Schema {
   const typed = (order: readonly string[]): Schema => ({
     type: "object",
     properties: Object.fromEntries(order.map(path => [path, valueSchema(fields.get(path)!)])),
     additionalProperties: false,
+    ...(mustFilter.length ? { required: [...mustFilter] } : {}),
   });
   const ordered = naturalFilterOrder(paths, fields);
   return ordered.length > 1 ? { anyOf: [typed(ordered), typed([...ordered].reverse())] } : typed(ordered);
@@ -101,12 +120,15 @@ const kindProperties: Schema = {
   sources: { type: "array", items: { type: "string" } },
 };
 
-function cacheQuery(tool: "query_cache" | "count_cached", resource: string, schema: CacheSchema | undefined, required: readonly string[]): Schema {
+function cacheQuery(tool: "query_cache" | "count_cached", resource: string, schema: CacheSchema | undefined, required: readonly string[], requiredFilters: readonly string[] = [], requireGroupBy = false): Schema {
   const paths = schema ? filterableSchemaPaths(schema) : [];
   // A resource cached with no rows has no fields to name; an empty enum is not a valid schema.
-  if (schema && paths.length === 0) return cacheQuery(tool, resource, undefined, required);
+  if (schema && paths.length === 0) return cacheQuery(tool, resource, undefined, required, [], requireGroupBy);
   const fields = new Map(schema?.fields.map(field => [field.path, field]) ?? []);
-  const where: Schema = schema ? whereSchema(paths, fields) : { type: "object" };
+  // Only fields this cache holds can be required.
+  const mustFilter = requiredFilters.filter(path => paths.includes(path));
+  const where: Schema = schema ? whereSchema(paths, fields, mustFilter) : { type: "object" };
+  const requiredParams = mustFilter.length ? ["resource", "where"] : ["resource"];
   const fieldName: Schema = schema ? { enum: paths } : { type: "string" };
   // Grouping by a timestamp counts each instant on its own; a period is a day-window filter instead.
   const groupable = paths.filter(path => !fields.get(path)?.types.includes("datetime"));
@@ -123,7 +145,7 @@ function cacheQuery(tool: "query_cache" | "count_cached", resource: string, sche
         ...(groupField ? { groupBy: { type: "array", items: groupField, minItems: 1, maxItems: 3 } } : {}),
         list: { type: "boolean" },
       },
-      required: ["resource"],
+      required: requireGroupBy && groupField ? [...requiredParams, "groupBy"] : requiredParams,
       additionalProperties: false,
     }
     : {
@@ -136,7 +158,7 @@ function cacheQuery(tool: "query_cache" | "count_cached", resource: string, sche
         limit: { type: "integer", minimum: 1, maximum: 200 },
         offset: { type: "integer", minimum: 0 },
       },
-      required: ["resource"],
+      required: requiredParams,
       additionalProperties: false,
     };
   return {
@@ -150,11 +172,12 @@ function cacheQuery(tool: "query_cache" | "count_cached", resource: string, sche
 export function buildReplySchema(input: ReplySchemaInput): Schema {
   const envelopes: Schema[] = [];
   const required = input.requireKind ? ["kind", "sources"] : [];
+  const tools = input.countOnly ? ["count_cached"] as const : ["count_cached", "query_cache"] as const;
   for (const { resource, schema } of input.resources) {
-    envelopes.push(cacheQuery("count_cached", resource, schema, required), cacheQuery("query_cache", resource, schema, required));
+    for (const tool of tools) envelopes.push(cacheQuery(tool, resource, schema, required, input.requiredFilters?.[resource], input.requireGroupBy));
   }
   for (const resource of input.otherResources) {
-    envelopes.push(cacheQuery("count_cached", resource, undefined, required), cacheQuery("query_cache", resource, undefined, required));
+    for (const tool of tools) envelopes.push(cacheQuery(tool, resource, undefined, required, [], input.requireGroupBy));
   }
   if (input.otherTools.length) {
     envelopes.push({

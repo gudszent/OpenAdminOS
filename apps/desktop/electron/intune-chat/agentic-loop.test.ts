@@ -11,7 +11,7 @@ import {
   type TenantRecord,
 } from "@openadminos/agent-sdk";
 
-import { dateEvent, MAX_AGENTIC_ITERATIONS, partialFinalAnswer, runAgenticChat, termLinks } from "./agentic-loop.js";
+import { dateEvent, MAX_AGENTIC_ITERATIONS, partialFinalAnswer, questionShape, runAgenticChat, termLinks, unaskedOutcomeNote } from "./agentic-loop.js";
 import { addCacheTable, cacheMobileAppAssignments, cacheTableAnswer, chatCacheTable, resolveCachedAppAssignments } from "./cache-table.js";
 import { IntelligenceSqliteStore } from "./sqlite-store.js";
 import type { IntuneChatToolContext } from "./tools.js";
@@ -818,6 +818,27 @@ it('gives one repair turn when a zero count filtered on a value no cached row ho
     const result = await runAgenticChat(baseInput(store, llm));
     assert.match(prompts[2] ?? '', /no cached row holds a value given in that filter\. cachedValues in that result lists the values the field holds/);
     assert.equal(result.ok && result.answer, '1 device is compliant.');
+  } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it('spends no repair turn when the answer states the count the zero result gave for the corrected filter', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agentic-corrected-'));
+  const store = seededStore(dir);
+  try {
+    const input = baseInput(store, scriptedLlm([]));
+    // "complian" is part of the cached values, so the result counts the contains variant itself.
+    const corrected = store.countGraphCache({ tenantId: input.tenant.id, resource: 'managedDevices', filters: [{ field: 'complianceState', op: 'contains', value: 'complian' }], groupBy: [] }).total;
+    assert.ok(corrected > 0);
+    let calls = 0;
+    const llm = scriptedLlm([
+      JSON.stringify({ tool: 'count_cached', params: { resource: 'managedDevices', where: { complianceState: 'complian' } } }),
+      JSON.stringify({ final: true, answer: `${corrected} devices match.` }),
+    ]);
+    const complete = llm.complete.bind(llm);
+    llm.complete = async (options) => { calls += 1; return complete(options); };
+    const result = await runAgenticChat(baseInput(store, llm));
+    assert.equal(result.ok && result.answer, `${corrected} devices match.`);
+    assert.equal(calls, 2);
   } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -1636,12 +1657,42 @@ describe("term links", () => {
     assert.match(termLinks("Which users had failed sign-ins this week?"), /status\.errorCode":\{"neq":0\}/);
     assert.match(termLinks("Which accounts got locked out?"), /50053/);
     assert.equal(termLinks("Which devices have a locked screen?"), "");
+    assert.match(termLinks("Which guests have not signed in for 90 days?"), /userType":"Guest"/);
+    assert.match(termLinks("Which app saw the most logins?"), /signIns field appDisplayName/);
+    assert.equal(termLinks("Which apps are installed on the most devices?"), "");
+    assert.match(termLinks("Which users had failed sign-ins this week?"), /groupBy \["userPrincipalName"\]/);
+    assert.match(termLinks("Who signed in from Szeged?"), /groupBy \["userPrincipalName"\]/);
+    assert.doesNotMatch(termLinks("Which guests have not signed in for 90 days?"), /groupBy/);
+    // "client app" is clientAppUsed, another field.
+    assert.equal(termLinks("How many sign-ins were there for each client app?"), "");
     assert.match(termLinks("Which guests have not signed in for 90 days?"), /olderThanDays":90/);
     assert.match(termLinks("Users who signed in in the last 30 days but have no MFA"), /withinLastDays":30/);
     assert.doesNotMatch(termLinks("Users who signed in in the last 30 days but have no MFA"), /olderThanDays/);
     assert.equal(termLinks("Which certificates expire in 30 days?"), "");
     assert.equal(termLinks("How many devices do we have?"), "");
     assert.match(termLinks("How many users were added in the past 100 days?", ["users.createdDateTime"]), /users where \{"createdDateTime":\{"withinLastDays":100\}\}/);
+  });
+
+  it("reads the query shape a question's wording fixes", () => {
+    assert.deepEqual(questionShape("How many sign-ins came from unmanaged devices?"), { countOnly: true, grouped: false, listRows: false, requiredFilters: {} });
+    assert.deepEqual(questionShape("Which accounts got locked out?"), { countOnly: true, grouped: true, listRows: false, requiredFilters: { signIns: ["status.errorCode"] } });
+    assert.deepEqual(questionShape("List the disabled user accounts."), { countOnly: false, grouped: false, listRows: true, requiredFilters: {} });
+    // The largest group and a split are one grouped count, not a list of rows; "most recent" is neither.
+    assert.deepEqual(questionShape("Which application had the most sign-ins, and how many?"), { countOnly: true, grouped: true, listRows: false, requiredFilters: {} });
+    assert.equal(questionShape("Show the number of sign-ins per city.").grouped, true);
+    assert.equal(questionShape("Which device synced most recently?").grouped, false);
+    assert.deepEqual(questionShape("How many security groups do we have?").requiredFilters, { groups: ["securityEnabled", "isMicrosoft365Group"] });
+    assert.deepEqual(questionShape("How many enabled guest accounts have not signed in for 90 days?", ["users.signInActivity.lastSuccessfulSignInDateTime"]).requiredFilters, { users: ["userType", "signInActivity.lastSuccessfulSignInDateTime"] });
+    // A count that also asks for the rows keeps query_cache; a period with no date field requires nothing.
+    assert.equal(questionShape("How many devices are noncompliant, and which ones?").countOnly, false);
+    assert.deepEqual(questionShape("Show devices enrolled in the last 30 days").requiredFilters, {});
+  });
+
+  it("says to count all sign-ins only when a sign-in question names no outcome", () => {
+    assert.match(unaskedOutcomeNote("Show the number of sign-ins per city."), /no filter on status\.errorCode/);
+    assert.equal(unaskedOutcomeNote("How many sign-ins failed?"), "");
+    assert.equal(unaskedOutcomeNote("Which accounts got locked out of their logins?"), "");
+    assert.equal(unaskedOutcomeNote("How many devices are noncompliant?"), "");
   });
 
   it("picks the kind of date from the question's verb, never creation for inactivity", () => {

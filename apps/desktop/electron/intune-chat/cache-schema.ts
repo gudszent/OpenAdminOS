@@ -132,8 +132,10 @@ const VALUE_MEANINGS: Record<string, Record<string, string>> = {
  * is any nonzero error code (a Conditional Access block is 53003).
  */
 const FIELD_MEANINGS: Record<string, string> = {
-  "status.errorCode": "The sign-in result: 0 succeeded, any other code failed",
+  "status.errorCode": "The sign-in result: 0 succeeded, any other code failed. Filter on it only when the admin asks about failed or successful sign-ins",
   conditionalAccessStatus: "The Conditional Access outcome, not the sign-in result",
+  // The path is not unique to sign-ins, so the wording holds wherever a resource is named next to an app.
+  resourceDisplayName: "The API that was accessed, not the app signed in to",
 };
 
 export function withValueMeaning(path: string, value: string | number | boolean): string {

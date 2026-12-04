@@ -48,6 +48,26 @@ describe("reply schema", () => {
     assert.ok((reply.anyOf as Schema[]).some(entry => entry.properties.final?.const === true && entry.required.includes("answer")));
   });
 
+  it("offers only count_cached for a count question and requires the filters its terms name", () => {
+    const shaped = buildReplySchema({ resources: [{ resource: "signIns", schema }], otherResources: ["users"], otherTools: [], countOnly: true, requiredFilters: { signIns: ["status.errorCode", "notCached"], users: ["userType"] } }) as Schema;
+    const tools = (shaped.anyOf as Schema[]).flatMap(entry => entry.properties.tool?.const ?? []);
+    assert.deepEqual([...new Set(tools)], ["count_cached"]);
+    const params = (shaped.anyOf as Schema[]).find(entry => entry.properties.params?.properties.resource.const === "signIns")!.properties.params;
+    assert.deepEqual(params.required, ["resource", "where"]);
+    // Both field orders require it; a field the cache does not hold is never required.
+    for (const order of params.properties.where.anyOf as Schema[]) assert.deepEqual(order.required, ["status.errorCode"]);
+    // An untyped resource has no fields to require, and nothing is required without the option.
+    assert.deepEqual((shaped.anyOf as Schema[]).find(entry => entry.properties.params?.properties.resource.const === "users")!.properties.params.required, ["resource"]);
+    assert.deepEqual(envelope("count_cached", "signIns").properties.params.required, ["resource"]);
+    assert.equal(envelope("count_cached", "signIns").properties.params.properties.where.anyOf[0].required, undefined);
+  });
+
+  it("requires groupBy on count_cached for a question about the largest group or a split", () => {
+    const grouped = buildReplySchema({ resources: [{ resource: "signIns", schema }], otherResources: ["users"], otherTools: [], countOnly: true, requireGroupBy: true }) as Schema;
+    for (const entry of (grouped.anyOf as Schema[]).filter(item => item.properties.tool?.const === "count_cached")) assert.ok(entry.properties.params.required.includes("groupBy"));
+    assert.equal(envelope("count_cached", "signIns").properties.params.required.includes("groupBy"), false);
+  });
+
   it("requires kind and sources on every envelope only while the question is being classified", () => {
     for (const entry of reply.anyOf as Schema[]) assert.equal(entry.required.includes("kind"), false);
     const classifying = buildReplySchema({ resources: [{ resource: "signIns", schema }], otherResources: ["users"], otherTools: ["graph_get"], requireKind: true }) as Schema;

@@ -1590,16 +1590,21 @@ type CachedFieldValues = { field: string } & Record<string, string | string[]>;
  * riskState), otherwise how many rows contain the text. Each filter is
  * checked on its own, so a miss caused by another filter gives no advice.
  */
-function missedValueHint(ctx: IntuneChatToolContext, resource: GraphCacheResourceKind, filters: readonly GraphCacheQueryPredicate[] | undefined): { text: string; cachedValues: CachedFieldValues[]; resolvedNames: ResolvedName[] } | undefined {
+function missedValueHint(ctx: IntuneChatToolContext, resource: GraphCacheResourceKind, filters: readonly GraphCacheQueryPredicate[] | undefined): { text: string; cachedValues: CachedFieldValues[]; resolvedNames: ResolvedName[]; correctedCount?: number } | undefined {
   const hints: string[] = [];
   const cachedValues: CachedFieldValues[] = [];
   const count = (predicates: GraphCacheQueryPredicate[]) => ctx.store.countGraphCache({ tenantId: ctx.tenantId, resource, filters: predicates, groupBy: [] }).total;
   const resolvedNames: ResolvedName[] = [];
+  // The count of the corrected query, when a hint carries one: the answer is then in this result.
+  let correctedCount: number | undefined;
   for (const filter of filters ?? []) {
     const resolved = resolveDisplayName(ctx, resource, filter, count);
     if (resolved) {
       resolvedNames.push(resolved);
-      hints.push(`${filter.field} holds user principal names, not display names; resolvedNames gives the users with that display name.`);
+      // The same query with the resolved principal names, so the count is in this result and costs no second call.
+      const matches = count((filters ?? []).map(entry => (entry === filter ? { ...entry, op: 'in' as const, value: resolved.userPrincipalNames } : entry)));
+      correctedCount = matches;
+      hints.push(`${filter.field} holds user principal names, not display names; resolvedNames gives the users with that display name. With their principal names in ${filter.field} instead, ${matches} cached ${matches === 1 ? 'row matches' : 'rows match'}.`);
       continue;
     }
     if (filter.op !== 'eq' && filter.op !== 'in') continue;
@@ -1607,6 +1612,15 @@ function missedValueHint(ctx: IntuneChatToolContext, resource: GraphCacheResourc
     if (!wanted.length) continue;
     try {
       if (count([filter]) > 0) continue;
+      // The value belongs to another field of this resource ("Microsoft Teams" asked of resourceDisplayName
+      // is an appDisplayName): name that field and count the same query there, so the answer is in this result.
+      const elsewhere = wanted.length === 1 && filter.op === 'eq' ? valueInOtherField(ctx, resource, filter.field, wanted[0]!) : undefined;
+      if (elsewhere) {
+        const matches = count((filters ?? []).map(entry => (entry === filter ? { ...entry, field: elsewhere.path, value: elsewhere.value } : entry)));
+        correctedCount = matches;
+        hints.push(`${filter.field} matched nothing, but ${elsewhere.path} holds that value: with the filter on ${elsewhere.path} instead, ${matches} cached ${matches === 1 ? 'row matches' : 'rows match'}.`);
+        continue;
+      }
       const values = ctx.store.graphCacheFieldValues(ctx.tenantId, resource, filter.field, 11);
       if (!values.length) continue;
       if (values.length <= 10) {
@@ -1614,7 +1628,10 @@ function missedValueHint(ctx: IntuneChatToolContext, resource: GraphCacheResourc
         cachedValues.push({ field: filter.field, [key]: values } as CachedFieldValues);
         // "iOS" against "Ios 17.6": the text is part of a value, so contains matches it (case-insensitive).
         const partOf = wanted.length === 1 && values.some(value => typeof value === 'string' && value.toLowerCase().includes(wanted[0]!.toLowerCase()) && value.toLowerCase() !== wanted[0]!.toLowerCase());
-        hints.push(`${filter.field} matched nothing; its cached values are listed in cachedValues.${partOf ? ` Some contain that text: filter with {"contains":${JSON.stringify(wanted[0])}}.` : ''}`);
+        // The same query with contains, counted here: a small model re-ran the exact filter in another spelling until its calls ran out.
+        const contained = partOf ? count((filters ?? []).map(entry => (entry === filter ? { ...entry, op: 'contains' as const, value: wanted[0]! } : entry))) : 0;
+        if (partOf) correctedCount = contained;
+        hints.push(`${filter.field} matched nothing; its cached values are listed in cachedValues.${partOf ? ` Some contain that text: with {"contains":${JSON.stringify(wanted[0])}} instead, ${contained} cached ${contained === 1 ? 'row matches' : 'rows match'}.` : ''}`);
         continue;
       }
       // Many values (names, UPNs): whether any one of the texts occurs inside them, counted once per row.
@@ -1642,7 +1659,17 @@ function missedValueHint(ctx: IntuneChatToolContext, resource: GraphCacheResourc
       continue;
     }
   }
-  return hints.length ? { text: hints.join(' '), cachedValues, resolvedNames } : undefined;
+  return hints.length ? { text: hints.join(' '), cachedValues, resolvedNames, ...(correctedCount !== undefined ? { correctedCount } : {}) } : undefined;
+}
+
+/** Another text field of the resource whose listed values include this one, compared without case. */
+function valueInOtherField(ctx: IntuneChatToolContext, resource: GraphCacheResourceKind, field: string, wanted: string): { path: string; value: string } | undefined {
+  for (const entry of ctx.store.graphCacheSchema(ctx.tenantId, resource)?.fields ?? []) {
+    if (entry.path === field || !entry.types.includes('text')) continue;
+    const value = entry.values?.find((item): item is string => typeof item === 'string' && item.toLowerCase() === wanted.toLowerCase());
+    if (value !== undefined) return { path: entry.path, value };
+  }
+  return undefined;
 }
 
 /** A person's display name and the user principal names the users cache holds for it. */
@@ -1761,6 +1788,13 @@ function countCached(ctx: IntuneChatToolContext, params: unknown): unknown {
   const note = needsTable ? chatTableNote(counted.total, attached, Boolean(attachTable)) : undefined;
   const valueHint = counted.total === 0 ? missedValueHint(ctx, resource, filters) : undefined;
   const missingValues = missingComparisonValues(ctx, resource, filters);
+  // "Which city saw the most failed sign-ins" filtered to one city and grouped by city: one group, which a small
+  // model then called the largest. The same count over every value of that field comes with the result. (Refusing
+  // the call was tried: models add this groupBy to plain counts too and repeated the refused call.)
+  const pinned = groupBy.find(field => (filters ?? []).some(filter => filter.field === field && filter.op === "eq" && !Array.isArray(filter.value)));
+  const comparison = pinned
+    ? ctx.store.countGraphCache({ tenantId: ctx.tenantId, resource, filters: (filters ?? []).filter(filter => filter.field !== pinned), groupBy: [pinned] }).groups
+    : undefined;
   if (note && !attached) ctx.noteTableOmission?.(cacheListLimitNotice(counted.total));
   return {
     resource,
@@ -1774,8 +1808,10 @@ function countCached(ctx: IntuneChatToolContext, params: unknown): unknown {
     refreshedAtText: formatCacheRefreshTime(snapshot.refreshedAt, ctx.timestampLocale),
     ...(filters?.length ? { filters } : {}),
     ...(groupBy.length ? { groups: counted.groups } : {}),
+    ...(comparison ? { comparison, comparisonNote: `${pinned} is filtered to one value, so groups holds only that one. comparison counts every ${pinned} value under the other filters: use it for the largest, the smallest or a split.` } : {}),
     ...(valueHint?.cachedValues.length ? { cachedValues: valueHint.cachedValues } : {}),
     ...(valueHint?.resolvedNames.length ? { resolvedNames: valueHint.resolvedNames } : {}),
+    ...(valueHint?.correctedCount !== undefined ? { correctedCount: valueHint.correctedCount } : {}),
     ...(missingValues.length ? { missingValues } : {}),
     ...(!groupBy.length && counted.total > 0 ? valueCountsFor(ctx, resource, filters, undefined) : {}),
     note: note ?? [valueHint?.text, missingValuesNote(missingValues), "Counts cover every cached row of this resource. State these numbers; do not count rows yourself. If they answer the admin's question, return the final answer now."].filter(Boolean).join(" "),

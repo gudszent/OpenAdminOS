@@ -242,6 +242,13 @@ describe("Intune Chat read-only tools", () => {
       assert.equal(((await executeIntuneChatTool(ctx, "count_cached", { resource: "signIns", where: { "status.failureReason": "Invalid username or password" } })).result as { totalCount: number }).totalCount, 1);
       // Text equality ignores case.
       assert.equal(((await executeIntuneChatTool(ctx, "count_cached", { resource: "signIns", where: { riskState: "ATRISK" } })).result as { totalCount: number }).totalCount, 1);
+      // A field both filtered to one value and grouped gives one group: the count over every value of it comes along.
+      const pinned = (await executeIntuneChatTool(ctx, "count_cached", { resource: "signIns", where: { riskState: "none" }, groupBy: ["riskState"] })).result as { totalCount: number; groups: unknown; comparison?: unknown; comparisonNote?: string };
+      assert.equal(pinned.totalCount, 1);
+      assert.deepEqual(pinned.groups, { riskState: { none: 1 } });
+      assert.deepEqual(pinned.comparison, { riskState: { atRisk: 1, none: 1 } });
+      assert.match(pinned.comparisonNote ?? "", /riskState is filtered to one value/);
+      assert.equal(((await executeIntuneChatTool(ctx, "count_cached", { resource: "signIns", where: { riskState: { neq: "none" } }, groupBy: ["riskState"] })).result as { comparison?: unknown }).comparison, undefined);
       // A row-list parameter on count_cached is refused with the supported ones, never ignored.
       assert.match(await error({ where: { riskState: "none" }, select: ["id"] }), /Unsupported count_cached parameters: select/);
 
@@ -256,9 +263,19 @@ describe("Intune Chat read-only tools", () => {
       assert.match(enumResult.note, /riskState matched nothing; its cached values are listed in cachedValues\./);
       assert.doesNotMatch(enumResult.note, /atRisk/);
 
+      // Part of a cached value ("ios" in "Ios 17"): the contains variant is counted in the same result.
+      const partOf = await executeIntuneChatTool(ctx, "count_cached", { resource: "signIns", where: { "deviceDetail.operatingSystem": "ios" } });
+      assert.match((partOf.result as { note: string }).note, /Some contain that text: with \{"contains":"ios"\} instead, 1 cached row matches\./);
+
       // A miss caused by another filter gives no value advice for a field that does match.
       const otherMiss = await executeIntuneChatTool(ctx, "count_cached", { resource: "signIns", where: { riskState: "none", userPrincipalName: "nobody@contoso.example" } });
       assert.deepEqual((otherMiss.result as { cachedValues?: Array<{ field: string }> }).cachedValues?.map(entry => entry.field), ["userPrincipalName"]);
+
+      // A value asked of the wrong field: the field that holds it is named and the same query counted there, without the value in the note.
+      const wrongField = await executeIntuneChatTool(ctx, "count_cached", { resource: "signIns", where: { riskState: "windows 10", "status.errorCode": 0 } });
+      const wrongFieldNote = (wrongField.result as { note: string }).note;
+      assert.match(wrongFieldNote, /riskState matched nothing, but deviceDetail\.operatingSystem holds that value: with the filter on deviceDetail\.operatingSystem instead, 1 cached row matches\./);
+      assert.doesNotMatch(wrongFieldNote, /windows 10/i);
 
       // contains keeps * as a literal character.
       assert.equal(await error({ where: { userPrincipalName: { contains: "*" } } }), "");
@@ -1498,6 +1515,8 @@ describe("display name in a user principal name filter", () => {
       assert.equal(counted.totalCount, 0);
       assert.deepEqual(counted.resolvedNames, [{ displayName: "Eva Horvath", userPrincipalNames: ["eva.horvath@contoso.example"] }]);
       assert.doesNotMatch(counted.note, /eva\.horvath@contoso\.example/);
+      // The count under the resolved names is in the same result (no seeded device belongs to her).
+      assert.match(counted.note, /With their principal names in userPrincipalName instead, 0 cached rows match\./);
     } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
   });
 });

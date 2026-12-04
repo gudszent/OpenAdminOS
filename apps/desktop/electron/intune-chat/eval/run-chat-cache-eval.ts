@@ -37,10 +37,13 @@ const dir = await mkdtemp(join(tmpdir(), "oaos-chat-eval-"));
 const store = new IntelligenceSqliteStore(join(dir, "eval.db"));
 // Every number a lookup returned in this question (totals and per-value counts), for the grounding check.
 const returnedNumbers = new Set<number>();
+// A grouped count ran in this question: a value missing from its groups has zero rows.
+let groupedLookup = false;
 const countGraphCache = store.countGraphCache.bind(store);
 store.countGraphCache = (input) => {
   const counted = countGraphCache(input);
   returnedNumbers.add(counted.total);
+  if (input.groupBy?.length) groupedLookup = true;
   for (const buckets of Object.values(counted.groups)) for (const rows of Object.values(buckets)) returnedNumbers.add(rows);
   return counted;
 };
@@ -94,8 +97,10 @@ export function score(answer: string, expected: EvalExpectation): string[] {
     .replace(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(,\s*\d{4})?/gi, "")
     .replace(/\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}:\d{2}\b|\b20\d{2}\b/g, "")
     // The cache size ("contains 40 entries", "40 rows are cached"), not a claimed match count ("3 rows matched").
-    .replace(/\b(contains|covers|holds|of|all|total of)\s+\d+\s+(cached\s+)?(rows|entries|records)\b|\b\d+\s+(cached\s+)?(rows|entries|records)\s+(are cached|in (the|this) cache|total)\b/gi, "")
-    .replace(/\b\d{5,}\b/g, ""));
+    .replace(/\b(contains|covers|holds|of|all|total of)\s+\d+\s+((cached|total)\s+)?(rows|entries|records|groups|users|devices|accounts|sign-ins)\b|\b\d+\s+(cached\s+)?(rows|entries|records)\s+(are cached|in (the|this) cache|total)\b/gi, "")
+    .replace(/\b\d{5,}\b/g, "")
+    // A product name, not a count.
+    .replace(/\b(microsoft|office|m)\s*365\b/gi, ""));
   const statesNone = /\b(no|none)\b/i.test(answer) && [...counts].every(value => value === 0);
   for (const value of expected.numbers ?? []) if (!numbers.has(value) && !(value === 0 && statesNone)) misses.push(`number ${value}`);
   for (const text of expected.texts ?? []) if (!text.split("|").some(form => answer.toLowerCase().includes(form.toLowerCase()))) misses.push(`text ${text}`);
@@ -110,6 +115,7 @@ for (const item of selected) {
   const expected = item.expect(tenant);
   const trace: Array<{ tool: string; params: unknown; error?: string; summary: string }> = [];
   returnedNumbers.clear();
+  groupedLookup = false;
   const started = Date.now();
   let answer = "";
   let ok = false;
@@ -146,7 +152,7 @@ for (const item of selected) {
     // A grouped count carries its numbers in the groups, not the summary.
     // A read that matched nothing returns zero ("no rows matched this filter").
     // Grounded only when a lookup actually returned that number, as a total or a per-value count.
-    const grounded = returnedNumbers.has(value);
+    const grounded = returnedNumbers.has(value) || (value === 0 && groupedLookup);
     if (!grounded) misses.push(`no lookup returned ${value}`);
   }
   const pass = misses.length === 0;

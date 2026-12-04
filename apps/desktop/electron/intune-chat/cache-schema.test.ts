@@ -55,7 +55,7 @@ describe("cache schema", () => {
     // Objects are not listed: their fields are, by dotted path.
     const signIns = formatCacheSchema("signIns", buildCacheSchema([signIn("1", "anna@contoso.example", 0, true)]));
     assert.doesNotMatch(signIns, /^  status: /m);
-    assert.match(signIns, /^  status\.errorCode: number, values 0 \(success\)\. The sign-in result: 0 succeeded, any other code failed$/m);
+    assert.match(signIns, /^  status\.errorCode: number, values 0 \(success\)\. The sign-in result: 0 succeeded, any other code failed\. Filter on it only when the admin asks about failed or successful sign-ins$/m);
   });
 
   it("stops listing values past ten distinct ones", () => {

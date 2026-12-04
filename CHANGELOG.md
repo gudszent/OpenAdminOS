@@ -9,6 +9,8 @@ All notable changes to OpenAdminOS are recorded here. Format follows [Keep a Cha
 - Chat answers "which users or guests have not signed in for N days" from the users cache's `signInActivity`, lists users with no recorded sign-in separately, and says when the tenant's licence or consent does not allow it.
 - `OPENADMINOS_CHAT_DEBUG_LOG` writes every Chat tool-loop model call (prompt, reply schema, raw reply) and the loop's end reason to a local JSONL file for debugging.
 
+- Chat with a small local model (Qwen3.5-4B) answers counts, breakdowns and "which" questions more reliably: the reply schema follows the question's wording (count questions use `count_cached`, the filters its terms name are required, largest-group questions are grouped), and a zero result carries the count for the corrected filter. Synthetic Chat cache eval, now 59 questions: 59/59 in three runs on Qwen3.5-4B (45 to 46 of 50 before) and 59/59 on Qwen3.5-9B.
+
 - Recorded Inkling 2 Mini llama.cpp findings on Apple Silicon in SPEC.md: `parallel = 1` cuts cold 17k-token prefill from 77.8 s to 60.4 s; upstream b12977 regressed Metal flash attention (prefill -42 to -46%, decode 33.8 to 9.1 t/s at 8k), fix pending in PR #32808; local testing stays on a pinned llama.cpp build (b12774). No app change.
 
 - Added a full-size BitLocker answer screenshot with tenant, user, and device identifiers redacted to the Intune portal blog post.

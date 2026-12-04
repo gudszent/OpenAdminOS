@@ -5161,6 +5161,62 @@ and enum values (`status:"success"` on the signInStatus object, `riskState:
     raw rows. With the overview counts it was right three times out of three;
     a paraphrase ("which app saw the most logins this week") was still wrong
     once.
+- A smaller model: Qwen3.5-4B (2026-12-04). Baseline on the 50-question eval:
+  45, 46, 45. The 4B answers after one tool call and mostly ignores repair
+  turns and notes, so what worked either constrains the first call in the
+  reply schema or puts the answer into the first result.
+  - Reply schema shaped by the question's wording (`questionShape`, local
+    providers only). A "how many" question offers only `count_cached` (the 4B
+    paged rows with `query_cache` and counted by eye). The filter fields a
+    question's terms and day window name are required on the first cache read
+    of that resource (it read the term note and still dropped the 90-day
+    window). "Most", "fewest", "per", "each" and "which users ... sign-ins"
+    require `groupBy`. `query_drift` is left out of a count question unless it
+    asks about changes: with `query_cache` gone, a model that starts writing
+    `query_` can only finish it as `query_drift`.
+  - A "which / who / list" question answered by a bare `count_cached` gets
+    `list:true` from the host, and a note at the end of the prompt says to name
+    the rows.
+  - Zero results carry the corrected count: a value that belongs to another
+    field ("Microsoft Teams" asked of `resourceDisplayName`), a display name in
+    a principal name filter, and a text that is part of the cached values
+    ("iOS" in "Ios 17.6") are counted with the corrected filter in the same
+    result (`correctedCount`), and an answer that states that count gets no
+    repair turn. Before, a right answer was sent back for repair and the run
+    ended at the four-call budget.
+  - A count grouped by a field that is also filtered to one value returns
+    `comparison`: the count of every value of that field under the other
+    filters. Refusing such a call was tried and was worse (56, 57, 56 of 59):
+    models add this groupBy to plain counts and repeat a refused call unchanged.
+  - Term links added from the app on the real tenant: "guest" requires
+    `userType` (the 4B listed all nine inactive users as guests; four are),
+    "application ... sign-ins" names `appDisplayName` (it grouped by
+    `resourceDisplayName`), and a sign-in question that names no outcome gets a
+    note to count all sign-ins. A field meaning that said "client application"
+    next to `resourceDisplayName` sent "per client app" to `appDisplayName`;
+    wording next to a field is read literally.
+  - Eval: nine holdout questions (h22-h30) were written after the schema rules,
+    on other wording and on cases where the rules must not fire ("most
+    recently"); the older holdout questions were iterated on during this work
+    and no longer count as unseen. Scoring: a product name ("Microsoft 365") and
+    the cache size ("8 groups total") are not counts, and a zero is grounded
+    when a grouped count ran.
+  - Result on 59 questions: Qwen3.5-4B 59, 59, 59 and Qwen3.5-9B 59, 59
+    (llama.cpp, Q4_K_M, thinking off). On the earlier 50 questions the 4B went
+    from 45, 46, 45 to 50, 50, 50.
+  - In the app on the real tenant (4B, "full" budget, ten questions asked
+    three times): 26 of 30 answers were right before the last fix; the misses
+    were per-user counts read by eye from raw sign-in rows (three times) and
+    one count that left its filter out. With a grouped count required for
+    "which users ... sign-ins" the per-user counts were exact three times out of
+    three; twice the two sign-ins with no user recorded were given a user's
+    name.
+  - Context: the changes add two sentences to the system prompt and one
+    conditional note per question. In the app the system prompt is 23k to 31k
+    characters against 15k in the eval: about 7k is MCP tool descriptions and
+    the rest the schema cards of the five to seven planned resources. Not
+    changed here. Open question for Ugur: whether a local model should get
+    schema cards for fewer planned resources.
 - Inkling 2 Mini speed on llama.cpp (2026-12-04; Apple Silicon, 64 GB, build
   12774, ggml-org/Inkling-2-Mini-GGUF NVFP4; two independent models reviewed
   the plan before it was applied). The "3x faster from simple config" claim is
