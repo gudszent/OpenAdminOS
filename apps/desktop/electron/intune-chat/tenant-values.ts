@@ -170,6 +170,15 @@ function joinNumericRuns(tokens: readonly string[]): string[] {
   return joined;
 }
 
+/** How a value under this property key identifies something, or undefined when it does not. */
+export function tenantValueKindForKey(key: string): TenantValueKind | undefined {
+  return TENANT_NAME_KEYS.has(key)
+    ? "name"
+    : TENANT_LABEL_KEYS.has(key)
+      ? "label"
+      : TENANT_IDENTIFIER_KEYS.has(key) || ID_KEY.test(key) ? "identifier" : undefined;
+}
+
 /** Collects identity values from a tenant tool result or a cached Graph row. */
 export function collectTenantValues(value: unknown, into: TenantValueIndex, depth = 0): void {
   if (depth > 12 || value === null || typeof value !== "object") return;
@@ -183,11 +192,7 @@ export function collectTenantValues(value: unknown, into: TenantValueIndex, dept
   }
   for (const [key, child] of Object.entries(record)) {
     if (PROPERTY_NAME_SUBTREES.has(key)) continue;
-    const kind: TenantValueKind | undefined = TENANT_NAME_KEYS.has(key)
-      ? "name"
-      : TENANT_LABEL_KEYS.has(key)
-        ? "label"
-        : TENANT_IDENTIFIER_KEYS.has(key) || ID_KEY.test(key) ? "identifier" : undefined;
+    const kind = tenantValueKindForKey(key);
     if (typeof child === "string") {
       if (kind) into.add(child, kind);
     } else if (kind && Array.isArray(child) && child.every((item) => typeof item === "string")) {
