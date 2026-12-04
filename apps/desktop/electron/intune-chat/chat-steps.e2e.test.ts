@@ -10,7 +10,7 @@ import { after, before, describe, it } from "node:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
-import { partIdsFor, providerCatalog, qualifyScope, requestedScopes, type IntuneChatStep, type IntuneChatStreamEvent } from "@openadminos/agent-sdk";
+import { GraphAccessDeniedError, partIdsFor, providerCatalog, qualifyScope, requestedScopes, type IntuneChatStep, type IntuneChatStreamEvent } from "@openadminos/agent-sdk";
 
 import { AppStateStore } from "../state.js";
 import { MCP_CATALOG } from "../mcp/catalog.js";
@@ -111,12 +111,17 @@ interface Harness {
 }
 
 async function withHarness(run: (harness: Harness) => Promise<void>, options: {
-  emptyCache?: boolean; graphError?: string; incremental?: boolean; docsIndex?: boolean; chunkDelayMs?: number; roadmap?: boolean;
+  emptyCache?: boolean;
+  /** The device cache is two days old, so a read of it refreshes first. */
+  staleCache?: boolean;
+  graphError?: string; incremental?: boolean; docsIndex?: boolean; chunkDelayMs?: number; roadmap?: boolean;
   searchIndex?: () => Promise<[]>;
   /** Answers the query writer from its prompt instead of the script's last MCP params. */
   writer?: (prompt: string) => string | undefined;
   /** Graph responses by path, in place of an empty collection. */
   graphResponses?: Record<string, unknown>;
+  /** Answers every Graph request, in place of graphResponses; it may throw. */
+  graphRequest?: (request: { path: string; query?: Record<string, string> }) => unknown;
   /** Granted scopes for the tenant, in place of the fixture's. */
   grantedScopes?: string[];
   /** No tenant is connected: the state has none and no active tenant. */
@@ -178,7 +183,7 @@ async function withHarness(run: (harness: Harness) => Promise<void>, options: {
       return {
       listManagedDevices: async () => [],
       retireManagedDevice: async () => { throw new Error("no writes"); },
-      request: async (request) => { graphPaths.push(request.path); return options.graphResponses?.[request.path] ?? { value: [] }; },
+      request: async (request) => { graphPaths.push(request.path); return options.graphRequest ? options.graphRequest(request as { path: string; query?: Record<string, string> }) : options.graphResponses?.[request.path] ?? { value: [] }; },
       };
     },
     llmFactory: () => ({
@@ -230,7 +235,7 @@ async function withHarness(run: (harness: Harness) => Promise<void>, options: {
     const cache = (store as unknown as { requireIntelligenceStore(): IntelligenceSqliteStore }).requireIntelligenceStore();
     // A fresh device cache: 5 Macs, 2 of them noncompliant, and 4 Windows PCs.
     if (!options.emptyCache) cache.replaceGraphResources({
-      tenantId: tenant.id, resource: "managedDevices", label: "Managed devices", scopeSet: [], refreshedAt: new Date().toISOString(),
+      tenantId: tenant.id, resource: "managedDevices", label: "Managed devices", scopeSet: [], refreshedAt: new Date(Date.now() - (options.staleCache ? 2 * 24 * 60 * 60 * 1000 : 0)).toISOString(),
       rows: [
         ...Array.from({ length: 5 }, (_, i) => ({ id: `mac-${i}`, deviceName: `MAC-0${i}`, operatingSystem: "macOS", complianceState: i < 2 ? "noncompliant" : "compliant" })),
         ...Array.from({ length: 4 }, (_, i) => ({ id: `pc-${i}`, deviceName: `PC-0${i}`, operatingSystem: "Windows", complianceState: "compliant" })),
@@ -475,8 +480,10 @@ describe("Chat steps, sources and follow-ups end to end", () => {
       assert.deepEqual(graphPaths, []);
       assert.equal(cache.listToolCalls(result.conversation.id).some((call) => call.type === "graph-cache-refresh"), false);
       assert.deepEqual(message.toolTrace?.map((entry) => entry.tool), [learnTool]);
-      assert.match(prompts[0]!.system, /Your first reply must also give the question kind/);
+      // The classification protocol is a turn note at the end of the first prompt; the docs-only turn gets a docs system prompt.
+      assert.match(prompts[0]!.prompt, /Your first reply must also give the question kind/);
       assert.doesNotMatch(prompts[1]!.system, /- query_cache:|- graph_get:|- refresh_resource:|question kind/);
+      assert.doesNotMatch(prompts[1]!.prompt.slice(-2_000), /Your first reply must also give the question kind/);
 
       // Citations map to Learn articles; [9] has no source.
       assert.deepEqual(message.documentationSources?.map((source) => [source.citation, source.kind, source.serverName, source.url]), [
@@ -624,7 +631,7 @@ describe("Chat steps, sources and follow-ups end to end", () => {
       assert.deepEqual(kinds(message.steps), ["plan", "answer", "docs-index", "graph-refresh", "tool", "answer"]);
       assert.equal(message.steps!.find((step) => step.kind === "docs-index")!.title, "Searched the local docs index");
       assert.equal(docsSearches.length, 1);
-    }, { docsIndex: true });
+    }, { docsIndex: true, staleCache: true });
   });
 
   it("numbers a real Microsoft Learn search for the model and makes its results citable", async () => {
@@ -903,6 +910,59 @@ describe("Chat steps, sources and follow-ups end to end", () => {
       assert.deepEqual(message.steps!.map((step) => step.kind === "answer" ? step.title : step.kind), ["plan", "Chose to query cached Intune managed devices", "graph-refresh", "tool", "Wrote the answer"]);
       assert.ok(graphPaths.length > 0);
       assert.equal(cache.listToolCalls(result.conversation.id).some((call) => call.type === "graph-cache-refresh"), true);
+    }, { staleCache: true });
+  });
+
+  it("refreshes users with sign-in activity, and without it when Graph refuses it, then says what it needs", async () => {
+    const selects: string[] = [];
+    await withHarness(async ({ store, prompts, script }) => {
+      script([
+        { kind: "tenant", sources: [], tool: "count_cached", params: { resource: "users", where: { userType: "Guest", "signInActivity.lastSuccessfulSignInDateTime": { olderThanDays: 90 } }, list: true } },
+        { final: true, answer: "Sign-in activity is not available for this tenant." },
+      ]);
+      const message = (await store.sendIntuneChatMessage({ content: "Which guests have not signed in for 90 days?" })).assistantMessage;
+      assert.equal(message.status, "completed");
+      // First with signInActivity, then again without it after the refusal.
+      assert.equal(selects.length >= 2, true, JSON.stringify(selects));
+      assert.match(selects[0]!, /signInActivity/);
+      assert.doesNotMatch(selects[1]!, /signInActivity/);
+      assert.match(prompts.at(-1)!.prompt, /signInActivity is not in the users cache: Graph refused it for this tenant\. It needs Microsoft Entra ID P1 or P2/);
+    }, {
+      graphRequest: (request) => {
+        if (request.path !== "/users") return { value: [] };
+        selects.push(request.query?.$select ?? "");
+        if (request.query?.$select?.includes("signInActivity")) throw new GraphAccessDeniedError({ method: "GET", path: "/users", errorCode: "Authentication_RequestFromNonPremiumTenantOrB2CTenant" });
+        return { value: [{ id: "g1", displayName: "Guest One", userType: "Guest" }] };
+      },
+    });
+  });
+
+  it("still refreshes an unplanned resource a tool reads after the planned refresh ran", async () => {
+    for (const send of ["sendIntuneChatMessage", "streamIntuneChatMessage"] as const) {
+      await withHarness(async ({ store, graphPaths, script }) => {
+        script([
+          { kind: "tenant", sources: [], tool: "list_cached_resources", params: {} },
+          { tool: "query_cache", params: { resource: "groups", limit: 25 } },
+          { final: true, answer: "No groups are cached." },
+        ]);
+        const input = { content: "What are unmanaged devices?" };
+        if (send === "sendIntuneChatMessage") await store.sendIntuneChatMessage(input);
+        else await store.streamIntuneChatMessage(input, () => undefined);
+        assert.ok(graphPaths.includes("/groups"), `${send}: the groups read refreshed groups: ${graphPaths.join(", ")}`);
+      });
+    }
+  });
+
+  it("refreshes only the resource a cache read names, not every stale planned resource", async () => {
+    await withHarness(async ({ store, graphPaths, script }) => {
+      script([
+        { kind: "tenant", sources: [], tool: "query_cache", params: { resource: "managedDevices", limit: 25 } },
+        { final: true, answer: "None of the 9 cached devices is unmanaged." },
+      ]);
+      // The question plans uncached Entra devices too; the fresh device cache answers without waiting for them.
+      const message = (await store.sendIntuneChatMessage({ content: "What are unmanaged devices?" })).assistantMessage;
+      assert.deepEqual(kinds(message.steps), ["plan", "answer", "tool", "answer"]);
+      assert.equal(graphPaths.length, 0);
     });
   });
 
@@ -927,7 +987,7 @@ describe("Chat steps, sources and follow-ups end to end", () => {
       const toolAt = live.findIndex((list) => list.some((step) => step.kind === "tool"));
       assert.ok(refreshAt >= 0 && refreshAt < toolAt);
       assert.equal(message.tenantContext, true);
-    });
+    }, { staleCache: true });
   });
 
   it("keeps the keyword kind and the refresh before the answer on the deterministic path", async () => {
@@ -940,7 +1000,7 @@ describe("Chat steps, sources and follow-ups end to end", () => {
       assert.doesNotMatch(message.steps![0]!.detail!, /keyword rules/);
       assert.ok(graphPaths.length > 0);
       assert.equal(prompts.length, 1, "one model call, with no kind protocol");
-      assert.doesNotMatch(prompts[0]!.system, /question kind/);
+      assert.doesNotMatch(`${prompts[0]!.system}\n${prompts[0]!.prompt}`, /question kind/);
     });
   });
 
@@ -1011,7 +1071,7 @@ describe("Chat steps, sources and follow-ups end to end", () => {
         const refresh = message.steps!.find((step) => step.kind === "graph-refresh")!;
         assert.deepEqual([refresh.status, refresh.title, refresh.detail], ["failed", "Could not refresh tenant data", "Sign-in for Contoso expired. Reconnect the tenant."], send);
         assert.deepEqual(kinds(message.steps), ["plan", "answer", "graph-refresh", "tool", "answer"], send);
-      }, { graphError: "Sign-in for Contoso expired. Reconnect the tenant." });
+      }, { graphError: "Sign-in for Contoso expired. Reconnect the tenant.", staleCache: true });
     }
   });
 
@@ -1070,7 +1130,7 @@ describe("Chat steps, sources and follow-ups end to end", () => {
         assert.equal(graphPaths.some((path) => path.includes("/security/")), false, send);
         assert.deepEqual(kinds(message.steps), ["plan", "answer", "graph-refresh", "tool", "answer"], send);
         assert.notEqual(message.steps!.find((step) => step.kind === "graph-refresh")!.status, "failed", send);
-      }, { grantedScopes: intuneOnly });
+      }, { grantedScopes: intuneOnly, staleCache: true });
     }
   });
 
@@ -1406,7 +1466,7 @@ describe("Chat with no tenant connected (SPEC.md 4a, 2026-11-08)", () => {
       assert.equal(docs.notConnected, undefined);
       assert.match(docs.content, /SigninLogs/);
       // The model was not asked to classify it.
-      assert.doesNotMatch(prompts[0]!.system, /Your first reply must also give the question kind/);
+      assert.doesNotMatch(`${prompts[0]!.system}\n${prompts[0]!.prompt}`, /Your first reply must also give the question kind/);
 
       script([{ tool: "query_cache", params: { resource: "signIns" } }]);
       const upgraded = (await store.sendIntuneChatMessage({ content: KQL_QUESTION })).assistantMessage;

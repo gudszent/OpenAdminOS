@@ -25,7 +25,8 @@ import { mcpHost, type McpCatalogEntry, type McpItemIdForm, type McpItemIdRule, 
 import { cleanMcpDescription, cleanMcpSchema, McpHostError } from "../mcp/host.js";
 import { canonicalEgressText, egressResidue } from "./mcp-egress.js";
 import { canonicalMcpFilter, McpFilterItemError, McpFilterSyntaxError } from "./mcp-filter.js";
-import { collectTenantValues, TenantValueIndex } from "./tenant-values.js";
+import { collectTenantValues, TenantValueIndex, tenantValueKindForKey } from "./tenant-values.js";
+import { withValueMeaning } from "./cache-schema.js";
 import { hasMixedScriptToken, isCommonWord, normalizeTokens } from "./mcp-stopwords.js";
 import { graphCacheRequestFromNextLink, resourceStalenessMs, unwrapGraphCollectionPage } from "../state-helpers.js";
 import {
@@ -36,9 +37,10 @@ import {
 } from "./planner.js";
 import { DRIFT_TRACKED_RESOURCES } from "./drift/tracked-resources.js";
 import { isSplashtopReadTool, SPLASHTOP_READ_TOOLS, type SplashtopReadResult } from "../splashtop/reads.js";
-import type {
-  GraphCacheQueryPredicate,
-  IntelligenceSqliteStore,
+import {
+  GRAPH_CACHE_COLUMN_FIELDS,
+  type GraphCacheQueryPredicate,
+  type IntelligenceSqliteStore,
 } from "./sqlite-store.js";
 
 class InvalidCacheQueryError extends Error {}
@@ -630,17 +632,19 @@ export const MCP_TOOL_RULES = [
 
 /**
  * The server name and host come from the code catalog and the install
- * record. Only the description and schema come from the server, and they
- * are fenced as third-party content.
+ * record. Only the description comes from the server, and it is fenced as
+ * third-party content. The params schema is left out: the loop model
+ * requests an MCP tool with empty params and the query writer, which gets
+ * the schema, writes the query. Leaving it out keeps about a third of a
+ * local model's system prompt for the question.
  */
 export function mcpToolDefinitionsForPrompt(tools: readonly McpChatTool[]): string {
   return tools.flatMap((tool) => {
-    const params = cleanMcpSchema(tool.inputSchema);
     // A schema that cannot be passed on is never offered; the Marketplace shows why.
-    if (!params) return [];
+    if (!cleanMcpSchema(tool.inputSchema)) return [];
     return [[
-      `- ${tool.name}: ${tool.serverName} (sends params to ${tool.host}). Description and params schema from the server:`,
-      `  ${fenceTenantData({ description: cleanMcpDescription(tool.description), params }, `third-party:${tool.host}:tool`)}`,
+      `- ${tool.name}: ${tool.serverName} (sends a query to ${tool.host}). Description from the server:`,
+      `  ${fenceTenantData({ description: cleanMcpDescription(tool.description) }, `third-party:${tool.host}:tool`)}`,
     ].join("\n")];
   }).join("\n");
 }
@@ -740,7 +744,7 @@ export const INTUNE_CHAT_TOOL_DEFINITIONS: readonly IntuneChatToolDefinition[] =
   {
     name: "query_cache",
     description:
-      'Read cached rows for one resource kind. Filter with "where", for example {"resource":"managedDevices","where":{"complianceState":"noncompliant"},"limit":25}. Returns up to 50 rows per page. Pass nextOffset as offset to continue.',
+      'Read cached rows for one resource kind. Filter with "where", a map of field to value, with only the conditions the admin asked for. Example without a filter: {"resource":"users","select":["displayName","userPrincipalName"],"limit":25}. Returns up to 50 rows per page. Pass nextOffset as offset to continue.',
     params: {
       type: "object",
       required: ["resource"],
@@ -752,7 +756,7 @@ export const INTUNE_CHAT_TOOL_DEFINITIONS: readonly IntuneChatToolDefinition[] =
         where: {
           type: "object",
           description:
-            'Simplest filter: a map of field to required value, for example {"complianceState":"noncompliant"}. Prefer this.',
+            'Simplest filter: a map of field to required value, only for conditions the admin asked for. Prefer this.',
         },
         filters: {
           type: "array",
@@ -775,7 +779,7 @@ export const INTUNE_CHAT_TOOL_DEFINITIONS: readonly IntuneChatToolDefinition[] =
   {
     name: "count_cached",
     description:
-      'Count cached rows exactly, in code, over every cached row of one resource. Use it for every "how many", "per OS" or breakdown question instead of counting rows yourself. Filter like query_cache, group with groupBy, for example {"resource":"managedDevices","where":{"complianceState":"noncompliant"},"groupBy":["operatingSystem"],"list":true}. For a complete list use list:true. It returns up to 50 inline rows. The host handles table attachments. For mobileApps, availableInCompanyPortal:true covers available, availableWithoutEnrollment and required assignments.',
+      'Count cached rows exactly, in code, over every cached row of one resource. Use it for every "how many", "per OS" or breakdown question instead of counting rows yourself. Filter like query_cache, group with groupBy, for example {"resource":"managedDevices","groupBy":["operatingSystem"]}. For a complete list use list:true. "Which users or devices had X": filter X, then groupBy the identifier field (userPrincipalName, deviceName); rows without one are counted under no value. It returns up to 50 inline rows. The host handles table attachments. For mobileApps, availableInCompanyPortal:true covers available, availableWithoutEnrollment and required assignments.',
     params: {
       type: "object",
       required: ["resource"],
@@ -899,13 +903,35 @@ export function toolDefinitionsForPrompt(webSearch = false, compact = false, ten
     ...(tenantTools ? [TOOL_TIMESTAMP_NOTE] : []),
     ...(webSearch ? ['- web_search {query:string}: research current PUBLIC facts on any topic with OpenAI. Limit 1000 characters. Only public product terms; never tenant/user/device identifiers or credentials. Returns dated evidence with URLs.'] : []),
   ].join("\n");
-  const definitions = INTUNE_CHAT_TOOL_DEFINITIONS.filter(tool => (tool.name !== "web_search" || webSearch) && (tenantTools || !isTenantTool(tool.name))).map((tool) =>
-    [
-      `- ${tool.name}: ${tool.description}`,
-      `  params: ${JSON.stringify(tool.params)}`,
-    ].join("\n"),
-  ).join("\n");
-  return tenantTools ? `${definitions}\n${TOOL_TIMESTAMP_NOTE}` : definitions;
+  const tools = INTUNE_CHAT_TOOL_DEFINITIONS.filter(tool => (tool.name !== "web_search" || webSearch) && (tenantTools || !isTenantTool(tool.name)));
+  const definitions = tools.map(tool => [`- ${tool.name}: ${tool.description}`, ...paramLinesForPrompt(tool.params)].join("\n"));
+  // The resource names are listed once, not in each tool that takes one.
+  if (tools.some(tool => paramLinesForPrompt(tool.params).some(line => line.includes(CACHE_RESOURCE_PARAM)))) {
+    definitions.push(`Cache resource names: ${CACHE_RESOURCE_NAMES.join(", ")}.`);
+  }
+  return [...definitions, ...(tenantTools ? [TOOL_TIMESTAMP_NOTE] : [])].join("\n");
+}
+
+const CACHE_RESOURCE_NAMES = GRAPH_CACHE_RESOURCES.map(entry => entry.resource);
+const CACHE_RESOURCE_PARAM = "a cache resource name";
+
+/**
+ * One line per parameter, "name? (type): description", in place of the
+ * JSON schema: the schema repeated the 45 cache resource names in three
+ * tools, and the loop's response schema already enforces the shapes.
+ */
+function paramLinesForPrompt(params: Record<string, unknown>): string[] {
+  const required = new Set(Array.isArray(params.required) ? params.required as string[] : []);
+  const properties = (params.properties ?? {}) as Record<string, { type?: string; enum?: unknown[]; items?: { type?: string }; description?: string; maxLength?: number }>;
+  return Object.entries(properties).map(([name, spec]) => {
+    const type = spec.enum
+      ? spec.enum.length === CACHE_RESOURCE_NAMES.length && spec.enum.every((value, index) => value === CACHE_RESOURCE_NAMES[index])
+        ? CACHE_RESOURCE_PARAM
+        : spec.enum.length > 3 ? `one of ${spec.enum.join(", ")}` : spec.enum.map(value => JSON.stringify(value)).join(" | ")
+      : spec.type === "array" && spec.items?.type ? `${spec.items.type}[]` : spec.type ?? "value";
+    const limit = spec.maxLength ? `, at most ${spec.maxLength} characters` : "";
+    return `  ${name}${required.has(name) ? "" : "?"} (${type}${limit})${spec.description ? `: ${spec.description}` : ""}`;
+  });
 }
 
 export async function executeIntuneChatTool(
@@ -1380,12 +1406,18 @@ function queryCache(ctx: IntuneChatToolContext, params: unknown): unknown {
     const projectionFields = [...(pathForResource(resource).select ?? []), ...ctx.store.graphCacheFields(ctx.tenantId, resource), ...(resource === "mobileApps" ? ["assignmentIntents", "availableInCompanyPortal"] : [])];
     const selection = (params as Record<string, unknown>).select;
     if (selection !== undefined) {
-      if (!Array.isArray(selection) || !selection.length || selection.length > 20 || selection.some(field => typeof field !== 'string' || !projectionFields.includes(field))) throw new Error('select must contain 1–20 resource field names; normalized filter aliases cannot be projected.');
-      selectedFields = selection as string[];
+      if (!Array.isArray(selection) || !selection.length || selection.length > 20 || selection.some(field => typeof field !== 'string')) throw new Error('select must contain 1–20 resource field names.');
+      // Filter aliases (graphId, searchText, lastSeenAt...) exist only for
+      // filtering; drop them. Any other unknown name is a mistake to report.
+      const unknown = (selection as string[]).filter(field => !projectionFields.includes(field) && !availableFields.includes(field));
+      if (unknown.length) throw new Error(`select names unknown fields: ${unknown.join(', ')}. Projectable fields: ${[...new Set(projectionFields)].join(', ')}.`);
+      const projectable = (selection as string[]).filter(field => projectionFields.includes(field));
+      if (!projectable.length) throw new Error(`select named only filter aliases, which cannot be projected. Projectable fields: ${[...new Set(projectionFields)].join(', ')}.`);
+      selectedFields = projectable;
     }
-    filters = filtersParam(params);
+    filters = listItemFilters(ctx, resource, filtersParam(params));
     sort = sortParam(params);
-    assertCacheFields(resource, [...(filters ?? []).map(f => f.field), ...(sort ? [sort.field] : [])], availableFields);
+    assertCacheFields(ctx, resource, [...(filters ?? []).map(f => f.field), ...(sort ? [sort.field] : [])], availableFields);
     assertFilterTypes(ctx, resource, filters);
   } catch (error) {
     throw new InvalidCacheQueryError(`${error instanceof Error ? error.message : String(error)} Use where:{"fieldName":value} or filters:[{"field":"fieldName","op":"eq","value":value}]. Values must be scalars. Available fields: ${availableFields.join(', ')}.`);
@@ -1407,7 +1439,7 @@ function queryCache(ctx: IntuneChatToolContext, params: unknown): unknown {
   // how many rows the resource holds unfiltered, and name the fields
   // that exist so a guessed field name can be corrected.
   let emptyHint:
-    | { cachedRowsForResource: number; availableFields?: string[]; note: string }
+    | { cachedRowsForResource: number; availableFields?: string[]; cachedValues?: CachedFieldValues[]; note: string }
     | undefined;
   if (result.totalCount === 0) {
     let cachedRowsForResource = 0;
@@ -1421,10 +1453,13 @@ function queryCache(ctx: IntuneChatToolContext, params: unknown): unknown {
     }
     if (cachedRowsForResource > 0) {
       const availableFields = fieldsForResource(ctx, resource);
+      const valueHint = missedValueHint(ctx, resource, filters);
       emptyHint = {
         cachedRowsForResource,
         ...(availableFields ? { availableFields } : {}),
-        note: `No row matched this filter, but this ${resource} snapshot holds ${cachedRowsForResource} cached rows. Report no matches in this snapshot, not an empty tenant. The validated filter matched no cached rows. This is not proof of the current tenant-wide count; check snapshot coverage and freshness.${isGraphCacheLogResource(resource) ? ` The snapshot covers only the last ${GRAPH_CACHE_LOG_WINDOW_DAYS} days of ${resource}, so older entries are not in it.` : ""}`,
+        ...(valueHint?.cachedValues.length ? { cachedValues: valueHint.cachedValues } : {}),
+        ...(valueHint?.resolvedNames.length ? { resolvedNames: valueHint.resolvedNames } : {}),
+        note: `${valueHint?.text ? `${valueHint.text} ` : ''}No row matched this filter, but this ${resource} snapshot holds ${cachedRowsForResource} cached rows. Report no matches in this snapshot, not an empty tenant. The validated filter matched no cached rows. This is not proof of the current tenant-wide count; check snapshot coverage and freshness.${isGraphCacheLogResource(resource) ? ` The snapshot covers only the last ${GRAPH_CACHE_LOG_WINDOW_DAYS} days of ${resource}, so older entries are not in it.` : ""}`,
       };
     } else {
       emptyHint = {
@@ -1439,6 +1474,7 @@ function queryCache(ctx: IntuneChatToolContext, params: unknown): unknown {
     // Kept at the front, outside the snapshot: compaction drops trailing
     // and nested fields first.
     ...(snapshot ? logWindowCoverage(snapshot) : {}),
+    scope: resultScope(resource, result.totalCount, snapshot?.rows, filters),
     snapshot,
     totalCount: result.totalCount,
     returnedRows: result.returnedRows,
@@ -1450,6 +1486,12 @@ function queryCache(ctx: IntuneChatToolContext, params: unknown): unknown {
     capped: result.hasMore,
     ...(availableFields ? { availableFields } : {}),
     ...(emptyHint ?? {}),
+    ...(() => {
+      const missingValues = missingComparisonValues(ctx, resource, filters);
+      return missingValues.length ? { missingValues, missingValuesNote: missingValuesNote(missingValues) } : {};
+    })(),
+    // An unfiltered read that pages through more rows than it returns gets an overview of the main dimensions.
+    ...(result.totalCount > 0 ? valueCountsFor(ctx, resource, filters, selectedFields, !filters?.length && !selectedFields?.length && result.hasMore) : {}),
     rows: result.rows.map((entry) => ({
       refreshedAt: entry.refreshedAt,
       row: compactValue(selectedFields && entry.row && typeof entry.row === 'object' ? Object.fromEntries(selectedFields.filter(field => Object.hasOwn(entry.row as object, field)).map(field => [field, (entry.row as Record<string, unknown>)[field]])) : entry.row),
@@ -1476,17 +1518,180 @@ function requireCompanyPortalCoverage(ctx: IntuneChatToolContext, resource: Grap
   throw new InvalidCacheQueryError(`Assignment data is incomplete for ${missing.total} ${missing.total === 1 ? "app" : "apps"}${examples}. Apps with assignment data counted: ${counted}. Refresh the app cache again or check these apps in Intune.`);
 }
 
-function assertCacheFields(resource: GraphCacheResourceKind, fields: readonly string[], availableFields: readonly string[]): void {
+/**
+ * Why an optional property (see pathForResource optionalSelect) is not in
+ * this tenant's cache, or undefined when it is cached or not optional.
+ */
+export function missingOptionalFieldNote(ctx: Pick<IntuneChatToolContext, "store" | "tenantId">, resource: GraphCacheResourceKind, field: string): string | undefined {
+  const optional = pathForResource(resource).optionalSelect;
+  const top = field.split(".")[0]!;
+  if (!optional?.fields.includes(top)) return undefined;
+  // Only a recorded refusal is stated: a snapshot that never asked for the property is refreshed before a read.
+  if (!ctx.store.graphCacheOptionalSelect(ctx.tenantId, resource)?.refused.includes(top)) return undefined;
+  return `${top} is not in the ${resource} cache: Graph refused it for this tenant. It needs ${optional.needs}. Say that this data is not available; do not substitute another source.`;
+}
+
+function assertCacheFields(ctx: IntuneChatToolContext, resource: GraphCacheResourceKind, fields: readonly string[], availableFields: readonly string[]): void {
   for (const field of fields) {
-    if (!availableFields.includes(field)) throw new Error(`Unsupported ${resource} field: ${field}. This failed query provides no matching count.`);
+    const optionalNote = missingOptionalFieldNote(ctx, resource, field);
+    if (optionalNote) throw new Error(`Unsupported ${resource} field: ${field}. ${optionalNote} This failed query provides no matching count.`);
+    if (availableFields.includes(field)) continue;
+    const dot = field.lastIndexOf('.');
+    if (dot > 0) {
+      const parent = field.slice(0, dot);
+      const nested = ctx.store.graphCacheNestedFields(ctx.tenantId, resource, parent);
+      if (nested.includes(field.slice(dot + 1))) continue;
+      if (nested.length) throw new Error(`Unsupported ${resource} field: ${field}. ${parent} has: ${nested.join(', ')}. This failed query provides no matching count.`);
+      // A scalar field followed by an unknown key was meant as an operator object.
+      if (availableFields.includes(parent)) throw new Error(`Unsupported query_cache operator: ${field.slice(dot + 1)}. Use eq, neq, contains, startsWith, in, lt, lte, gt, or gte.`);
+    }
+    // A dropped brace puts a tool parameter such as list or limit inside where.
+    if (CACHE_TOOL_PARAMETER_NAMES.has(field)) throw new Error(`${field} is a tool parameter, not a ${resource} field. Put it next to where, not inside it.`);
+    const nestedMatches = dot > 0 ? [] : ctx.store.graphCacheNestedPathsNamed(ctx.tenantId, resource, field);
+    const hint = nestedMatches.length
+      ? ` It exists nested as ${nestedMatches.join(', ')}.`
+      : resource === 'users' && /sign.?in/i.test(field)
+        ? ' Last sign-in times are under signInActivity, for example signInActivity.lastSuccessfulSignInDateTime. The signIns resource holds only the last 7 days of sign-in events and cannot show inactivity over a longer period.'
+        : '';
+    throw new Error(`Unsupported ${resource} field: ${field}.${hint} This failed query provides no matching count.`);
+  }
+}
+
+/** Parameter names of query_cache and count_cached; none is a cached Graph field. */
+const CACHE_TOOL_PARAMETER_NAMES = new Set(['resource', 'where', 'filters', 'sort', 'limit', 'select', 'offset', 'groupBy', 'list']);
+
+/**
+ * On a list field (groupTypes) eq means "holds this item": the cache
+ * keeps the list as JSON text, so the item is matched with its quotes.
+ */
+function listItemFilters(ctx: IntuneChatToolContext, resource: GraphCacheResourceKind, filters: GraphCacheQueryPredicate[] | undefined): GraphCacheQueryPredicate[] | undefined {
+  if (!filters) return filters;
+  const schema = ctx.store.graphCacheSchema(ctx.tenantId, resource);
+  return filters.map(filter => {
+    const field = schema?.fields.find(entry => entry.path === filter.field);
+    const isList = field?.types.length === 1 && field.types[0] === "list";
+    return isList && (filter.op === "eq" || filter.op === "contains") && typeof filter.value === "string" && !filter.value.startsWith('"')
+      ? { ...filter, op: "contains" as const, value: JSON.stringify(filter.value) }
+      : filter;
+  });
+}
+
+/**
+ * The cached values of one field, keyed by the field's own last name
+ * (for example { field: "riskState", riskState: [...] }), so tenant-value
+ * indexing reads names and identifiers in it as it does in Graph rows.
+ * Never put these values in free text.
+ */
+type CachedFieldValues = { field: string } & Record<string, string | string[]>;
+
+/**
+ * When an exact text filter matched nothing, shows what it could have
+ * matched: the field's values when it has at most ten (enums such as
+ * riskState), otherwise how many rows contain the text. Each filter is
+ * checked on its own, so a miss caused by another filter gives no advice.
+ */
+function missedValueHint(ctx: IntuneChatToolContext, resource: GraphCacheResourceKind, filters: readonly GraphCacheQueryPredicate[] | undefined): { text: string; cachedValues: CachedFieldValues[]; resolvedNames: ResolvedName[] } | undefined {
+  const hints: string[] = [];
+  const cachedValues: CachedFieldValues[] = [];
+  const count = (predicates: GraphCacheQueryPredicate[]) => ctx.store.countGraphCache({ tenantId: ctx.tenantId, resource, filters: predicates, groupBy: [] }).total;
+  const resolvedNames: ResolvedName[] = [];
+  for (const filter of filters ?? []) {
+    const resolved = resolveDisplayName(ctx, resource, filter, count);
+    if (resolved) {
+      resolvedNames.push(resolved);
+      hints.push(`${filter.field} holds user principal names, not display names; resolvedNames gives the users with that display name.`);
+      continue;
+    }
+    if (filter.op !== 'eq' && filter.op !== 'in') continue;
+    const wanted = (Array.isArray(filter.value) ? filter.value : [filter.value]).filter((value): value is string => typeof value === 'string');
+    if (!wanted.length) continue;
+    try {
+      if (count([filter]) > 0) continue;
+      const values = ctx.store.graphCacheFieldValues(ctx.tenantId, resource, filter.field, 11);
+      if (!values.length) continue;
+      if (values.length <= 10) {
+        const key = filter.field.slice(filter.field.lastIndexOf('.') + 1);
+        cachedValues.push({ field: filter.field, [key]: values } as CachedFieldValues);
+        // "iOS" against "Ios 17.6": the text is part of a value, so contains matches it (case-insensitive).
+        const partOf = wanted.length === 1 && values.some(value => typeof value === 'string' && value.toLowerCase().includes(wanted[0]!.toLowerCase()) && value.toLowerCase() !== wanted[0]!.toLowerCase());
+        hints.push(`${filter.field} matched nothing; its cached values are listed in cachedValues.${partOf ? ` Some contain that text: filter with {"contains":${JSON.stringify(wanted[0])}}.` : ''}`);
+        continue;
+      }
+      // Many values (names, UPNs): whether any one of the texts occurs inside them, counted once per row.
+      if (wanted.length !== 1) continue;
+      const partial = count([{ field: filter.field, op: 'contains', value: wanted[0]! }]);
+      if (partial > 0) {
+        hints.push(`${partial} cached ${partial === 1 ? 'row contains' : 'rows contain'} that text in ${filter.field}; eq matches whole values only, so use contains.`);
+        continue;
+      }
+      // A guessed identifier (anna.kovacs@contoso.com) for a person or
+      // device the admin named: try its name parts against the resource's
+      // display name fields.
+      const name = wanted[0]!.split('@')[0]!.split(/[._\s-]+/).filter(part => part.length >= 2).join(' ');
+      if (!name || tenantValueKindForKey(filter.field.slice(filter.field.lastIndexOf('.') + 1)) !== 'identifier') continue;
+      const schema = ctx.store.graphCacheSchema(ctx.tenantId, resource);
+      for (const field of schema?.fields ?? []) {
+        if (field.filled === 0 || tenantValueKindForKey(field.path.slice(field.path.lastIndexOf('.') + 1)) !== 'name') continue;
+        const named = count([{ field: field.path, op: 'contains', value: name }]);
+        if (named > 0) {
+          hints.push(`No ${filter.field} equals that value, but ${named} cached ${named === 1 ? 'row has' : 'rows have'} "${name}" in ${field.path}. If the admin named this person or device, filter where:{"${field.path}":{"contains":"${name}"}} instead.`);
+          break;
+        }
+      }
+    } catch {
+      continue;
+    }
+  }
+  return hints.length ? { text: hints.join(' '), cachedValues, resolvedNames } : undefined;
+}
+
+/** A person's display name and the user principal names the users cache holds for it. */
+type ResolvedName = { displayName: string; userPrincipalNames: string[] };
+
+/**
+ * A display name ("Eva Horvath") written into a userPrincipalName filter of
+ * another resource matches nothing. The users cache resolves the name, and
+ * the UPNs go back as structured result data (inside the fenced
+ * observation), never into host instructions. Several users with the name
+ * are all listed, never one guessed.
+ */
+function resolveDisplayName(ctx: IntuneChatToolContext, resource: GraphCacheResourceKind, filter: GraphCacheQueryPredicate, count: (predicates: GraphCacheQueryPredicate[]) => number): ResolvedName | undefined {
+  if (resource === 'users' || (filter.op !== 'eq' && filter.op !== 'contains') || typeof filter.value !== 'string') return undefined;
+  const name = filter.value.trim();
+  if (!/\s/.test(name) || name.includes('@') || !/userPrincipalName$/i.test(filter.field)) return undefined;
+  try {
+    if (count([filter]) > 0) return undefined;
+    const users = ctx.store.countGraphCache({ tenantId: ctx.tenantId, resource: 'users', filters: [{ field: 'displayName', op: 'eq', value: name }], groupBy: [], listLimit: 5 });
+    const userPrincipalNames = (users.rows ?? []).map(row => (row as { userPrincipalName?: unknown }).userPrincipalName).filter((upn): upn is string => typeof upn === 'string' && upn.length > 0);
+    return userPrincipalNames.length ? { displayName: name, userPrincipalNames } : undefined;
+  } catch {
+    return undefined;
   }
 }
 
 function assertFilterTypes(ctx: IntuneChatToolContext, resource: GraphCacheResourceKind, filters: readonly GraphCacheQueryPredicate[] | undefined): void {
   for (const filter of filters ?? []) {
     const types = ctx.store.graphCacheFieldTypes(ctx.tenantId, resource, filter.field);
+    const values = Array.isArray(filter.value) ? filter.value : [filter.value];
+    // A scalar never equals a Graph complex type such as signIn.status
+    // (signInStatus); the comparison would quietly match nothing.
+    if (types.length && types.every(type => type === 'object') && values.some(value => value !== null)) {
+      const nested = ctx.store.graphCacheNestedFields(ctx.tenantId, resource, filter.field);
+      throw new Error(`${filter.field} is an object, not a single value. Filter one of its fields instead: ${nested.map(key => `${filter.field}.${key}`).join(', ')}.`);
+    }
+    // A raw Graph field that no cached row carries can only match nothing.
+    // Testing it for null is still a valid question.
+    const cachedKeys = ctx.store.graphCacheFields(ctx.tenantId, resource);
+    if (cachedKeys.length && !cachedKeys.includes(filter.field) && !GRAPH_CACHE_COLUMN_FIELDS[filter.field]
+      && (pathForResource(resource).select ?? []).includes(filter.field) && values.some(value => value !== null)) {
+      throw new Error(`No cached ${resource} row has a value for ${filter.field}, so this filter cannot match anything. This failed query provides no matching count.`);
+    }
+    // SQLite compares a text "0" with a stored 0 as text, so numeric
+    // strings would quietly miss or misorder; only numbers are accepted.
+    if (types.length && types.every(type => type === 'integer' || type === 'real') && values.some(value => value !== null && typeof value !== 'number')) {
+      throw new Error(`${filter.field} is a number field. Compare it with numbers, not text.`);
+    }
     if (types.length && types.every(type => type === 'true' || type === 'false')) {
-      const values = Array.isArray(filter.value) ? filter.value : [filter.value];
       if (values.some(value => typeof value !== 'boolean' && value !== null)) throw new Error(`${filter.field} is a boolean field. Use true or false, not strings or numbers.`);
     }
     if (filter.field === 'isEncrypted' && (filter.op !== 'eq' && filter.op !== 'neq' || typeof filter.value !== 'boolean' && filter.value !== null)) {
@@ -1515,10 +1720,13 @@ function countCached(ctx: IntuneChatToolContext, params: unknown): unknown {
     const rawGroup = record.groupBy;
     groupBy = rawGroup === undefined ? [] : typeof rawGroup === "string" ? [rawGroup] : Array.isArray(rawGroup) && rawGroup.every(field => typeof field === "string") ? rawGroup as string[] : (() => { throw new Error("groupBy must be a field name or an array of at most three field names."); })();
     if (groupBy.length > 3) throw new Error("groupBy takes at most three fields.");
+    // Grouping by a timestamp counts each instant on its own; a period is a day-window filter instead.
+    const timestamp = groupBy.find(field => ctx.store.graphCacheSchema(ctx.tenantId, resource)?.fields.some(entry => entry.path === field && entry.types.includes("datetime")));
+    if (timestamp) throw new Error(`groupBy ${timestamp} counts each timestamp separately. For a period, filter it instead: where {"${timestamp}":{"withinLastDays":N}} or {"olderThanDays":N}.`);
     if (record.list !== undefined && typeof record.list !== "boolean") throw new Error("list must be true or false.");
     list = record.list === true;
-    filters = filtersParam(params);
-    assertCacheFields(resource, [...(filters ?? []).map(f => f.field), ...groupBy], availableFields);
+    filters = listItemFilters(ctx, resource, filtersParam(params));
+    assertCacheFields(ctx, resource, [...(filters ?? []).map(f => f.field), ...groupBy], availableFields);
     assertFilterTypes(ctx, resource, filters);
   } catch (error) {
     throw new InvalidCacheQueryError(`${error instanceof Error ? error.message : String(error)} Use where:{"fieldName":value}, groupBy:["fieldName"]. Available fields: ${availableFields.join(", ")}.`);
@@ -1551,10 +1759,13 @@ function countCached(ctx: IntuneChatToolContext, params: unknown): unknown {
     attached = Boolean(table && attachTable(table) !== false);
   }
   const note = needsTable ? chatTableNote(counted.total, attached, Boolean(attachTable)) : undefined;
+  const valueHint = counted.total === 0 ? missedValueHint(ctx, resource, filters) : undefined;
+  const missingValues = missingComparisonValues(ctx, resource, filters);
   if (note && !attached) ctx.noteTableOmission?.(cacheListLimitNotice(counted.total));
   return {
     resource,
     ...(snapshot ? logWindowCoverage(snapshot) : {}),
+    scope: resultScope(resource, counted.total, snapshot.rows, filters),
     snapshot,
     // The number to state: every cached row matching the filters, counted in code.
     totalCount: counted.total,
@@ -1563,9 +1774,119 @@ function countCached(ctx: IntuneChatToolContext, params: unknown): unknown {
     refreshedAtText: formatCacheRefreshTime(snapshot.refreshedAt, ctx.timestampLocale),
     ...(filters?.length ? { filters } : {}),
     ...(groupBy.length ? { groups: counted.groups } : {}),
-    note: note ?? "Counts cover every cached row of this resource. State these numbers; do not count rows yourself.",
+    ...(valueHint?.cachedValues.length ? { cachedValues: valueHint.cachedValues } : {}),
+    ...(valueHint?.resolvedNames.length ? { resolvedNames: valueHint.resolvedNames } : {}),
+    ...(missingValues.length ? { missingValues } : {}),
+    ...(!groupBy.length && counted.total > 0 ? valueCountsFor(ctx, resource, filters, undefined) : {}),
+    note: note ?? [valueHint?.text, missingValuesNote(missingValues), "Counts cover every cached row of this resource. State these numbers; do not count rows yourself. If they answer the admin's question, return the final answer now."].filter(Boolean).join(" "),
     ...(listed ? { returnedRows: listed.length, rows: listed } : { returnedRows: 0 }),
   };
+}
+
+/**
+ * What a result covers, first in the result: "all 8 cached groups, no
+ * filter applied" or "11 of 40 cached signIns matching status.errorCode neq
+ * 0". A model that left out a condition the question named (counted all
+ * groups as "Microsoft 365 groups") sees that the condition is missing.
+ */
+function resultScope(resource: GraphCacheResourceKind, matched: number, cached: number | undefined, filters: readonly GraphCacheQueryPredicate[] | undefined): string {
+  return filters?.length
+    ? `${matched} of ${cached ?? matched} cached ${resource} matching ${describeCacheFilters(filters)}`
+    : `all ${cached ?? matched} cached ${resource}, no filter applied`;
+}
+
+/** " · value counts by status.errorCode" when a cache read carried them. */
+function valueCountsSummary(record: Record<string, unknown>): string {
+  const fields = record.valueCounts && typeof record.valueCounts === "object" ? Object.keys(record.valueCounts as object) : [];
+  return fields.length ? ` · value counts by ${fields.join(", ")}` : "";
+}
+
+const VALUE_COUNT_FIELDS = 3;
+const VALUE_COUNT_BUCKETS = 10;
+
+/**
+ * Exact per-value counts over every matching row, for the fields a read
+ * points at: a field filtered with anything but equality (errorCode neq 0:
+ * which codes?) and a field the read selects (appDisplayName: which app?).
+ * Small models counted listed rows by eye and got these wrong; on a real
+ * tenant the listed page is a fraction of the matches anyway. Only fields
+ * whose values the cache schema lists (at most ten, never identities)
+ * qualify, so the counts stay small. Values carry their meaning ("50053
+ * (account locked)").
+ */
+function valueCountsFor(ctx: IntuneChatToolContext, resource: GraphCacheResourceKind, filters: readonly GraphCacheQueryPredicate[] | undefined, selected: readonly string[] | undefined, overview = false): { valueCounts?: Record<string, Record<string, number>>; valueCountsNote?: string } {
+  const schema = ctx.store.graphCacheSchema(ctx.tenantId, resource);
+  if (!schema) return {};
+  // Scalar fields only (SQL groups a list field by the whole list): a field with listed values, or one of a fixed
+  // set of many-valued dimensions (appDisplayName, city), never free text about people such as names or addresses.
+  const listed = new Map(schema.fields.filter(field => !field.types.includes("datetime") && !field.types.includes("list") && !field.types.includes("object")
+    && (field.values?.length || MANY_VALUED_DIMENSIONS.has(field.path.slice(field.path.lastIndexOf(".") + 1))))
+    .map(field => [field.path, field]));
+  const pointed = [
+    ...(filters ?? []).filter(filter => filter.op !== "eq").map(filter => filter.field),
+    ...(selected ?? []).flatMap(key => [...listed.keys()].filter(path => path === key || path.startsWith(`${key}.`))),
+  ];
+  // With nothing pointed at, an overview: the many-valued dimensions this resource has, in their fixed order.
+  const dimensions = overview && !pointed.length
+    ? [...MANY_VALUED_DIMENSIONS].flatMap(name => [...listed.keys()].filter(path => path.slice(path.lastIndexOf(".") + 1) === name))
+    : [];
+  const fields = [...new Set([...pointed, ...dimensions])].filter(path => listed.has(path)).slice(0, VALUE_COUNT_FIELDS);
+  if (!fields.length) return {};
+  try {
+    const counted = ctx.store.countGraphCache({ tenantId: ctx.tenantId, resource, ...(filters?.length ? { filters: [...filters] } : {}), groupBy: fields });
+    let truncated = false;
+    const valueCounts = Object.fromEntries(Object.entries(counted.groups).map(([field, buckets]) => {
+      // The most frequent values first; a field with many values keeps the top ones and says how many more there are.
+      const sorted = Object.entries(buckets).sort((a, b) => b[1] - a[1]);
+      const kept = sorted.slice(0, VALUE_COUNT_BUCKETS);
+      if (sorted.length > kept.length) truncated = true;
+      return [field, Object.fromEntries([
+        ...kept.map(([value, rows]) => {
+          const typed = listed.get(field)?.values?.find(candidate => String(candidate) === value) ?? value;
+          return [withValueMeaning(field, typed).replace(/^"(.*)"$/, "$1"), rows] as const;
+        }),
+        ...(sorted.length > kept.length ? [[`(${sorted.length - kept.length} other values)`, sorted.slice(kept.length).reduce((sum, [, rows]) => sum + rows, 0)] as const] : []),
+      ])];
+    }));
+    return { valueCounts, valueCountsNote: `valueCounts are exact over all ${counted.total} matching rows${truncated ? ", most frequent values first" : ""}. State them; never count listed rows yourself.` };
+  } catch {
+    // Said, not dropped: the model then counts with count_cached instead of guessing from rows.
+    return { valueCountsNote: `Per-value counts for ${fields.join(", ")} could not be computed for this read. Use count_cached with groupBy for them; never count listed rows yourself.` };
+  }
+}
+
+/** The creation-date field of resources a "created in a period" question can count from the cache. */
+const CREATION_FIELDS: Partial<Record<GraphCacheResourceKind, string>> = { users: "createdDateTime", groups: "createdDateTime", managedDevices: "enrolledDateTime", applications: "createdDateTime" };
+
+/** Dimensions with many values that per-value counts may still cover: apps, places, platforms, models. */
+const MANY_VALUED_DIMENSIONS = new Set(["appDisplayName", "resourceDisplayName", "clientAppUsed", "city", "countryOrRegion", "state", "operatingSystem", "osVersion", "operatingSystemVersion", "browser", "manufacturer", "model", "failureReason", "publisher", "deviceEnrollmentType", "managementAgent", "category", "activityDisplayName", "loggedByService"]);
+
+/**
+ * Rows a date or number comparison leaves out because the field has no
+ * value: "not signed in for 90 days" never matches a user with no sign-in
+ * date at all, and silently leaving them out would undercount. Each count
+ * keeps the other filters.
+ */
+function missingComparisonValues(ctx: IntuneChatToolContext, resource: GraphCacheResourceKind, filters: GraphCacheQueryPredicate[] | undefined): Array<{ field: string; rows: number; names?: string[] }> {
+  if (!filters?.length) return [];
+  // Only upper bounds: "not since a date" should include rows with no date; "since a date" rightly excludes them.
+  const upperBounds = filters.filter(filter => filter.op === "lt" || filter.op === "lte");
+  return [...new Map(upperBounds.map(filter => [filter.field, filter])).values()].flatMap(filter => {
+    // Other bounds on the same field would contradict IS NULL and always count zero.
+    const others = filters.filter(other => other.field !== filter.field);
+    const missing = ctx.store.countGraphCache({ tenantId: ctx.tenantId, resource, filters: [...others, { field: filter.field, op: "eq", value: null }], groupBy: [], listLimit: MISSING_VALUE_NAME_CAP });
+    // Their names, so the answer can list them without another lookup.
+    const names = (missing.rows ?? []).map(row => listedCacheRow(resource, row) as Record<string, unknown>)
+      .map(row => String(row.displayName ?? row.name ?? row.userPrincipalName ?? row.deviceName ?? row.id ?? "")).filter(Boolean);
+    return missing.total > 0 ? [{ field: filter.field, rows: missing.total, ...(names.length ? { names } : {}) }] : [];
+  });
+}
+
+const MISSING_VALUE_NAME_CAP = 20;
+
+function missingValuesNote(missing: ReadonlyArray<{ field: string; rows: number; names?: string[] }>): string | undefined {
+  if (!missing.length) return undefined;
+  return missing.map(({ field, rows, names }) => `${rows} ${rows === 1 ? "row" : "rows"} matching the other filters ${rows === 1 ? "has" : "have"} no ${field} value and ${rows === 1 ? "is" : "are"} not in totalCount${/signin/i.test(field) ? " (no recorded sign-in: never signed in, or not recorded by Entra)" : ""}. Report ${rows === 1 ? "it" : "them"} separately${names?.length ? `, by name (missingValues.names${names.length < rows ? `, the first ${names.length}` : ""})` : `; list ${rows === 1 ? "it" : "them"} with where {"${field}": null}`}.`).join(" ");
 }
 
 export const FIND_ENDPOINT_LIMIT_CAP = 15;
@@ -2092,12 +2413,12 @@ function summarizeToolResult(
         ? `no rows matched this filter; ${cached.toLocaleString()} rows are cached for this resource`
         : "nothing is cached for this resource yet";
     }
-    return `${Number(record.returnedRows ?? 0).toLocaleString()} of ${Number(record.totalCount ?? 0).toLocaleString()} cached rows returned`;
+    return `${Number(record.returnedRows ?? 0).toLocaleString()} of ${Number(record.totalCount ?? 0).toLocaleString()} cached rows returned${valueCountsSummary(record)}`;
   }
   if (tool === "count_cached") {
     if (record.cached === false) return "nothing is cached for this resource yet";
     const groups = record.groups && typeof record.groups === "object" ? Object.keys(record.groups as object) : [];
-    return `${Number(record.totalCount ?? 0).toLocaleString()} matching cached rows counted${groups.length ? ` · by ${groups.join(", ")}` : ""}${Number(record.returnedRows ?? 0) > 0 ? ` · ${Number(record.returnedRows).toLocaleString()} listed` : ""}`;
+    return `${Number(record.totalCount ?? 0).toLocaleString()} matching cached rows counted${groups.length ? ` · by ${groups.join(", ")}` : ""}${valueCountsSummary(record)}${Number(record.returnedRows ?? 0) > 0 ? ` · ${Number(record.returnedRows).toLocaleString()} listed` : ""}`;
   }
   if (tool === "find_graph_endpoint") {
     const candidates = Array.isArray(record.candidates) ? record.candidates : [];
@@ -2180,7 +2501,12 @@ function optionalDriftResourceParam(
   const value = stringParam(params, key);
   if (!value) return undefined;
   if (!DRIFT_TRACKED_RESOURCES.has(value as GraphCacheResourceKind)) {
-    throw new Error(`${key} must be a drift-tracked resource.`);
+    // No change history for this resource. Creation in a period can still be counted from the cache; changes cannot.
+    const known = GRAPH_CACHE_RESOURCES.some(entry => entry.resource === value);
+    const created = known ? CREATION_FIELDS[value as GraphCacheResourceKind] : undefined;
+    throw new Error(known
+      ? `${value} has no change history; query_drift covers configuration resources only, so changes to ${value} over time cannot be shown.${created ? ` For ${value} created in a period, use count_cached on ${value} with {"${created}":{"withinLastDays":N}}.` : ""}`
+      : `${key} has no change history; query_drift covers configuration resources only.`);
   }
   return value as GraphCacheResourceKind;
 }
@@ -2219,7 +2545,20 @@ function filtersParam(params: unknown): GraphCacheQueryPredicate[] | undefined {
       if (ops.length === 0) {
         throw new Error(`query_cache where for ${field} needs a value or an operator object.`);
       }
+      // { deviceDetail: { isManaged: true } } names a nested property, not
+      // operators. Read it as the path deviceDetail.isManaged.
+      if (ops.every(([key]) => !isGraphCacheQueryOperator(key.replace(/^\$/, "")) && !RELATIVE_DAY_OPERATORS.has(key))) {
+        for (const [key, nested] of ops) pushWhereEntry(`${field}.${key}`, nested);
+        return;
+      }
       for (const [rawOp, opValue] of ops) {
+        // Relative day windows are resolved here, from the host clock, so
+        // the model never computes a cutoff date itself.
+        if (RELATIVE_DAY_OPERATORS.has(rawOp)) {
+          if (typeof opValue !== "number" || !Number.isFinite(opValue) || opValue < 0) throw new Error(`${rawOp} needs a number of days, for example {"${rawOp}":30}.`);
+          predicates.push({ field, op: rawOp === "withinLastDays" ? "gte" : "lt", value: new Date(Date.now() - opValue * 86_400_000).toISOString() });
+          continue;
+        }
         const op = rawOp.replace(/^\$/, "");
         if (!isGraphCacheQueryOperator(op)) {
           throw new Error(
@@ -2234,7 +2573,14 @@ function filtersParam(params: unknown): GraphCacheQueryPredicate[] | undefined {
       }
       return;
     }
-    predicates.push({ field, op: "eq", value: value as GraphCacheQueryPredicate["value"] });
+    // A comparison written into the value (">=2026-09-01") is that comparison.
+    const written = typeof value === "string" ? value.match(/^\s*(>=|<=|!=|>|<)\s*(\S.*)$/) : null;
+    if (written) {
+      predicates.push({ field, op: ({ ">=": "gte", "<=": "lte", "!=": "neq", ">": "gt", "<": "lt" } as const)[written[1] as ">=" | "<=" | "!=" | ">" | "<"], value: written[2]!.trim() });
+      return;
+    }
+    // A list of values means "any of these", the in operator.
+    predicates.push({ field, op: Array.isArray(value) ? "in" : "eq", value: value as GraphCacheQueryPredicate["value"] });
   };
 
   const where = record.where;
@@ -2280,9 +2626,15 @@ function filtersParam(params: unknown): GraphCacheQueryPredicate[] | undefined {
     if (!Array.isArray(values) || values.length > 20 || values.some(value => value !== null && !['string', 'number', 'boolean'].includes(typeof value))) throw new Error("query_cache needs scalar filter values, or at most 20 values for in.");
     if (predicate.op === 'in' && (values as unknown[]).includes(null)) throw new Error("Use eq or neq for null instead of an in filter.");
     if (predicate.value === null && predicate.op !== 'eq' && predicate.op !== 'neq') throw new Error("Null filters require eq or neq.");
+    // eq, neq and in match whole values; a bare * meant "any value". contains
+    // and startsWith keep * as a literal character.
+    if (['eq', 'neq', 'in'].includes(predicate.op) && (values as unknown[]).some(value => typeof value === 'string' && /^\*+$/.test(value.trim()))) throw new Error(`${predicate.field}: * is not a wildcard here. Leave the field out to match any value, or use contains or startsWith for partial text.`);
   }
   return predicates.length > 0 ? predicates : undefined;
 }
+
+/** Day windows relative to now: {"lastSyncDateTime":{"olderThanDays":30}}. */
+const RELATIVE_DAY_OPERATORS = new Set(["withinLastDays", "olderThanDays"]);
 
 function isGraphCacheQueryOperator(value: string): value is GraphCacheQueryPredicate["op"] {
   return (

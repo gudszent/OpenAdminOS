@@ -551,7 +551,7 @@ export function toolStepHooks(steps: ChatStepRecorder, mcp: McpChatContext | und
 export type ModelStepOutcome =
   | { kind: "tool"; tool: IntuneChatInvestigationToolName; params: unknown }
   | { kind: "final"; passages: number; trace: readonly IntuneChatToolTraceEntry[] }
-  | { kind: "repair"; reason: "malformed" | "kind" | "sources" | "evidence" | "unfinished" | "lookup" | "empty" | "documentation" | "excerpts" | "budget" | "budget-spent" | "roadmap-first" | "roadmap"; ends?: true }
+  | { kind: "repair"; reason: "malformed" | "kind" | "sources" | "evidence" | "unfinished" | "lookup" | "empty" | "documentation" | "excerpts" | "budget" | "budget-spent" | "roadmap-first" | "roadmap" | "repeat"; ends?: true }
   /** The prompt did not fit the model's context window: the loop ends and Chat answers from cached data. */
   | { kind: "context-limit" }
   /** The request did not reach the model: the loop ends with provider-unavailable. */
@@ -587,6 +587,7 @@ const REPAIR: Record<Extract<ModelStepOutcome, { kind: "repair" }>["reason"], st
   "budget-spent": "Tool skipped: no model call left",
   "roadmap-first": "Asked the model to check the roadmap first",
   "roadmap": "Could not verify the roadmap answer",
+  repeat: "Repeated a lookup it already had the result of",
 };
 
 /** A resource label inside a sentence: product names keep their capital, other labels read as plain words. */

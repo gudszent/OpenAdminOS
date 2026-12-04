@@ -11,7 +11,7 @@ import {
   type TenantRecord,
 } from "@openadminos/agent-sdk";
 
-import { MAX_AGENTIC_ITERATIONS, partialFinalAnswer, runAgenticChat } from "./agentic-loop.js";
+import { dateEvent, MAX_AGENTIC_ITERATIONS, partialFinalAnswer, runAgenticChat, termLinks } from "./agentic-loop.js";
 import { addCacheTable, cacheMobileAppAssignments, cacheTableAnswer, chatCacheTable, resolveCachedAppAssignments } from "./cache-table.js";
 import { IntelligenceSqliteStore } from "./sqlite-store.js";
 import type { IntuneChatToolContext } from "./tools.js";
@@ -661,6 +661,7 @@ function seededStore(dir: string): IntelligenceSqliteStore {
         displayName: "WIN-01",
         operatingSystem: "Windows",
         complianceState: "compliant",
+        lastSyncDateTime: "2026-06-01T09:00:00.000Z",
       },
     ],
   });
@@ -712,8 +713,9 @@ describe("repair turns do not consume the investigation budget", () => {
         '```json\n{"tool": "query_ca\n```',
         ...Array.from(
           { length: 5 },
-          () =>
-            '```json\n{"tool":"query_cache","params":{"resource":"managedDevices","limit":5}}\n```',
+          // Distinct calls: an identical repeat is answered from the earlier result instead.
+          (_, index) =>
+            `\`\`\`json\n{"tool":"query_cache","params":{"resource":"managedDevices","limit":${index + 1}}}\n\`\`\``,
         ),
         '```json\n{"final":true,"answer":"Done."}\n```',
       ]);
@@ -797,6 +799,74 @@ it('does not accept a false zero after an invalid filter, and permits a correcte
       assert.equal(repaired.ok, true);
       assert.equal(repaired.answer, 'WIN-01 is in the Windows inventory.');
     }
+  } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it('gives one repair turn when a zero count filtered on a value no cached row holds', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agentic-miss-'));
+  const store = seededStore(dir);
+  try {
+    const prompts: string[] = [];
+    const llm = scriptedLlm([
+      JSON.stringify({ tool: 'count_cached', params: { resource: 'managedDevices', where: { complianceState: 'healthy' } } }),
+      JSON.stringify({ final: true, answer: '0' }),
+      JSON.stringify({ tool: 'count_cached', params: { resource: 'managedDevices', where: { complianceState: 'compliant' } } }),
+      JSON.stringify({ final: true, answer: '1 device is compliant.' }),
+    ]);
+    const complete = llm.complete.bind(llm);
+    llm.complete = async (options) => { prompts.push(options.prompt); return complete(options); };
+    const result = await runAgenticChat(baseInput(store, llm));
+    assert.match(prompts[2] ?? '', /no cached row holds a value given in that filter\. cachedValues in that result lists the values the field holds/);
+    assert.equal(result.ok && result.answer, '1 device is compliant.');
+  } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it('answers an identical repeated cache read from the earlier result without spending the budget', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agentic-repeat-'));
+  const store = seededStore(dir);
+  try {
+    const call = JSON.stringify({ tool: 'count_cached', params: { resource: 'managedDevices' } });
+    const seen: unknown[] = [];
+    const prompts: string[] = [];
+    const llm = scriptedLlm([call, call, 'There is 1 managed device.']);
+    const complete = llm.complete.bind(llm);
+    llm.complete = async (options) => { prompts.push(options.prompt); return complete(options); };
+    const result = await runAgenticChat({ ...baseInput(store, llm), onToolFinish: ({ traceEntry }) => seen.push(traceEntry) });
+    assert.equal(seen.length, 1);
+    assert.match(prompts[2] ?? '', /You already ran count_cached with these exact params/);
+    assert.equal(result.ok, true);
+  } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it('reads tool params the model put beside "tool" instead of under params', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agentic-flat-params-'));
+  const store = seededStore(dir);
+  try {
+    const seen: unknown[] = [];
+    const input = baseInput(store, scriptedLlm([
+      JSON.stringify({ tool: 'query_cache', resource: 'managedDevices', select: ['id', 'deviceName'] }),
+      'WIN-01 is the only managed device.',
+    ]));
+    const result = await runAgenticChat({ ...input, onToolFinish: ({ traceEntry }) => seen.push(traceEntry) });
+    const trace = seen[0] as { params: Record<string, unknown>; error?: string };
+    assert.equal(trace.error, undefined);
+    assert.deepEqual(trace.params, { resource: 'managedDevices', select: ['id', 'deviceName'] });
+    assert.equal(result.ok, true);
+  } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it('does not run a tool call whose params is present but not an object', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agentic-bad-params-'));
+  const store = seededStore(dir);
+  try {
+    const seen: unknown[] = [];
+    const input = baseInput(store, scriptedLlm([
+      JSON.stringify({ tool: 'count_cached', resource: 'managedDevices', params: '{"where":{"complianceState":"noncompliant"}}' }),
+      'No answer.',
+    ]));
+    await runAgenticChat({ ...input, onToolFinish: ({ traceEntry }) => seen.push(traceEntry) });
+    // The filter inside the string params is never dropped to count every device.
+    assert.equal(seen.length, 0);
   } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -1414,4 +1484,191 @@ it("deduplicates cached tables by snapshot freshness and coverage", () => {
   assert.equal(addCacheTable(tables, { ...table, refreshedAt: "2026-11-24T11:00:00Z" }), true);
   assert.equal(addCacheTable(tables, { ...table, refreshedAt: "2026-11-24T12:00:00Z" }), false);
   assert.equal(tables.length, 3);
+});
+
+describe("repeat and paging guard", () => {
+  const withPrompts = (responses: string[]) => {
+    const prompts: string[] = [];
+    const llm = scriptedLlm(responses);
+    const complete = llm.complete.bind(llm);
+    llm.complete = async (options) => { prompts.push(options.prompt); return complete(options); };
+    return { llm, prompts };
+  };
+
+  it("treats a repeat with reordered keys as a repeat and never runs a second repeat", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agentic-repeat-order-"));
+    const store = seededStore(dir);
+    try {
+      const first = JSON.stringify({ tool: "query_cache", params: { resource: "managedDevices", where: { operatingSystem: "Windows", complianceState: "compliant" } } });
+      const reordered = JSON.stringify({ tool: "query_cache", params: { where: { complianceState: "compliant", operatingSystem: "Windows" }, resource: "managedDevices" } });
+      const seen: unknown[] = [];
+      const { llm, prompts } = withPrompts([first, reordered, reordered, "WIN-01 is compliant."]);
+      const result = await runAgenticChat({ ...baseInput(store, llm), onToolFinish: ({ traceEntry }) => seen.push(traceEntry) });
+      assert.equal(seen.length, 1);
+      assert.match(prompts[2] ?? "", /You already ran query_cache with these exact params/);
+      assert.match(prompts[3] ?? "", /You asked for the same query_cache result again/);
+      assert.equal(result.ok && result.answer, "WIN-01 is compliant.");
+    } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+  });
+
+  it("does not run the same endpoint lookup twice", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agentic-repeat-endpoint-"));
+    const store = seededStore(dir);
+    try {
+      const call = JSON.stringify({ tool: "find_graph_endpoint", params: { query: "guest sign-in activity" } });
+      const seen: Array<{ tool?: string }> = [];
+      const { llm, prompts } = withPrompts([call, call, "No endpoint answered the question."]);
+      await runAgenticChat({ ...baseInput(store, llm), onToolFinish: ({ traceEntry }) => seen.push(traceEntry as { tool?: string }) });
+      assert.equal(seen.filter(entry => entry.tool === "find_graph_endpoint").length, 1);
+      assert.match(prompts[2] ?? "", /You already ran find_graph_endpoint with these exact params/);
+    } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+  });
+
+  it("redirects row-by-row paging to count_cached once, then allows the next page", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agentic-paging-"));
+    const store = seededStore(dir);
+    try {
+      const page = (offset: number) => JSON.stringify({ tool: "query_cache", params: { resource: "managedDevices", where: { operatingSystem: "Windows" }, limit: 1, offset } });
+      const seen: unknown[] = [];
+      const { llm, prompts } = withPrompts([page(0), page(1), page(1), "WIN-01 is the only Windows device."]);
+      await runAgenticChat({ ...baseInput(store, llm), onToolFinish: ({ traceEntry }) => seen.push(traceEntry) });
+      assert.match(prompts[2] ?? "", /Do not page through managedDevices a few rows at a time/);
+      assert.equal(seen.length, 2);
+    } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe("system prompt prefix stability", () => {
+  const requestsFor = async (store: IntelligenceSqliteStore, overrides: Record<string, unknown>, responses: string[]) => {
+    const requests: Array<{ system: string; prompt: string }> = [];
+    const llm = scriptedLlm(responses);
+    const complete = llm.complete.bind(llm);
+    llm.complete = async (options) => { requests.push({ system: options.system ?? "", prompt: options.prompt }); return complete(options); };
+    await runAgenticChat({ ...baseInput(store, llm), ...overrides });
+    return requests;
+  };
+  const commonPrefix = (a: string, b: string) => { let i = 0; while (i < a.length && a[i] === b[i]) i += 1; return a.slice(0, i); };
+  const classify = { tenantReference: false, onKind: () => ({ requiredServerIds: [], serversFirst: false }) };
+
+  it("sends one system prompt for the whole run and each turn's prompt extends the previous one", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agentic-prefix-"));
+    const store = seededStore(dir);
+    try {
+      const call = JSON.stringify({ tool: "count_cached", params: { resource: "managedDevices" }, kind: "tenant", sources: [] });
+      const [first, second] = await requestsFor(store, { classify }, [call, "There is 1 managed device."]);
+      assert.equal(second!.system, first!.system);
+      // The classification protocol was a turn note: it sat at the end of the first prompt only.
+      assert.match(first!.prompt, /"kind"/);
+      const shared = commonPrefix(first!.prompt, second!.prompt);
+      assert.ok(first!.prompt.length - shared.length < 2_500, `the first prompt diverges ${first!.prompt.length - shared.length} characters before its end`);
+      assert.match(second!.prompt.slice(shared.length), /Observation:/);
+    } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+  });
+
+  it("rebuilds the system prompt once when a refresh during the run adds a field the model needs", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agentic-prefix-refresh-"));
+    const store = seededStore(dir);
+    try {
+      const refreshWithNewField = async () => {
+        store.replaceGraphResources({
+          tenantId: "tenant-1", resource: "managedDevices", label: "Intune managed devices", scopeSet: ["DeviceManagementManagedDevices.Read.All"],
+          refreshedAt: new Date().toISOString(),
+          rows: [{ id: "device-1", deviceName: "WIN-01", operatingSystem: "Windows", complianceState: "compliant", joinType: "azureADJoined" }],
+        });
+      };
+      const call = JSON.stringify({ tool: "count_cached", params: { resource: "managedDevices" }, kind: "tenant", sources: [] });
+      const [first, second, third] = await requestsFor(store, { classify, ensureTenantData: refreshWithNewField }, [call, call.replace('"managedDevices"}', '"managedDevices","groupBy":["operatingSystem"]}'), "There is 1 managed device."]);
+      assert.doesNotMatch(first!.system, /joinType/);
+      assert.match(second!.system, /joinType/);
+      // A refresh that only changes values or row counts keeps the system prompt.
+      assert.equal(third!.system, second!.system);
+    } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+  });
+
+  it("keeps tools, protocol and rules ahead of per-question content", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agentic-prefix-question-"));
+    const store = seededStore(dir);
+    try {
+      const [first] = await requestsFor(store, { classify }, ["There is 1 managed device."]);
+      const [other] = await requestsFor(store, { generatedAt: "2026-06-02T08:00:00.000Z", plannedResources: [] }, ["No devices were asked about."]);
+      const shared = commonPrefix(first!.system, other!.system);
+      assert.match(shared, /Available tools:/);
+      assert.match(shared, /JSON protocol:/);
+      assert.match(shared, /Answer style:/);
+      assert.doesNotMatch(shared, /Generated at:/);
+    } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+  });
+});
+
+it("sends the model compact observations without the UI trace or the repeated timestamp rule", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "agentic-observation-"));
+  const store = seededStore(dir);
+  try {
+    const prompts: string[] = [];
+    const seen: Array<{ resultSummary?: string }> = [];
+    const llm = scriptedLlm([JSON.stringify({ tool: "query_cache", params: { resource: "managedDevices" } }), "WIN-01 is the only managed device."]);
+    const complete = llm.complete.bind(llm);
+    llm.complete = async (options) => { prompts.push(options.prompt); return complete(options); };
+    await runAgenticChat({ ...baseInput(store, llm), onToolFinish: ({ traceEntry }) => seen.push(traceEntry) });
+    const observation = prompts[1] ?? "";
+    assert.match(observation, /\{"tool":"query_cache","params":\{"resource":"managedDevices"\},"result":\{/);
+    assert.doesNotMatch(observation, /"trace":|timestampNote|\n {2}"/);
+    // What ran keeps the full trace.
+    assert.ok(seen[0]?.resultSummary);
+  } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it("runs a repeated cache read again once its observation was trimmed from the prompt", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "agentic-trim-repeat-"));
+  const store = seededStore(dir);
+  try {
+    const call = JSON.stringify({ tool: "count_cached", params: { resource: "managedDevices" } });
+    const seen: unknown[] = [];
+    // A tiny observation budget trims every observation, so the repeat cannot be answered from "above".
+    await runAgenticChat({ ...baseInput(store, scriptedLlm([call, call, "There is 1 managed device."])), observationCharBudget: 10, onToolFinish: ({ traceEntry }) => seen.push(traceEntry) });
+    assert.equal(seen.length, 2);
+  } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+describe("term links", () => {
+  it("names the filter for admin terms the question uses, and only unambiguous day windows", () => {
+    assert.match(termLinks("How many Microsoft 365 groups are also security enabled?"), /isMicrosoft365Group":true.*securityEnabled":true/);
+    assert.match(termLinks("Which users had failed sign-ins this week?"), /status\.errorCode":\{"neq":0\}/);
+    assert.match(termLinks("Which accounts got locked out?"), /50053/);
+    assert.equal(termLinks("Which devices have a locked screen?"), "");
+    assert.match(termLinks("Which guests have not signed in for 90 days?"), /olderThanDays":90/);
+    assert.match(termLinks("Users who signed in in the last 30 days but have no MFA"), /withinLastDays":30/);
+    assert.doesNotMatch(termLinks("Users who signed in in the last 30 days but have no MFA"), /olderThanDays/);
+    assert.equal(termLinks("Which certificates expire in 30 days?"), "");
+    assert.equal(termLinks("How many devices do we have?"), "");
+    assert.match(termLinks("How many users were added in the past 100 days?", ["users.createdDateTime"]), /users where \{"createdDateTime":\{"withinLastDays":100\}\}/);
+  });
+
+  it("picks the kind of date from the question's verb, never creation for inactivity", () => {
+    assert.equal(dateEvent("Which guests have not signed in for 90 days?"), "signIn");
+    assert.equal(dateEvent("Which new users have not signed in for 30 days?"), "signIn");
+    assert.equal(dateEvent("Which hybrid joined devices synced in the last 7 days?"), "sync");
+    assert.equal(dateEvent("Which devices have not synced in the last 14 days?"), "sync");
+    assert.equal(dateEvent("How many users were added in the past 100 days?"), "created");
+    assert.equal(dateEvent("How many sign-ins came from iOS in the last 7 days?"), "event");
+    assert.equal(dateEvent("What changed in the last 30 days?"), "event");
+    assert.equal(dateEvent("Which certificates expire in 30 days?"), undefined);
+  });
+});
+
+it("does not rerun a call the host rejected for its parameters, and says it failed", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "agentic-rejected-repeat-"));
+  const store = seededStore(dir);
+  try {
+    const bad = JSON.stringify({ tool: "count_cached", params: { resource: "managedDevices", where: { noSuchField: "x" } } });
+    const seen: unknown[] = [];
+    const prompts: string[] = [];
+    const llm = scriptedLlm([bad, bad, JSON.stringify({ tool: "count_cached", params: { resource: "managedDevices" } }), "There is 1 managed device."]);
+    const complete = llm.complete.bind(llm);
+    llm.complete = async (options) => { prompts.push(options.prompt); return complete(options); };
+    const result = await runAgenticChat({ ...baseInput(store, llm), onToolFinish: ({ traceEntry }) => seen.push(traceEntry) });
+    assert.equal(seen.length, 2);
+    assert.match(prompts[2] ?? "", /That exact count_cached call already failed with the error shown above/);
+    assert.equal(result.ok && result.answer, "There is 1 managed device.");
+  } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
 });
