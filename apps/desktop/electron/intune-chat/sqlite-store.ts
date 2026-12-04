@@ -1,3 +1,4 @@
+import { buildCacheSchema, type CacheSchema } from "./cache-schema.js";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, statSync } from "node:fs";
@@ -402,6 +403,18 @@ export interface DriftBaselineChangeRecord {
   currentRawJson?: string;
 }
 
+/**
+ * Fields the cache adds to a Graph row so a question's own words map to one
+ * filter. Graph has no Microsoft 365 group flag: it is groupTypes containing
+ * "Unified", and models dropped that condition when it sat next to
+ * securityEnabled ("Microsoft 365 groups that are security enabled").
+ */
+function withDerivedFields(resource: GraphCacheResourceKind, row: unknown): unknown {
+  if (resource !== "groups" || !row || typeof row !== "object" || Array.isArray(row)) return row;
+  const groupTypes = (row as { groupTypes?: unknown }).groupTypes;
+  return Array.isArray(groupTypes) ? { ...(row as Record<string, unknown>), isMicrosoft365Group: groupTypes.includes("Unified") } : row;
+}
+
 export class IntelligenceSqliteStore {
   private readonly db: DatabaseSync;
   private readonly dbPath: string;
@@ -747,17 +760,18 @@ export class IntelligenceSqliteStore {
     pageLimitReached?: boolean;
     tenantTotal?: number;
     refreshedAt: string;
+    /** Optional properties this refresh asked for, and those Graph refused so they are absent from the rows. */
+    optionalSelect?: { requested: string[]; refused: string[] };
   }): void {
     this.assertTenantWritable(input.tenantId, "graph cache");
     const snapshotId = `${input.resource}-${input.refreshedAt}-${randomUUID().slice(0, 8)}`;
     this.tenantIdentityIndexes.delete(input.tenantId);
     this.db.exec("BEGIN");
     try {
-      const normalizedRows = input.rows.map((row) => ({
-        row,
-        rawJson: JSON.stringify(row) ?? "null",
-        normalized: normalizeGraphObject(row),
-      }));
+      const normalizedRows = input.rows.map((source) => {
+        const row = withDerivedFields(input.resource, source);
+        return { row, rawJson: JSON.stringify(row) ?? "null", normalized: normalizeGraphObject(row) };
+      });
       if (DRIFT_TRACKED_RESOURCES.has(input.resource)) {
         this.captureDriftSnapshot({
           tenantId: input.tenantId,
@@ -774,6 +788,15 @@ export class IntelligenceSqliteStore {
            WHERE tenant_id = ? AND resource = ?`,
         )
         .run(input.tenantId, input.resource);
+      // The schema is read from the rows once, here, rather than by every query.
+      this.db
+        .prepare(
+          `INSERT INTO graph_cache_schemas (tenant_id, resource, schema_json, refreshed_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(tenant_id, resource) DO UPDATE SET schema_json = excluded.schema_json, refreshed_at = excluded.refreshed_at`,
+        )
+        // Built from the stored rows, so derived fields (isMicrosoft365Group) are in the schema too.
+        .run(input.tenantId, input.resource, JSON.stringify(buildCacheSchema(normalizedRows.map(entry => entry.row))), input.refreshedAt);
       const insert = this.db.prepare(
         `INSERT INTO graph_resources (
           tenant_id, resource, graph_id, snapshot_id, raw_json, search_text,
@@ -818,9 +841,9 @@ export class IntelligenceSqliteStore {
         .prepare(
           `INSERT INTO graph_cache_status (
             tenant_id, resource, label, row_count, page_count, page_limit_reached,
-            refreshed_at, scope_set_json, last_error, tenant_total
+            refreshed_at, scope_set_json, last_error, tenant_total, optional_select_json
           )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
           ON CONFLICT(tenant_id, resource) DO UPDATE SET
             label = excluded.label,
             row_count = excluded.row_count,
@@ -829,6 +852,7 @@ export class IntelligenceSqliteStore {
             refreshed_at = excluded.refreshed_at,
             scope_set_json = excluded.scope_set_json,
             tenant_total = excluded.tenant_total,
+            optional_select_json = excluded.optional_select_json,
             last_error = NULL,
             access_denial_json = NULL`,
         )
@@ -842,6 +866,7 @@ export class IntelligenceSqliteStore {
           statusRefreshedAt,
           JSON.stringify(input.scopeSet),
           input.tenantTotal ?? null,
+          input.optionalSelect ? JSON.stringify(input.optionalSelect) : null,
         );
       this.db.exec("COMMIT");
     } catch (error) {
@@ -2141,6 +2166,9 @@ export class IntelligenceSqliteStore {
         .prepare(`DELETE FROM graph_resources WHERE tenant_id = ?`)
         .run(tenantId);
       this.db
+        .prepare(`DELETE FROM graph_cache_schemas WHERE tenant_id = ?`)
+        .run(tenantId);
+      this.db
         .prepare(`DELETE FROM graph_cache_status WHERE tenant_id = ?`)
         .run(tenantId);
       this.db.exec("COMMIT");
@@ -2340,6 +2368,14 @@ export class IntelligenceSqliteStore {
   }
 
   /** Include optional fields present only on later rows, within this tenant. */
+  /** The optional properties the last successful refresh asked for and those Graph refused; undefined before any was asked. */
+  graphCacheOptionalSelect(tenantId: string, resource: GraphCacheResourceKind): { requested: string[]; refused: string[] } | undefined {
+    const row = this.db.prepare(`SELECT optional_select_json FROM graph_cache_status WHERE tenant_id = ? AND resource = ?`)
+      .get(tenantId, resource) as { optional_select_json: string | null } | undefined;
+    if (!row?.optional_select_json) return undefined;
+    try { return JSON.parse(row.optional_select_json) as { requested: string[]; refused: string[] }; } catch { return undefined; }
+  }
+
   graphCacheFields(tenantId: string, resource: GraphCacheResourceKind): string[] {
     return (this.db.prepare(`
       SELECT DISTINCT j.key AS field FROM graph_resources AS r, json_each(r.raw_json) AS j
@@ -2348,10 +2384,56 @@ export class IntelligenceSqliteStore {
     `).all(tenantId, resource) as unknown as Array<{ field: string }>).map(row => row.field);
   }
 
+  /**
+   * The cached schema of one resource. A cache written before schemas
+   * were stored gets one built from its rows on first use.
+   */
+  graphCacheSchema(tenantId: string, resource: GraphCacheResourceKind): CacheSchema | undefined {
+    const stored = this.db.prepare(`SELECT schema_json FROM graph_cache_schemas WHERE tenant_id = ? AND resource = ?`)
+      .get(tenantId, resource) as { schema_json: string } | undefined;
+    if (stored) return JSON.parse(stored.schema_json) as CacheSchema;
+    const rows = (this.db.prepare(`SELECT raw_json, refreshed_at FROM graph_resources WHERE tenant_id = ? AND resource = ?`)
+      .all(tenantId, resource) as unknown as Array<{ raw_json: string; refreshed_at: string }>);
+    if (!rows.length) return undefined;
+    const schema = buildCacheSchema(rows.map(row => JSON.parse(row.raw_json) as unknown));
+    this.db.prepare(`INSERT OR REPLACE INTO graph_cache_schemas (tenant_id, resource, schema_json, refreshed_at) VALUES (?, ?, ?, ?)`)
+      .run(tenantId, resource, JSON.stringify(schema), rows[0]!.refreshed_at);
+    return schema;
+  }
+
+  /** Keys of a nested object field (for example deviceDetail), within this tenant. */
+  graphCacheNestedFields(tenantId: string, resource: GraphCacheResourceKind, parent: string): string[] {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*){0,2}$/.test(parent)) return [];
+    return (this.db.prepare(`
+      SELECT DISTINCT j.key AS field FROM graph_resources AS r, json_each(r.raw_json, ?) AS j
+      WHERE r.tenant_id = ? AND r.resource = ? AND json_type(r.raw_json, ?) = 'object' AND typeof(j.key) = 'text'
+      ORDER BY j.key
+    `).all(`$.${parent}`, tenantId, resource, `$.${parent}`) as unknown as Array<{ field: string }>).map(row => row.field);
+  }
+
+  /** Paths parent.name where parent is a top-level object field holding key `name`, in one scan. */
+  graphCacheNestedPathsNamed(tenantId: string, resource: GraphCacheResourceKind, name: string): string[] {
+    return (this.db.prepare(`
+      SELECT DISTINCT p.key AS parent FROM graph_resources AS r, json_each(r.raw_json) AS p, json_each(p.value) AS c
+      WHERE r.tenant_id = ? AND r.resource = ? AND p.type = 'object' AND c.key = ?
+      ORDER BY p.key
+    `).all(tenantId, resource, name) as unknown as Array<{ parent: string }>).map(row => `${row.parent}.${name}`);
+  }
+
+  /** Up to `limit` distinct non-null values of one field, as the filter SQL reads it. */
+  graphCacheFieldValues(tenantId: string, resource: GraphCacheResourceKind, field: string, limit: number): string[] {
+    const column = graphCacheFieldSql(field);
+    return (this.db.prepare(`
+      SELECT DISTINCT CAST(${column} AS TEXT) AS value FROM graph_resources
+      WHERE tenant_id = ? AND resource = ? AND ${column} IS NOT NULL AND typeof(${column}) <> 'blob'
+      ORDER BY value LIMIT ?
+    `).all(tenantId, resource, limit) as unknown as Array<{ value: string }>).map(row => row.value);
+  }
+
   graphCacheFieldTypes(tenantId: string, resource: GraphCacheResourceKind, field: string): string[] {
     const path = field === "@odata.type"
       ? '$."@odata.type"'
-      : /^[A-Za-z_][A-Za-z0-9_]*$/.test(field)
+      : /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*){0,3}$/.test(field)
         ? `$.${field}`
         : undefined;
     if (!path) return [];
@@ -3771,6 +3853,14 @@ export class IntelligenceSqliteStore {
 
       CREATE INDEX IF NOT EXISTS idx_graph_resources_lookup
         ON graph_resources (tenant_id, resource, refreshed_at);
+
+      CREATE TABLE IF NOT EXISTS graph_cache_schemas (
+        tenant_id TEXT NOT NULL,
+        resource TEXT NOT NULL,
+        schema_json TEXT NOT NULL,
+        refreshed_at TEXT NOT NULL,
+        PRIMARY KEY (tenant_id, resource)
+      );
       CREATE INDEX IF NOT EXISTS idx_graph_resources_search
         ON graph_resources (tenant_id, resource, search_text);
 
@@ -4016,6 +4106,8 @@ export class IntelligenceSqliteStore {
     // the number of rows the cache holds.
     ensureColumn(this.db, "graph_cache_status", "tenant_total", "INTEGER");
     ensureColumn(this.db, "graph_cache_status", "access_denial_json", "TEXT");
+    // Optional properties the last refresh asked Graph for, and the ones Graph refused (see pathForResource).
+    ensureColumn(this.db, "graph_cache_status", "optional_select_json", "TEXT");
     ensureColumn(
       this.db,
       "graph_cache_status",
@@ -4029,6 +4121,7 @@ export class IntelligenceSqliteStore {
     ensureColumn(this.db, "chat_messages", "engine_notice", "TEXT");
     ensureColumn(this.db, "chat_messages", "answer_meta_json", "TEXT");
     this.dropLegacyLogSnapshots();
+    this.addDerivedGroupFields();
     this.ensureDefaultSavedQueries(new Date().toISOString());
   }
 
@@ -4039,6 +4132,30 @@ export class IntelligenceSqliteStore {
    * snapshot the app labels as a window really is one; the next refresh
    * collects them again. Log data goes stale within minutes anyway.
    */
+  /**
+   * Groups cached before isMicrosoft365Group existed get it from their own
+   * groupTypes, locally, and their schema is rebuilt from the rows on next
+   * use. Idempotent: rows that have the field are left alone.
+   */
+  private addDerivedGroupFields(): void {
+    // One transaction: rows updated without their schema dropped could not be repaired on the next open.
+    this.db.exec("BEGIN");
+    try {
+    const changed = this.db.prepare(`
+      UPDATE graph_resources
+      SET raw_json = json_set(raw_json, '$.isMicrosoft365Group',
+        json(CASE WHEN EXISTS (SELECT 1 FROM json_each(raw_json, '$.groupTypes') WHERE value = 'Unified') THEN 'true' ELSE 'false' END))
+      WHERE resource = 'groups' AND json_valid(raw_json) AND json_type(raw_json, '$.groupTypes') = 'array'
+        AND json_type(raw_json, '$.isMicrosoft365Group') IS NULL
+    `).run();
+    if (Number(changed.changes) > 0) this.db.prepare(`DELETE FROM graph_cache_schemas WHERE resource = 'groups'`).run();
+    this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   private dropLegacyLogSnapshots(): void {
     const applied = this.db
       .prepare(`SELECT 1 FROM schema_migrations WHERE id = 3`)
@@ -4050,6 +4167,9 @@ export class IntelligenceSqliteStore {
     try {
       this.db
         .prepare(`DELETE FROM graph_resources WHERE resource IN (${placeholders})`)
+        .run(...resources);
+      this.db
+        .prepare(`DELETE FROM graph_cache_schemas WHERE resource IN (${placeholders})`)
         .run(...resources);
       this.db
         .prepare(`DELETE FROM graph_cache_status WHERE resource IN (${placeholders})`)
@@ -4738,6 +4858,11 @@ function isChatInvestigationMode(value: unknown): value is ChatInvestigationMode
   return value === "auto" || value === "always-agentic" || value === "always-deterministic";
 }
 
+/** A text value compared without trailing periods, spaces or line breaks. */
+function textKey(expression: string): string {
+  return `rtrim(${expression}, '. ' || char(10) || char(13))`;
+}
+
 function buildGraphCachePredicateSql(predicate: GraphCacheQueryPredicate): {
   sql: string;
   args: Array<string | number>;
@@ -4750,10 +4875,13 @@ function buildGraphCachePredicateSql(predicate: GraphCacheQueryPredicate): {
     return { sql: `julianday(${field}) ${op} julianday(?)`, args: [value] };
   }
   switch (predicate.op) {
+    // Text equality ignores case and trailing punctuation or spaces: an
+    // admin's "Personal" means Graph's "personal", and "The account is
+    // locked" means "The account is locked.".
     case "eq":
-      return value === null ? { sql: `${field} IS NULL`, args: [] } : { sql: `${field} = ?`, args: [sqlScalar(value)] };
+      return value === null ? { sql: `${field} IS NULL`, args: [] } : typeof value === "string" ? { sql: `${textKey(field)} = ${textKey("?")} COLLATE NOCASE`, args: [value] } : { sql: `${field} = ?`, args: [sqlScalar(value)] };
     case "neq":
-      return value === null ? { sql: `${field} IS NOT NULL`, args: [] } : { sql: `${field} != ?`, args: [sqlScalar(value)] };
+      return value === null ? { sql: `${field} IS NOT NULL`, args: [] } : typeof value === "string" ? { sql: `${textKey(field)} != ${textKey("?")} COLLATE NOCASE`, args: [value] } : { sql: `${field} != ?`, args: [sqlScalar(value)] };
     case "contains":
       return {
         sql: `CAST(${field} AS TEXT) LIKE ? ESCAPE '\\'`,
@@ -4781,7 +4909,9 @@ function buildGraphCachePredicateSql(predicate: GraphCacheQueryPredicate): {
       const values = value.map(sqlScalar);
       if (values.length === 0) return { sql: "1 = 0", args: [] };
       return {
-        sql: `${field} IN (${values.map(() => "?").join(", ")})`,
+        sql: value.every(item => typeof item === "string")
+          ? `${textKey(field)} COLLATE NOCASE IN (${values.map(() => textKey("?")).join(", ")})`
+          : `${field} IN (${values.map(() => "?").join(", ")})`,
         args: values,
       };
     }
@@ -4819,23 +4949,27 @@ function graphCacheFieldSql(field: string): string {
   if (normalized === "@odata.type") {
     return "json_extract(raw_json, '$.\"@odata.type\"')";
   }
-  const mapped: Record<string, string> = {
-    graphId: "graph_id",
-    id: "graph_id",
-    searchText: "search_text",
-    displayName: "display_name",
-    userPrincipalName: "user_principal_name",
-    operatingSystem: "operating_system",
-    complianceState: "compliance_state",
-    lastSeenAt: "last_seen_at",
-    refreshedAt: "refreshed_at",
-  };
-  if (mapped[normalized]) return mapped[normalized];
-  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(normalized)) {
+  const column = GRAPH_CACHE_COLUMN_FIELDS[normalized];
+  if (column) return column;
+  // Nested properties such as deviceDetail.isManaged are read by JSON path.
+  if (!/^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*){0,3}$/.test(normalized)) {
     throw new Error(`Unsupported cache field: ${field}`);
   }
   return `json_extract(raw_json, '$.${normalized}')`;
 }
+
+/** Fields read from a cache column rather than from the raw Graph JSON. */
+export const GRAPH_CACHE_COLUMN_FIELDS: Readonly<Record<string, string>> = {
+  graphId: "graph_id",
+  id: "graph_id",
+  searchText: "search_text",
+  displayName: "display_name",
+  userPrincipalName: "user_principal_name",
+  operatingSystem: "operating_system",
+  complianceState: "compliance_state",
+  lastSeenAt: "last_seen_at",
+  refreshedAt: "refreshed_at",
+};
 
 function ensureColumn(
   db: DatabaseSync,

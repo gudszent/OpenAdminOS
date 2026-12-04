@@ -833,7 +833,7 @@ export function planChatContext(question: string): PlannedChatContext {
       "configurationPolicies",
     );
   }
-  if (matchesAny(lower, ["sign-in", "signin", "signed in", "accessing microsoft 365", "login", "failure", "risk", "risks", "mfa", "conditional access", "ca policy", "blocked", "grant control", "session control", "trusted location", "named location"])) {
+  if (matchesAny(lower, ["sign-in", "signin", "sign in", "signed in", "log in", "logged in", "logon", "accessing microsoft 365", "login", "failure", "risk", "risks", "mfa", "conditional access", "ca policy", "blocked", "grant control", "session control", "trusted location", "named location"])) {
     add("signIns", "conditionalAccessPolicies", "users", "groups");
     if (matchesAny(lower, ["trusted location", "named location", "ip range", "country"])) {
       add("namedLocations");
@@ -1058,6 +1058,12 @@ export function pathForResource(resource: GraphCacheResourceKind): {
    * collect the recent window (see GRAPH_CACHE_LOG_WINDOW_DAYS).
    */
   windowField?: string;
+  /**
+   * Selected properties Graph refuses for some tenants (a licence or an
+   * extra permission). When the refresh is refused, it runs again without
+   * them, and Chat says which are missing and what they need.
+   */
+  optionalSelect?: { fields: string[]; needs: string };
 } {
   switch (resource) {
     case "managedDevices":
@@ -1098,7 +1104,12 @@ export function pathForResource(resource: GraphCacheResourceKind): {
     case "users":
       return {
         path: "/users",
-        select: ["id", "displayName", "userPrincipalName", "mail", "accountEnabled", "userType", "createdDateTime"],
+        // signInActivity holds each user's last sign-in, retained by Entra for as long as the account exists.
+        // It answers "who has not signed in for N days"; the sign-in log window covers only 7 days.
+        select: ["id", "displayName", "userPrincipalName", "mail", "accountEnabled", "userType", "createdDateTime", "signInActivity"],
+        // TODO(ugur): users requests only User.Read.All, so signInActivity works when AuditLog.Read.All is consented for the log
+        // resources. Should users request it too? That is a consent and trust-messaging decision (see SPEC, Inactive users).
+        optionalSelect: { fields: ["signInActivity"], needs: "Microsoft Entra ID P1 or P2 and the AuditLog.Read.All permission" },
       };
     case "groups":
       return {
