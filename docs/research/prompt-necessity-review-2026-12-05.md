@@ -182,11 +182,18 @@ Branch `chat/prompt-defects`, from `d4afade5`, 2026-12-05. It holds the defects 
 | A13 generator | Done | The `inputs` rule is gone; the one-write-step limit, the write step's `summary`, the map-only rejection and the trigger's real effect are stated. Example selection and the `managedDevices` fallback are package 3. |
 | A14 MCP query writer | Partly | Newest results of the tool's own server first, host limits stated, the `query` example only for tools that take one. Passing a refusal back to the writer needs `agentic-loop.ts`. |
 | A1 observation trimming | Done | `trimObservation` shrinks lists and long text before it drops any key, keeps every field of a kept row, and names each cut list with how many entries are shown (`listsCut`). The repeat guard is unchanged: with the rows kept, the first result is usable. |
-| A3, A4, A5, A10, A11, A15 | Waiting | In `agentic-loop.ts`, `tools.ts`, `reply-schema.ts` or the voice path. Another session has uncommitted edits in `runAgenticChat`, the term links and parts of `tools.ts`; fixes here stay in the regions it has not touched. A10, A11 and A15 are assigned to the second reviewer, whose quota ran out on 2026-12-05 until 16:15. |
+| A10 grammar and prompt disagree | Partly | The reply schema offers `@odata.type` whole in `select` and stops `limit` at the tool's 50 rows; the malformed-reply repair shows only calls the turn can make. Still open: `filters` in the listing and the fenced-JSON wording, which are prompt text and need measuring. |
+| A15 `graph_get` | Done | An unsupported query key or an over-long value fails the call before anything is sent, naming the key, the limit and what is supported. |
+| A11 listing contradictions | Waiting | Tool descriptions are prompt text on every tenant request. They change only behind repeated runs (see "Package 2 measured"). |
+| A3, A4, A5 voice | Waiting | In the voice path of `agentic-loop.ts` and `service.ts`. |
 
 Package 2 was written and measured, and none of it was kept; see "Package 2 measured" below. Package 3 has not started.
 
-Checks run on the branch: 2,054 desktop main-process tests (one failure, `retrieval/local-redirect.test.ts`, which fails the same way on `d4afade5`), 646 runtime tests, 1,060 renderer tests, the three TypeScript projects, and the script tests (one failure, `release-workflows.test.mjs`, also present on `d4afade5`). No live model was used.
+Checks run on the branch at its last commit: 2,068 desktop main-process tests (one failure, `retrieval/local-redirect.test.ts`, which fails the same way on `d4afade5`), 651 runtime tests, 1,060 renderer tests, the three TypeScript projects, and `run-chat-cache-eval.ts --split all` on Qwen3.5-4B, 101 of 101. The script tests have one failure, `release-workflows.test.mjs`, also present on `d4afade5`.
+
+**Review.** GPT-6.2 Astra was to review the commits and ran out of quota; Claude Opus 5.5 reviewed the first fourteen from git objects and implemented A10's schema fixes and A15. Its review found three defects, all fixed on the branch: the new observation trimming dropped every bucket of a breakdown with many values; "ok, send it" was not read as an approval because the request parser drops a leading "ok"; and a plain `minAppVersion: 0.8.2` admitted 0.8.2 nightlies built before the features existed. It also found that five corrected agents kept their version, so installed copies would not have been offered the fix, and asked for the control run recorded below.
+
+Open from that review: `risky-sign-in-triage` learns which user a triage line is about only from the model's own echo of the user name, which a small model can get wrong; the MCP query writer groups earlier results by server name where the egress check uses the server ID; one voice rule (`voiceContext`) is still inside the fenced pack. The Team agent prompts, the registry prompts, the draft generator and the query writer changed text that reaches a model without a repeated measurement on one.
 
 ## Package 2 measured: removing unread text is not neutral
 
