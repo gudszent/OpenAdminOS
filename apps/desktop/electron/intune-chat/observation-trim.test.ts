@@ -72,6 +72,31 @@ describe("trimObservation", () => {
     assert.deepEqual(Object.keys(small.observation.result.rows[0]!), Object.keys(signIn(0)));
   });
 
+  it("keeps the largest groups of a breakdown with many values, and their field", () => {
+    // "Which users had failed sign-ins" groups by the identifier: one bucket per user, largest first.
+    const buckets = Object.fromEntries(Array.from({ length: 1500 }, (_, index) => [`user${index}@contoso.example`, 1500 - index]));
+    const value = JSON.stringify({ tool: "count_cached", params: { resource: "signIns", groupBy: ["userPrincipalName"] }, result: { resource: "signIns", totalCount: 4000, groups: { userPrincipalName: buckets } } });
+    for (const [limit, bytes] of [[36_000, false], [6_000, true]] as const) {
+      const trimmed = trimObservation(value, limit, undefined, bytes);
+      assert.ok((bytes ? Buffer.byteLength(trimmed) : trimmed.length) <= limit);
+      const parsed = JSON.parse(trimmed) as { listsCut: Record<string, string>; observation: { result: { totalCount: number; groups: { userPrincipalName: Record<string, number> } } } };
+      const kept = parsed.observation.result.groups.userPrincipalName;
+      assert.equal(parsed.observation.result.totalCount, 4000);
+      assert.ok(Object.keys(kept).length >= 10, `${limit}: ${Object.keys(kept).length} groups kept`);
+      assert.equal(kept["user0@contoso.example"], 1500);
+      assert.equal(parsed.listsCut["result.groups.userPrincipalName"], `${Object.keys(kept).length} of 1500 shown`);
+    }
+  });
+
+  it("says when a list inside each row was cut", () => {
+    const rows = Array.from({ length: 30 }, (_, index) => ({ id: `row-${index}`, policies: Array.from({ length: 40 }, (_, policy) => ({ id: `p${policy}`, note: "n".repeat(40) })) }));
+    const parsed = JSON.parse(trimObservation(JSON.stringify({ result: { rows } }), 20_000)) as { listsCut: Record<string, string>; observation: { result: { rows: Array<{ policies: unknown[] }> } } };
+    const shown = parsed.observation.result.rows[0]!.policies.length;
+    assert.ok(shown < 40);
+    assert.equal(parsed.listsCut["result.rows.policies"], `first ${shown} of each shown`);
+    assert.match(parsed.listsCut["result.rows"]!, / of 30 shown$/);
+  });
+
   it("shortens text that is not JSON", () => {
     const trimmed = trimObservation("z".repeat(5000), 500);
     assert.ok(trimmed.length <= 500);

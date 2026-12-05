@@ -1850,13 +1850,22 @@ function isToolName(value: string, mcp: McpChatContext | undefined, splashtop?: 
   );
 }
 
+/** A key longer than this is a tenant value used as a key, and is left out as a whole: a cut key names nothing. */
+const OBSERVATION_KEY_MAX_CHARS = 200;
+
+/** A map of counts, such as the buckets of a groupBy: it holds one entry per value, like a list. */
+function isCountMap(entries: ReadonlyArray<[string, unknown]>): boolean {
+  return entries.length > 0 && entries.every(([, value]) => typeof value === "number");
+}
+
 /**
- * Shortens one tool result to a size limit. Lists and long text shrink
- * first, and an object keeps all of its keys for as long as anything else
- * can give: a cache result ends with its rows, and cutting keys at the rate
- * of list entries used to drop them while the counts beside them still said
- * rows had been returned. Each list that was cut is named with how many of
- * its entries are shown, so the model can tell an excerpt from the whole.
+ * Shortens one tool result to a size limit. Lists, maps of counts and long
+ * text shrink first, and a record keeps all of its fields for as long as
+ * anything else can give: a cache result ends with its rows, and cutting
+ * keys at the rate of list entries used to drop them while the counts beside
+ * them still said rows had been returned. Each list or count map that was
+ * cut is named with how many of its entries are shown, so the model can tell
+ * an excerpt from the whole.
  */
 export function trimObservation(value: string, limit: number,
   notice = "observation truncated by host; omitted records are not absent, do not infer totals from excerpts",
@@ -1866,8 +1875,8 @@ export function trimObservation(value: string, limit: number,
   let parsed: unknown;
   try { parsed = JSON.parse(value); }
   catch { parsed = value; }
-  // Tried in order: fewer list entries with shorter text, then one entry with very short text, and
-  // only then fewer keys per object.
+  // Tried in order: fewer entries per list with shorter text, then one entry with very short text, and
+  // only then fewer fields per record.
   let entries = 20;
   let stringLimit = Math.min(2000, Math.max(0, limit));
   let keys = Number.POSITIVE_INFINITY;
@@ -1875,13 +1884,18 @@ export function trimObservation(value: string, limit: number,
   const compact = (item: unknown, path: string, inList: boolean): unknown => {
     if (typeof item === "string") return item.length > stringLimit ? `${item.slice(0, stringLimit)} [truncated]` : item;
     if (Array.isArray(item)) {
-      // A list inside a list entry is cut too, but only the outer one is reported: its count is the one that answers.
-      if (item.length > entries && !inList) listsCut[path || "list"] = `${entries} of ${item.length} shown`;
+      // A list inside a list entry has one length per entry, so it is reported by what each entry keeps.
+      if (item.length > entries) listsCut[path || "list"] = inList ? `first ${entries} of each shown` : `${entries} of ${item.length} shown`;
       return item.slice(0, entries).map((child) => compact(child, path, true));
     }
-    if (item && typeof item === "object") return Object.fromEntries(Object.entries(item)
-      .filter(([key]) => keys === Number.POSITIVE_INFINITY || key.length <= stringLimit).slice(0, keys)
-      .map(([key, child]) => [key, compact(child, path ? `${path}.${key}` : key, inList)]));
+    if (item && typeof item === "object") {
+      const all = Object.entries(item).filter(([key]) => key.length <= OBSERVATION_KEY_MAX_CHARS);
+      // The buckets of a groupBy arrive largest first; the first ones are the ones an answer names.
+      const countMap = isCountMap(all) && all.length > entries;
+      if (countMap) listsCut[path || "map"] = inList ? `first ${entries} of each shown` : `${entries} of ${all.length} shown`;
+      return Object.fromEntries(all.slice(0, countMap ? entries : keys)
+        .map(([key, child]) => [key, compact(child, path ? `${path}.${key}` : key, inList)]));
+    }
     return item;
   };
   for (;;) {
