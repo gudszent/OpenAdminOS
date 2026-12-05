@@ -1246,7 +1246,10 @@ for the question and its evidence (12,000 bytes), so the profile does not crowd
 out evidence. A small on-device model (Apple Foundation Models) keeps its total
 of 3,000 bytes and gets 750 of it for the profile. When a block does not fit,
 the oldest notes are left out first, then the organization instructions and the
-standing instructions are cut at the end, marked as clipped. This is never
+standing instructions are cut at the end, marked as clipped. Each keeps as much
+text as the room allows (2026-12-05: the cut used to be twice the overage). An
+answer without an organization gives the profile a quarter of that request's
+budget, and the notice is decided with that smaller room. This is never
 silent: the Nova panel says so once when the conversation starts, and Settings >
 Nova names the limits and the order (round 5 review, 2026-11-12). Deterministic Chat places the block first, closed before all fixed
 rules, so the prompt never ends with the admin's text. Abilities are enforced in code: an action is refused when it is

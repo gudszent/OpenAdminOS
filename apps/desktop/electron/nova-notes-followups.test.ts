@@ -656,6 +656,18 @@ describe("Nova hosted voice consent", () => {
     assert.equal(small.notice, NOVA_PROFILE_SHORTENED_NOTICE);
   });
 
+  it("says so when an answer without an organization gets a shortened profile", async () => {
+    // Without an organization the reasoning model answers from a smaller request, so 4,000 characters do not fit.
+    const f = fixture({ profile: { instructions: "Answer in short sentences and name the source of each fact. ".repeat(80).slice(0, 4000) } });
+    const connected = await f.nova.handle({ action: "start", mode: "local", tenantId: "tenant-a", consent: false });
+    assert.equal(connected.notice, undefined, "with an organization the whole profile fits");
+    const state = f.state as unknown as { activeTenantId?: string; activeOrganizationId?: string };
+    state.activeTenantId = undefined;
+    state.activeOrganizationId = undefined;
+    const none = await f.nova.handle({ action: "start", mode: "local", consent: false });
+    assert.equal(none.notice, NOVA_PROFILE_SHORTENED_NOTICE);
+  });
+
   it("tells the admin when the notes could not be read at the start", async () => {
     const f = fixture();
     f.host.notes!.promptNotes = async () => { throw new Error("openadminos.db locked"); };

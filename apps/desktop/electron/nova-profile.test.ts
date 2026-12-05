@@ -702,6 +702,23 @@ describe("Nova profile prompt block", () => {
     JSON.parse(block.slice(NOVA_PROFILE_BLOCK_INTRO.length + 1));
   });
 
+  it("keeps as much of the instructions as the limit allows", () => {
+    const limit = novaReasoningProfileByteLimit("apple-foundation");
+    const kept = (instructions: string) => {
+      const block = novaProfilePromptBlock({ effective: effective(instructions), byteLimit: limit });
+      assert.ok(Buffer.byteLength(block) <= limit, String(Buffer.byteLength(block)));
+      return (JSON.parse(block.slice(NOVA_PROFILE_BLOCK_INTRO.length + 1)).standingInstructions.text as string).replace(/ \[clipped\]$/, "");
+    };
+    const text = kept("i".repeat(900));
+    // One more character would not fit: the clip is not rounded down.
+    const next = `${NOVA_PROFILE_BLOCK_INTRO}\n${JSON.stringify({ standingInstructions: { from: "admin", text: `${text}i [clipped]` } })}`;
+    assert.ok(Buffer.byteLength(next) > limit, `${text.length} characters kept, more would fit`);
+    assert.ok(text.length > 400, `${text.length} characters kept`);
+    // Escaped characters take two bytes each in the block; the clip still fills the room.
+    const quoted = kept('"'.repeat(900));
+    assert.ok(quoted.length > 200, `${quoted.length} characters kept`);
+  });
+
   it("lets a shortcut ask what needs the admin", () => {
     assert.equal(novaShortcutPromptIssue("What needs me?"), undefined);
     assert.equal(novaShortcutPromptIssue("Add to my instructions: answer in German"), NOVA_SHORTCUT_NOT_READ_ONLY);

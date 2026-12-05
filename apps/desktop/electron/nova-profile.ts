@@ -711,16 +711,22 @@ export function novaProfilePromptParts(input: NovaProfilePromptInput): { block: 
     notes.pop();
     block = render();
   }
-  for (const clip of [
-    (over: number) => { addendum = addendum ? clipToBytes(addendum, Math.max(0, Buffer.byteLength(addendum) - over)) : addendum; },
-    (over: number) => { standing = standing ? clipToBytes(standing, Math.max(0, Buffer.byteLength(standing) - over)) : standing; },
-  ]) {
-    const over = Buffer.byteLength(block) - limit;
-    if (over <= 0) break;
-    // JSON escaping can make a character longer in the block than in the text.
-    clip(over * 2);
+  // Keeps as much of one text as the limit allows. Searched, not computed: JSON escaping can make a
+  // character longer in the block than in the text.
+  const fit = (text: string, set: (value: string) => void) => {
+    let low = 0;
+    let high = Buffer.byteLength(text);
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      set(clipToBytes(text, mid));
+      if (Buffer.byteLength(render()) <= limit) low = mid;
+      else high = mid - 1;
+    }
+    set(clipToBytes(text, low));
     block = render();
-  }
+  };
+  if (addendum && Buffer.byteLength(block) > limit) fit(addendum, (value) => { addendum = value; });
+  if (standing && Buffer.byteLength(block) > limit) fit(standing, (value) => { standing = value; });
   return Buffer.byteLength(block) <= limit ? { block, notes, adminText: adminText(), clipped: true } : { block: clipToBytes(NOVA_PROFILE_BLOCK_INTRO, limit), notes: [], adminText: false, clipped: true };
 }
 
@@ -737,6 +743,15 @@ const NOVA_SMALL_MODEL_PROFILE_BYTE_LIMIT = 750;
 /** The profile room for a reasoning provider; see NOVA_PROFILE_BYTE_LIMIT. */
 export function novaReasoningProfileByteLimit(providerId: string | undefined): number {
   return providerId === "apple-foundation" ? NOVA_SMALL_MODEL_PROFILE_BYTE_LIMIT : NOVA_PROFILE_BYTE_LIMIT;
+}
+
+/**
+ * The profile room in an answer without an organization: at most a quarter
+ * of that request's byte budget, so the question and the documentation keep
+ * the rest.
+ */
+export function novaPublicAnswerProfileByteLimit(providerId: string | undefined, requestByteLimit: number): number {
+  return Math.min(novaReasoningProfileByteLimit(providerId), Math.floor(requestByteLimit / 4));
 }
 
 /** Shown once per voice session when a prompt got a shortened profile. */
