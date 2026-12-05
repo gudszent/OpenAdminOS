@@ -83,17 +83,17 @@ export type Coverage =
      */
     drop?: string[];
     /**
-     * A value the question gives with no field name, held by another field
-     * of the same object too ("Budapest" as a city and as a state). The
-     * caller counts with the other field as well and answers only when
-     * both give the same count: then the choice does not matter.
+     * A value the question gives with no field name, and the other text
+     * fields that may hold it too ("Budapest" as a city and as a state).
+     * The caller counts with each of them and answers only when none holds
+     * the value, or the count is the same either way.
      */
-    sameAs?: Array<{ field: string; other: string }>;
+    sameAs?: Array<{ field: string; other: string; value: string }>;
   }
   /** `unasked`: filters of the call the question has no words for, known even when other words are not accounted for. */
   | { covered: false; reason: string; note?: string; unasked?: string[] };
 
-interface Token { text: string; start: number; end: number; used: boolean }
+interface Token { text: string; start: number; end: number; used: boolean; /** Written in capitals in a question that is not: a code such as "IN" or "US", never a frame word. */ code: boolean }
 interface Condition { field: string; op: string; operand: unknown; anchored: boolean }
 
 /**
@@ -132,7 +132,8 @@ const FRAME = new Set([
   "how", "many", "what", "what's", "whats", "is", "are", "was", "were", "be", "been", "the", "a", "an", "of", "do", "does", "did",
   // "We" and "our" are the tenant. "My", "them", "those" point at a person or an earlier answer, and "us" is also a
   // country: none of them is frame.
-  "we", "our", "have", "has", "had", "there", "in", "on", "at", "to", "for", "from", "by", "with", "as",
+  // "By" is not here either: it asks for a split ("sign-ins by tenant") unless it follows a participle ("owned by").
+  "we", "our", "have", "has", "had", "there", "in", "on", "at", "to", "for", "from", "with", "as",
   "that", "which", "who", "show", "give", "tell", "count", "counts", "number", "total",
   "tenant", "organization", "organisation", "currently", "now", "right", "cached", "come", "came", "coming", "exist", "exists",
   "happened", "occurred", "recorded", "made", "saw", "because", "still", "got", "get", "please", "can", "could",
@@ -142,6 +143,8 @@ const NEGATIONS = new Set(["not", "no", "never", "without", "non", "none", "exce
 const MOST = new Set(["most", "highest", "largest", "biggest", "top"]);
 const FEWEST = new Set(["fewest", "least", "lowest", "smallest"]);
 const GROUP_CUES = new Set(["per", "each", "every", "breakdown", "break", "broken", "down", "split", "across", "by"]);
+/** How many other fields a value with no field name is looked up in before the check gives up. */
+const SAME_VALUE_FIELDS = 30;
 const ANTONYMS: Readonly<Record<string, string>> = { disabled: "enabled", inactive: "active" };
 /** Words of a field path that name no property of their own. */
 const GENERIC_PATH_WORDS = new Set(["is", "has", "display", "name", "type", "date", "time", "detail", "details", "used", "id"]);
@@ -165,14 +168,18 @@ export function questionCoverage(input: CoverageInput): Coverage {
   // Two questions, or one with several parts, need more than this one count.
   if (/\?\s*\S/.test(question) || /\b(and|or|versus|vs|compared?|also|plus)\b|[,;]/i.test(question)) return decline("the question has several parts");
   // A comparison or an amount written as a symbol is not read here ("> 10", "10+", "50%").
-  if (/[<>=≥≤≠+%*]/.test(question)) return decline("the question uses a symbol this check does not read");
+  if (/[<>=≥≤≠+%*]|(?:^|[^\p{L}\p{N}])[-−]\d/u.test(question)) return decline("the question uses a symbol this check does not read");
   const nouns = RESOURCE_NOUNS[resource];
   if (!nouns) return decline(`no nouns are known for ${resource}`);
   const conditions = readConditions(input.where);
   if (!conditions) return decline("the where map has a form this check does not read");
   if (input.groupBy.length > 1) return decline("several groupBy fields are counted one by one, not in combination");
 
-  const tokens: Token[] = [...question.matchAll(/[\p{L}\p{N}]+(?:['’]\p{L}+)?/gu)].map(match => ({ text: match[0].toLowerCase().replace("’", "'"), start: match.index, end: match.index + match[0].length, used: false }));
+  const shouted = question === question.toUpperCase();
+  const tokens: Token[] = [...question.matchAll(/[\p{L}\p{N}]+(?:['’]\p{L}+)?/gu)].map(match => ({
+    text: match[0].toLowerCase().replace("’", "'"), start: match.index, end: match.index + match[0].length, used: false,
+    code: !shouted && match[0].length >= 2 && match[0] === match[0].toUpperCase() && /\p{L}/u.test(match[0]),
+  }));
   const within = (start: number, end: number) => tokens.filter(token => token.start >= start && token.end <= end);
   const useSpan = (start: number, end: number) => { for (const token of within(start, end)) token.used = true; };
   // Once a filter or grouping is tied to the question, the other words of its field path are its own too ("ownership type").
@@ -243,7 +250,7 @@ export function questionCoverage(input: CoverageInput): Coverage {
   // Filters the question has no word for. They are not the question's: if its words are all accounted for
   // without them, the count without them is the answer. A filter the wording contradicts is a decline instead.
   const unasked = new Set<string>();
-  const sameAs: Array<{ field: string; other: string }> = [];
+  const sameAs: Array<{ field: string; other: string; value: string }> = [];
   for (const condition of conditions) {
     if (condition.anchored) continue;
     const { field, op, operand } = condition;
@@ -265,21 +272,29 @@ export function questionCoverage(input: CoverageInput): Coverage {
       continue;
     }
     if (typeof operand === "string" && (op === "eq" || op === "neq" || op === "contains" || op === "startsWith")) {
-      // A text value is the question's own word for it, or the meaning the schema gives the value.
-      const span = findValue(tokens, operand) ?? findValue(tokens, valueMeaning(field, operand) ?? "");
+      // A value the schema lists for the field is a category: the question may word it its own way ("non-compliant",
+      // "at risk", the meaning the schema gives). Any other text is a literal and has to stand in the question as
+      // written, since the store compares it exactly: "Agent." is not "Agent", "Pari" is not "Paris".
+      const category = (op === "eq" || op === "neq") && (input.schema === undefined || Boolean(fieldOf(field)?.values?.some(value => typeof value === "string" && value.toLowerCase() === operand.toLowerCase())));
+      const span = category
+        ? findValue(tokens, operand) ?? findValue(tokens, valueMeaning(field, operand) ?? "")
+        : findLiteral(question, tokens, operand);
       if (!span) { unasked.add(field); continue; }
       // "From York" is the value York: a part-of-text match also counts New York. Only a known term may ask for one
       // (a publisher has several spellings).
-      if ((op === "contains" || op === "startsWith") && !input.terms.some(term => term.resource === resource && term.fields.includes(field))) return decline(`${field} matches part of a value where the question gives the value`);
-      // The same value in another field of this resource: which one the question means is not decided here, unless
-      // the question names the field. In a sibling field (a city and the state of that name) the caller counts
-      // both ways and answers only if the counts agree.
-      const named = tokens.some(token => pathWords(field, false).some(word => alike(token.text, word)));
-      const parent = field.includes(".") ? field.slice(0, field.lastIndexOf(".") + 1) : undefined;
-      const others = named ? [] : (input.schema?.fields ?? []).filter(entry => entry.path !== field && entry.values?.some(value => typeof value === "string" && value.toLowerCase() === operand.toLowerCase()));
-      const stranger = others.find(entry => !(parent && entry.path.startsWith(parent)));
-      if (stranger) return decline(`${JSON.stringify(operand)} is also a value of ${stranger.path}`);
-      for (const entry of others) sameAs.push({ field, other: entry.path });
+      const termField = input.terms.some(term => term.resource === resource && term.fields.includes(field));
+      if ((op === "contains" || op === "startsWith") && !termField) return decline(`${field} matches part of a value where the question gives the value`);
+      // The question gives the value and not the field: any other text field may hold it too (the city and the
+      // state of one name, the app signed in to and the API it called). The schema lists values only for fields
+      // with few of them, so the caller counts: it answers only when no other field holds the value, or the count
+      // is the same either way.
+      const named = termField || tokens.some(token => pathWords(field, false).some(word => alike(token.text, word)));
+      if (!named && input.schema) {
+        const others = input.schema.fields.filter(entry => entry.path !== field && entry.filled > 0 && entry.types.includes("text") && !/id$/i.test(entry.path)
+          && (entry.values === undefined || entry.values.some(value => typeof value === "string" && value.toLowerCase() === operand.toLowerCase())));
+        if (others.length > SAME_VALUE_FIELDS) return decline(`too many fields could hold ${JSON.stringify(operand)} to check`);
+        for (const entry of others) sameAs.push({ field, other: entry.path, value: operand });
+      }
       const negators = negatorsBefore(tokens, span[0]);
       if ((op === "neq") !== (negators.length % 2 === 1)) return decline(`${field} ${op === "neq" ? "excludes a value the question does not exclude" : "matches a value the question excludes"}`);
       for (let index = span[0]; index <= span[1]; index += 1) tokens[index]!.used = true;
@@ -315,8 +330,10 @@ export function questionCoverage(input: CoverageInput): Coverage {
   // A grouped count: the question asks for a split or a ranking, and names the field it is by.
   let rank: "most" | "fewest" | undefined;
   let plain = false;
+  // "By" after a participle is not a split ("owned by the company", "blocked by a policy").
+  tokens.forEach((token, index) => { if (!token.used && token.text === "by" && /ed$/.test(tokens[index - 1]?.text ?? "")) token.used = true; });
   // Words a filter already took ("at least 30 days") rank nothing.
-  const asksSplit = tokens.some(token => !token.used && (MOST.has(token.text) || FEWEST.has(token.text) || (GROUP_CUES.has(token.text) && token.text !== "by" && token.text !== "down")));
+  const asksSplit = tokens.some(token => !token.used && (MOST.has(token.text) || FEWEST.has(token.text) || (GROUP_CUES.has(token.text) && token.text !== "down")));
   if (input.groupBy.length && groupAnchor === undefined && !asksSplit) {
     // A small model often adds groupBy to a plain count. The question asks for no split, so the total stands alone.
     plain = true;
@@ -337,8 +354,7 @@ export function questionCoverage(input: CoverageInput): Coverage {
     const most = tokens.filter(token => !token.used && MOST.has(token.text));
     const fewest = tokens.filter(token => !token.used && FEWEST.has(token.text));
     const cues = tokens.filter(token => GROUP_CUES.has(token.text));
-    // "By" alone is a split only right before the field ("by city"); elsewhere it is "published by".
-    const split = cues.some((token, _index) => token.text !== "by" || tokens[tokens.indexOf(token) + 1]?.start === groupAnchor);
+    const split = cues.some(token => !token.used || token.text !== "by");
     if (!most.length && !fewest.length && !split && !groupTerm) return decline("the question asks for no split");
     if (most.length && fewest.length) return decline("the question asks for both ends");
     const ranked = most[0] ?? fewest[0];
@@ -352,7 +368,7 @@ export function questionCoverage(input: CoverageInput): Coverage {
     for (const token of [...most, ...fewest, ...cues]) token.used = true;
   }
 
-  const unexplained = tokens.filter(token => !token.used && !FRAME.has(token.text)).map(token => token.text);
+  const unexplained = tokens.filter(token => !token.used && (token.code || !FRAME.has(token.text))).map(token => token.text);
   if (unexplained.length) return { covered: false, reason: unasked.size ? `not accounted for: ${unexplained.join(", ")}; no words for the filter on ${[...unasked].join(", ")}` : `not accounted for: ${unexplained.join(", ")}`, ...(unasked.size ? { unasked: [...unasked] } : {}) };
   return { covered: true, ...(rank ? { rank } : {}), ...(plain ? { plain: true as const } : {}), ...(unasked.size ? { drop: [...unasked] } : {}), ...(sameAs.length ? { sameAs } : {}) };
 }
@@ -422,6 +438,25 @@ function alike(a: string, b: string): boolean {
 /** Negations just before a token ("are not encrypted", "did not come from"), nearest first, unused ones only. */
 function negatorsBefore(tokens: readonly Token[], index: number): Token[] {
   return tokens.slice(Math.max(0, index - 4), index).filter(token => !token.used && (NEGATIONS.has(token.text) || token.text.endsWith("n't")));
+}
+
+/**
+ * Where a literal stands in the question exactly as written (case aside),
+ * as token indexes. It has to begin and end at a word boundary, and a
+ * literal that begins or ends with punctuation is not looked for: at the
+ * end of a sentence "Agent." cannot be told from "Agent".
+ */
+function findLiteral(question: string, tokens: readonly Token[], value: string): [number, number] | undefined {
+  if (!value || !/^[\p{L}\p{N}]/u.test(value) || !/[\p{L}\p{N}]$/u.test(value)) return undefined;
+  const text = question.toLowerCase();
+  const wanted = value.toLowerCase();
+  for (let at = text.indexOf(wanted); at >= 0; at = text.indexOf(wanted, at + 1)) {
+    const end = at + wanted.length;
+    if (/[\p{L}\p{N}]/u.test(text[at - 1] ?? "") || /[\p{L}\p{N}]/u.test(text[end] ?? "")) continue;
+    const inside = tokens.map((token, index) => ({ token, index })).filter(({ token }) => token.start >= at && token.end <= end);
+    if (inside.length && inside.every(({ token }) => !token.used)) return [inside[0]!.index, inside.at(-1)!.index];
+  }
+  return undefined;
 }
 
 /**

@@ -91,8 +91,6 @@ describe("whether a count covers the question", () => {
       ["How many devices have not synced for at least 30 days?", "managedDevices", { where: { lastSyncDateTime: { olderThanDays: 60 } } }],
       ["How many devices have not synced in the last 30 days?", "managedDevices", { where: { lastSyncDateTime: { withinLastDays: 30 } } }],
       ["How many devices have not synced in the last 30 days?", "managedDevices", { where: { enrolledDateTime: { olderThanDays: 30 } } }],
-      // The same value in two fields: the app signed in to, or the API it called.
-      ["How many sign-ins were there to Office 365 Exchange Online?", "signIns", { where: { resourceDisplayName: "Office 365 Exchange Online" } }],
     ];
     for (const [question, resource, params] of declined) assert.equal(cover(question, resource, params).covered, false, `${question} ${JSON.stringify(params)}`);
   });
@@ -142,7 +140,7 @@ describe("whether a count covers the question", () => {
 
   it("takes a place name in a city filter when the state of that name gives the same count", () => {
     const schema = { rows: 40, fields: [{ path: "location.city", types: ["text" as const], filled: 40, values: ["Budapest", "Fot"] }, { path: "location.state", types: ["text" as const], filled: 40, values: ["Budapest", "Pest"] }] };
-    assert.deepEqual(questionCoverage({ question: "How many sign-ins came from Budapest?", resource: "signIns", where: { "location.city": "Budapest" }, groupBy: [], schema, terms: [] }), { covered: true, sameAs: [{ field: "location.city", other: "location.state" }] });
+    assert.deepEqual(questionCoverage({ question: "How many sign-ins came from Budapest?", resource: "signIns", where: { "location.city": "Budapest" }, groupBy: [], schema, terms: [] }), { covered: true, sameAs: [{ field: "location.city", other: "location.state", value: "Budapest" }] });
   });
 
   it("leaves a negated term to the model, and says nothing about it", () => {
@@ -193,9 +191,38 @@ describe("whether a count covers the question", () => {
 
   it("asks for both counts when a value with no field name sits in a sibling field too", () => {
     const schema = { rows: 40, fields: [{ path: "location.state", types: ["text" as const], filled: 40, values: ["Georgia", "Texas"] }, { path: "location.countryOrRegion", types: ["text" as const], filled: 40, values: ["Georgia", "US"] }] };
-    assert.deepEqual(questionCoverage({ question: "How many sign-ins came from Georgia?", resource: "signIns", where: { "location.state": "Georgia" }, groupBy: [], schema, terms: [] }), { covered: true, sameAs: [{ field: "location.state", other: "location.countryOrRegion" }] });
+    assert.deepEqual(questionCoverage({ question: "How many sign-ins came from Georgia?", resource: "signIns", where: { "location.state": "Georgia" }, groupBy: [], schema, terms: [] }), { covered: true, sameAs: [{ field: "location.state", other: "location.countryOrRegion", value: "Georgia" }] });
     // Named in the question, the field is decided.
     assert.deepEqual(questionCoverage({ question: "How many sign-ins came from the state of Georgia?", resource: "signIns", where: { "location.state": "Georgia" }, groupBy: [], schema, terms: [] }), { covered: true });
+  });
+
+  it("asks the caller to check every other field that may hold a value the question gives without a field", () => {
+    // The app signed in to, or the API it called: both list the value, and the caller's counts decide.
+    assert.deepEqual(cover("How many sign-ins were there to Office 365 Exchange Online?", "signIns", { where: { resourceDisplayName: "Office 365 Exchange Online" } }),
+      { covered: true, sameAs: [{ field: "resourceDisplayName", other: "appDisplayName", value: "Office 365 Exchange Online" }] });
+    // A field with too many values to list may hold it as well: unlisted is unknown, not absent.
+    const schema = { rows: 81, fields: [{ path: "location.city", types: ["text" as const], filled: 81 }, { path: "location.state", types: ["text" as const], filled: 81 }, { path: "correlationId", types: ["text" as const], filled: 81 }, { path: "status.errorCode", types: ["number" as const], filled: 81 }] };
+    assert.deepEqual(questionCoverage({ question: "How many sign-ins came from Georgia?", resource: "signIns", where: { "location.city": "Georgia" }, groupBy: [], schema, terms: [] }),
+      { covered: true, sameAs: [{ field: "location.city", other: "location.state", value: "Georgia" }] });
+  });
+
+  it("declines the cases the third review reproduced", () => {
+    // A country code in capitals is not the preposition.
+    assert.equal(cover("How many sign-ins came from IN?", "signIns", {}).covered, false);
+    assert.equal(cover("HOW MANY SIGN-INS DO WE HAVE?", "signIns", {}).covered, true);
+    // A literal has to stand in the question as the store will compare it.
+    const apps = { rows: 3, fields: [{ path: "displayName", types: ["text" as const], filled: 3 }] };
+    const named = (question: string, value: string) => questionCoverage({ question, resource: "applications", where: { displayName: value }, groupBy: [], schema: apps, terms: [] }).covered;
+    assert.equal(named("How many app registrations have the name Agent?", "Agent."), false);
+    assert.equal(named("How many app registrations have the name Agent?", "Agent"), true);
+    assert.equal(named("How many app registrations have the name Paris?", "Pari"), false);
+    assert.equal(named("How many app registrations have the name New York?", "New-York"), false);
+    // "By tenant" asks for a split: the total alone is not the answer, with or without a groupBy.
+    assert.equal(cover("How many sign-ins by tenant?", "signIns", {}).covered, false);
+    assert.deepEqual(cover("How many sign-ins by tenant?", "signIns", { groupBy: ["resourceTenantId"] }), { covered: true });
+    assert.deepEqual(cover("How many devices are owned by the company?", "managedDevices", { where: { managedDeviceOwnerType: "company" } }), { covered: true });
+    // A sign is not dropped.
+    assert.equal(cover("How many detected apps have device count -1?", "detectedApps", { where: { deviceCount: 1 } }).covered, false);
   });
 
   it("declines wording it does not know, whatever the call", () => {

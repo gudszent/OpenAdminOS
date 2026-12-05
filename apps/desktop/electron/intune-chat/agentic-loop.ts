@@ -1079,7 +1079,8 @@ export async function runAgenticChat(
     if (input.providerIsLocal && action.tool === "count_cached" && !execution.trace.error && !input.voice && invalidQueries.size === 0 && [...required].every(id => attemptedServers.has(id))) {
       const question = input.adminQuestion ?? input.question;
       const resource = cacheToolResource(action.tool, action.params);
-      if (resource && questionShape(question, plannedDateFields(input)).countOnly) {
+      // No cached schema, no check: the values and fields of the resource are what a call is verified against.
+      if (resource && input.tools.store.graphCacheSchema(input.tenant.id, resource) && questionShape(question, plannedDateFields(input)).countOnly) {
         const params = (action.params ?? {}) as { where?: unknown; groupBy?: unknown };
         const coverage = questionCoverage({
           question,
@@ -1093,19 +1094,27 @@ export async function runAgenticChat(
         const label = GRAPH_CACHE_RESOURCES.find(entry => entry.resource === resource)?.label ?? resource;
         const shape = coverage.covered ? { ...(coverage.rank ? { rank: coverage.rank } : {}), ...(coverage.plain ? { plain: true } : {}) } : {};
         let written: string | undefined;
-        // A value the question gives without a field name sits in a sibling field too: the count with that field
-        // has to be the same, or which field was meant matters and the model keeps the answer.
+        // A value the question gives without a field name: the count stands only if no other field holds that
+        // value, or (for a plain total) the count is the same with the other field. Groups are not compared, so a
+        // grouped answer needs every other field to be free of the value.
         const where = params.where !== null && typeof params.where === "object" ? params.where as Record<string, unknown> : {};
         const kept = coverage.covered ? Object.fromEntries(Object.entries(where).filter(([field]) => !coverage.drop?.includes(field))) : where;
+        const totalOf = async (filters: Record<string, unknown>): Promise<number | undefined> => {
+          const counted = await executeIntuneChatTool(input.tools, "count_cached", { resource, where: filters });
+          const value = counted.trace.error ? undefined : (counted.result as { totalCount?: unknown } | undefined)?.totalCount;
+          return typeof value === "number" ? value : undefined;
+        };
+        const grouped = coverage.covered && !coverage.plain && Array.isArray(params.groupBy) ? params.groupBy.length > 0 : coverage.covered && !coverage.plain && typeof params.groupBy === "string";
         let settled = true;
-        for (const { field, other } of coverage.covered ? coverage.sameAs ?? [] : []) {
+        let base: number | undefined;
+        for (const { field, other, value } of coverage.covered ? coverage.sameAs ?? [] : []) {
           if (!(field in kept) || other in kept) { settled = false; break; }
-          const { [field]: value, ...rest } = kept;
-          const counts = await Promise.all([kept, { ...rest, [other]: value }].map(async filters => {
-            const counted = await executeIntuneChatTool(input.tools, "count_cached", { resource, where: filters });
-            return counted.trace.error ? undefined : (counted.result as { totalCount?: unknown } | undefined)?.totalCount;
-          }));
-          if (typeof counts[0] !== "number" || counts[0] !== counts[1]) { settled = false; break; }
+          const { [field]: condition, ...rest } = kept;
+          // A field that cannot be compared with this text (the tool refuses the filter) does not hold it.
+          const held = await totalOf({ ...rest, [other]: value }).catch(() => 0);
+          if (held === 0 || held === undefined) continue;
+          base ??= await totalOf(kept);
+          if (grouped || base === undefined || base !== await totalOf({ ...rest, [other]: condition })) { settled = false; break; }
         }
         if (!settled) {
           writeChatDebugEntry({ kind: "code-answer-declined", iteration, reason: "the value is in two fields and the counts differ" });

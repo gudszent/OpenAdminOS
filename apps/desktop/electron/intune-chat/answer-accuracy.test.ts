@@ -385,6 +385,24 @@ describe("code-written answers in the loop", () => {
     });
   });
 
+  it("checks fields with too many values to list, and never answers a split when the value sits in two fields", async () => {
+    await withStore(async (store) => {
+      const final = JSON.stringify({ final: true, answer: "The model's own answer." });
+      // More than ten cities and states, so the schema lists neither: one row has the city, two others the state.
+      const rows = Array.from({ length: 81 }, (_, i) => ({ id: `s${i}`, appDisplayName: i === 0 ? "App A" : "App B", createdDateTime: new Date(Date.now() - 3_600_000).toISOString(), status: { errorCode: 0 },
+        location: { city: i === 0 ? "Georgia" : `City ${i % 20}`, state: i === 1 || i === 2 ? "Georgia" : `State ${i % 20}` } }));
+      cache(store, "signIns", "AuditLog.Read.All", rows);
+      const differs = await ask(store, scripted([call({ resource: "signIns", where: { "location.city": "Georgia" } }), final]), "How many sign-ins came from Georgia?");
+      assert.equal(differs.ok && differs.answer, "The model's own answer.");
+      // The same total either way (one row each) is still two different splits.
+      cache(store, "signIns", "AuditLog.Read.All", rows.filter((_, i) => i !== 2));
+      const total = await ask(store, scripted([call({ resource: "signIns", where: { "location.city": "Georgia" } }), final]), "How many sign-ins came from Georgia?");
+      assert.match(total.ok ? total.answer : "", /^1 of 80 Sign-in logs match location\.city is "Georgia"\./);
+      const split = await ask(store, scripted([call({ resource: "signIns", where: { "location.city": "Georgia" }, groupBy: ["appDisplayName"] }), final]), "How many sign-ins came from Georgia per app?");
+      assert.equal(split.ok && split.answer, "The model's own answer.");
+    });
+  });
+
   it("answers in one call when the call carries the question's filter", async () => {
     await withStore(async (store) => {
       cache(store, "signIns", "AuditLog.Read.All", signIns());
