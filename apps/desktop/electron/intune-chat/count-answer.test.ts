@@ -37,6 +37,13 @@ describe("code-written count answers", () => {
     ].join("\n\n"));
   });
 
+  it("names a bucket with no value and compacts many equal groups", () => {
+    const cities = countAnswer({ question: "Show the number of sign-ins per city.", label: "Sign-in logs", grouped: true, params: { resource: "signIns", groupBy: ["location.city"] }, result: { totalCount: 5, exact: true, snapshot: { rows: 5 }, groups: { "location.city": { Fot: 3, "": 2 } } } });
+    assert.match(cities ?? "", /By location\.city: Fot 3, \(no value\) 2\./);
+    const apps = countAnswer({ question: "Which detected app is installed on the most devices?", label: "Detected apps", grouped: true, params: { resource: "detectedApps", groupBy: ["displayName"] }, result: { totalCount: 7, exact: true, snapshot: { rows: 7 }, groups: { displayName: { a: 1, b: 1, c: 1, d: 1, e: 1, f: 1, g: 1 } } } });
+    assert.equal(apps, "7 Detected apps are cached.\n\nEach of the 7 displayName values has 1; none stands out.");
+  });
+
   it("leaves a result that needs judgement to the model", () => {
     const params = { resource: "detectedApps", where: { publisher: "Microsoft" } };
     // A diagnosed zero, a wider text match and a pinned group each offer another reading of the query.

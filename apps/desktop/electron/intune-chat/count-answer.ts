@@ -22,6 +22,7 @@ export interface CountAnswerInput {
 }
 
 const GROUP_VALUE_CAP = 15;
+const TIE_CAP = 5;
 
 export function countAnswer(input: CountAnswerInput): string | undefined {
   if (!isRecord(input.params) || !isRecord(input.result)) return undefined;
@@ -57,6 +58,11 @@ export function countAnswer(input: CountAnswerInput): string | undefined {
       if (!isRecord(buckets)) return undefined;
       const entries = Object.entries(buckets).filter((entry): entry is [string, number] => typeof entry[1] === "number").sort((a, b) => b[1] - a[1]);
       if (!entries.length) return undefined;
+      // Many values that all have the same count (130 apps on one device each) are one sentence, not a list of names.
+      if (entries.length > TIE_CAP && entries.every(([, rows]) => rows === entries[0]![1])) {
+        lines.push(`Each of the ${entries.length.toLocaleString("en-US")} ${field} values has ${entries[0]![1].toLocaleString("en-US")}; none stands out.`);
+        continue;
+      }
       const lead = extreme(input.question, field, entries);
       if (lead) lines.push(lead);
       const shown = entries.slice(0, GROUP_VALUE_CAP);
@@ -81,10 +87,13 @@ function extreme(question: string, field: string, entries: ReadonlyArray<[string
   if (most === fewest) return undefined;
   const target = most ? entries[0]![1] : entries[entries.length - 1]![1];
   const tied = entries.filter(([, rows]) => rows === target).map(([value]) => meaning(field, value));
+  if (tied.length > TIE_CAP) return `The ${most ? "most" : "fewest"}: ${tied.length} values tie at ${target.toLocaleString("en-US")}.`;
   return `The ${most ? "most" : "fewest"}: ${tied.join(" and ")} (${target.toLocaleString("en-US")}${tied.length > 1 ? " each" : ""}).`;
 }
 
 function meaning(field: string, value: string): string {
+  // Rows with no value in the grouped field are their own bucket.
+  if (!value.trim() || value === "null") return "(no value)";
   const number = /^-?\d+(\.\d+)?$/.test(value) ? Number(value) : undefined;
   const text = withValueMeaning(field, value === "true" ? true : value === "false" ? false : number ?? value);
   return text.replace(/^"(.*)"( \(.*\))?$/, "$1$2");
