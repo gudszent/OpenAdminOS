@@ -27,7 +27,7 @@ skills:
   - id: load_failures
     format: graph
     label: Load recent failed sign-ins
-    detail: Reads sign-in failures from the last 24 hours.
+    detail: Reads the failed sign-ins Entra still retains, newest first.
     settings:
       method: GET
       path: /auditLogs/signIns
@@ -154,8 +154,10 @@ skills:
         device" combines AADSTS53000 + AADSTS53003). Be conservative
         about claiming compromise — most failures are not malicious.
       prompt: |-
-        {{ load_failures.output | size }} sign-in failures in the
-        last 24 hours.
+        {{ load_failures.output | size }} failed sign-ins from the tenant's
+        retained sign-in log, newest first. Describe them as recent
+        failures; the period is the log's retention, which this data
+        does not state.
 
         Top error codes: {{ by_error_top.output }}
         Top apps: {{ by_app_top.output }}

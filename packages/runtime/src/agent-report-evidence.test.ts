@@ -25,6 +25,10 @@ for (const slug of ['dormant-app-registrations', 'tenant-change-audit']) {
     assert.match(prompt, /"coverage":"partial/);
     assert.match(prompt, /"omittedRecords":[1-9]/);
     assert.doesNotMatch(prompt, /x{1000}|y{1000}/);
-    if (slug === 'dormant-app-registrations') assert.match(prompt, /Created 3y\+ ago: 120/);
+    if (slug === 'dormant-app-registrations') {
+      // Each app is in one age group only, and the prompt says so.
+      assert.match(prompt, /Created-age groups do not overlap/);
+      assert.match(prompt, /Created 3 or more years ago: 120\.\nCreated 1 to 3 years ago: 0\./);
+    }
   });
 }

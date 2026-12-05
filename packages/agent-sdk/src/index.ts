@@ -4501,9 +4501,8 @@ export interface LlmStep {
   label: string;
   detail?: string;
   /**
-   * Optional gating expression. The interpreter supports the literal string
-   * `ctx.llm.available` for v0.1 — when set, the skill is skipped (logged)
-   * if no LLM provider is configured for the run.
+   * Accepted and not read. An LLM step always needs a provider: the host
+   * checks for one before a run starts, and the step fails when it is gone.
    */
   when?: "ctx.llm.available";
   inputs?: Record<string, string>;

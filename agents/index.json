@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "revision": 17,
+  "revision": 18,
   "agents": [
     {
       "id": "compliance-overview",
@@ -50,7 +50,7 @@
       ],
       "minAppVersion": "0.7.3-nightly.20261123094040",
       "manifestUrl": "https://raw.githubusercontent.com/OpenAdminOS/OpenAdminOS/main/agents/conditional-access-explainer/manifest.yaml",
-      "manifestSha256": "7b52194cd96d57cb8648433562b94599043b8d5365c445958afbb508fabd37cb"
+      "manifestSha256": "b5f9c13598d4096da27e742d3e97c56e0b57500920b5a38fe7eab5c1ef75842b"
     },
     {
       "id": "dormant-app-registrations",
@@ -75,7 +75,7 @@
       ],
       "minAppVersion": "0.6.3",
       "manifestUrl": "https://raw.githubusercontent.com/OpenAdminOS/OpenAdminOS/main/agents/dormant-app-registrations/manifest.yaml",
-      "manifestSha256": "afc91b0ee52f3f2a1ee74220c7c0a24c3c83b02cc795c4ef5f4582aa0ad88ba4"
+      "manifestSha256": "ad5e7736c7378c0c0e64dfc94db8f0fbca50a99b4d118449c2b42fc9c741725f"
     },
     {
       "id": "find-inactive-devices",
@@ -100,7 +100,7 @@
       ],
       "minAppVersion": "0.1.0",
       "manifestUrl": "https://raw.githubusercontent.com/OpenAdminOS/OpenAdminOS/main/agents/find-inactive-devices/manifest.yaml",
-      "manifestSha256": "ca12b30c4537fe10355c5ba5d7e585b4510f4e455717cc65485018dfa655ffa1"
+      "manifestSha256": "5f9d492f86ba323c0ed2b6bb3f7c0ebdac24cd911dbfba8b550f5fb4a9c659d4"
     },
     {
       "id": "intune-device-posture-auditor",
@@ -291,7 +291,7 @@
       ],
       "minAppVersion": "0.1.0",
       "manifestUrl": "https://raw.githubusercontent.com/OpenAdminOS/OpenAdminOS/main/agents/risky-sign-in-triage/manifest.yaml",
-      "manifestSha256": "d06c1358163d9b034c620cfafc96ee8fdfa56b4e84054c56ad3bfc4a32b6cc40"
+      "manifestSha256": "ca77576c63f68f150f7187afdb398d3d2bb3ba638429e09ed93ae5eb39faedd1"
     },
     {
       "id": "secure-score-prioritizer",
@@ -341,7 +341,7 @@
       ],
       "minAppVersion": "0.1.0",
       "manifestUrl": "https://raw.githubusercontent.com/OpenAdminOS/OpenAdminOS/main/agents/sign-in-failure-explainer/manifest.yaml",
-      "manifestSha256": "dcabb0098dce16ed6850378d71bc0b649a9230f8b41fad994c42949e2350484e"
+      "manifestSha256": "95aaeb0e7e8c732b1a644bd81e2134d51131600425d862858e31e06f0df41b91"
     },
     {
       "id": "stale-guest-cleanup",

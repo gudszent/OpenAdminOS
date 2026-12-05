@@ -129,10 +129,11 @@ skills:
               - Deleted user: {{ subject.isDeleted }}
               - Still processing: {{ subject.isProcessing }}
 
-              Return three short lines:
-              1. `classification: <likely-false-positive | likely-compromise | unclear-needs-review>`
-              2. `reasoning: <one short sentence>`
-              3. `next-step: <dismiss | confirm-compromise | review | reset-credentials-and-revoke | wait-for-processing>`
+              Return four short lines:
+              1. `user: <the User value of this record>`
+              2. `classification: <likely-false-positive | likely-compromise | unclear-needs-review>`
+              3. `reasoning: <one short sentence>`
+              4. `next-step: <dismiss | confirm-compromise | review | reset-credentials-and-revoke | wait-for-processing>`
             temperature: 0.1
             maxTokens: 150
 
@@ -154,7 +155,7 @@ skills:
         By risk detail: {{ by_risk_detail.output }}.
         By processing status: {{ by_processing_status.output }}.
 
-        Per-user triage:
+        Per-user triage, one entry per user, each starting with its user:
         {{ triage_each.output }}
 
         Write a compact report with these sections:

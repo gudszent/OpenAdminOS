@@ -122,7 +122,6 @@ skills:
     format: llm
     label: Review Conditional Access posture
     detail: Coverage, interaction, exclusion, and Zero Trust gap review.
-    when: ctx.llm.available
     settings:
       system: >-
         You are an Entra Conditional Access expert reviewing a real tenant
