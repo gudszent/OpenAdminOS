@@ -30,6 +30,7 @@ All notable changes to OpenAdminOS are recorded here. Format follows [Keep a Cha
 
 ### Fixed
 
+- `sign-in-failure-explainer` reads the sign-in failures of a real time window: a `windowHours` setting (24 by default) goes into the Graph query through the new `hoursAgo` template filter. The query had no time filter, so the agent read the whole retained log while its prompt said 24 hours. The agent needs app version 0.8.2.
 - Nova keeps as much of the standing instructions as a model's profile room allows. The cut was twice the overage, so a small on-device model received none of a 900-character text where about 440 characters fit. An answer without an organization now also says when it gets a shortened profile.
 - Nova says the reasoning model is too small when a command cannot be given to it at all (Apple Foundation Models: the classifier's instructions alone exceed the 3,000-byte budget), and names the direct wordings that work. It used to answer "I could not reliably interpret that request", which no rewording could fix.
 - A spoken approval in common longer wordings ("yes, go ahead", "approve it", "ok, send it") keeps the pending preview on screen, as "yes" did. The click still confirms; only these fixed wordings keep a preview, never the classifier's reading.

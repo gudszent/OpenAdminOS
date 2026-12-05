@@ -9,8 +9,9 @@ descriptor:
   id: sign-in-failure-explainer
   name: Sign-in failure explainer
   description: Clusters recent failed sign-ins by error, app, user, client app, Conditional Access status, and location signals.
-  version: 1.2.0
-  minAppVersion: 0.1.0
+  version: 1.3.0
+  # 0.8.2 adds the hoursAgo filter the time window uses.
+  minAppVersion: 0.8.2
   author:
     name: OpenAdminOS
     handle: openadminos
@@ -27,12 +28,12 @@ skills:
   - id: load_failures
     format: graph
     label: Load recent failed sign-ins
-    detail: Reads the failed sign-ins Entra still retains, newest first.
+    detail: "Reads sign-in failures from the last {{ settings.windowHours }} hours."
     settings:
       method: GET
       path: /auditLogs/signIns
       query:
-        $filter: "status/errorCode ne 0"
+        $filter: "status/errorCode ne 0 and createdDateTime ge {{ settings.windowHours | hoursAgo }}"
         $top: "200"
         $orderby: createdDateTime desc
       # Combining $filter on a complex sub-property with $orderby on the
@@ -154,10 +155,8 @@ skills:
         device" combines AADSTS53000 + AADSTS53003). Be conservative
         about claiming compromise — most failures are not malicious.
       prompt: |-
-        {{ load_failures.output | size }} failed sign-ins from the tenant's
-        retained sign-in log, newest first. Describe them as recent
-        failures; the period is the log's retention, which this data
-        does not state.
+        {{ load_failures.output | size }} sign-in failures in the
+        last {{ settings.windowHours }} hours.
 
         Top error codes: {{ by_error_top.output }}
         Top apps: {{ by_app_top.output }}
@@ -183,6 +182,12 @@ skills:
       maxTokens: 600
 
 definition:
+  settings:
+    - id: windowHours
+      label: Time window (hours)
+      type: integer
+      default: 24
+      description: Sign-in failures from this many hours back are read. Entra keeps sign-in logs for 7 to 30 days, depending on the license.
   triggers:
     - id: manual
       kind: manual

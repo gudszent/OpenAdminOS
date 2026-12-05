@@ -88,6 +88,16 @@ const FILTERS: Record<string, TemplateFilter> = {
     if (Array.isArray(value)) return value.join(sep);
     return value;
   },
+  // The instant that many hours before now, as Graph writes a datetime in
+  // a $filter (2026-12-04T13:00:00Z), so a log read can ask for a window
+  // instead of every retained entry.
+  hoursAgo(value) {
+    const hours = typeof value === "string" && value.trim() !== "" ? Number(value) : value;
+    if (typeof hours !== "number" || !Number.isFinite(hours) || hours <= 0) {
+      throw new Error("hoursAgo requires a number of hours above zero.");
+    }
+    return new Date(Date.now() - hours * 3_600_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  },
   upper(value) {
     return typeof value === "string" ? value.toUpperCase() : value;
   },

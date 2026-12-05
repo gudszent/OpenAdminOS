@@ -9,7 +9,7 @@ import { createQueuedRun, executeRun } from './index.js';
 const registryPath = (slug: string) => resolve(fileURLToPath(new URL('../../../agents/', import.meta.url)), slug);
 
 /** Runs a registry agent on the given Graph records and returns every model request it made. */
-async function modelRequests(slug: string, records: unknown[], reply = 'Reviewed.'): Promise<Array<{ system?: string; prompt: string }>> {
+async function modelRequests(slug: string, records: unknown[], reply = 'Reviewed.', graphRequests: Array<{ path?: string; query?: Record<string, unknown> }> = []): Promise<Array<{ system?: string; prompt: string }>> {
   const agent = { id: slug, slug, name: slug, description: 'Prompt claim test', installedAt: new Date().toISOString(), requiresEntraTier: 'free', author: { name: 'Test', verified: false }, mode: 'read', category: 'devices', tier: 'agent', scopes: [], version: '1.0.0', registryPath: registryPath(slug) } as AgentSummary;
   const requests: Array<{ system?: string; prompt: string }> = [];
   const llm = {
@@ -17,7 +17,7 @@ async function modelRequests(slug: string, records: unknown[], reply = 'Reviewed
     complete: async (request: { system?: string; prompt: string }) => { requests.push(request); return { text: reply, model: 'test' }; },
     async *stream(request: { system?: string; prompt: string }) { requests.push(request); yield { delta: reply, accumulated: reply, model: 'test', done: true }; },
   } as unknown as RunLlmApi;
-  const graph = { request: async () => ({ value: records }) } as unknown as RunGraphApi;
+  const graph = { request: async (request: { path?: string; query?: Record<string, unknown> }) => { graphRequests.push(request); return { value: records }; } } as unknown as RunGraphApi;
   const completed = await executeRun({ run: createQueuedRun({ agent, providerId: 'ollama' }), agent, providerId: 'ollama', llm, createGraph: () => graph, onProgress: () => {} });
   assert.equal(completed.status, 'completed', completed.error);
   return requests;
@@ -35,12 +35,18 @@ test('find-inactive-devices describes its bands as the disjoint ranges they are'
   assert.match(request!.prompt, /Retire band \(180 days or more\): 1 devices\./);
 });
 
-test('sign-in-failure-explainer does not claim a period its query does not set', async () => {
-  const failure = (id: string, days: number) => ({ id, createdDateTime: daysAgo(days), userPrincipalName: `${id}@contoso.example`, appDisplayName: 'Office', clientAppUsed: 'Browser', conditionalAccessStatus: 'failure', status: { errorCode: 53003, failureReason: 'Blocked by Conditional Access' } });
-  // The query has no time filter: a failure from six days ago is in the data.
-  const [request] = await modelRequests('sign-in-failure-explainer', [failure('a', 0), failure('b', 6)]);
-  assert.doesNotMatch(request!.prompt, /24 hours/);
-  assert.match(request!.prompt, /2 failed sign-ins from the tenant's\s+retained sign-in log/);
+test('sign-in-failure-explainer asks Graph for the window its prompt names', async () => {
+  const failure = (id: string) => ({ id, createdDateTime: daysAgo(0), userPrincipalName: `${id}@contoso.example`, appDisplayName: 'Office', clientAppUsed: 'Browser', conditionalAccessStatus: 'failure', status: { errorCode: 53003, failureReason: 'Blocked by Conditional Access' } });
+  const graphRequests: Array<{ path?: string; query?: Record<string, unknown> }> = [];
+  const before = Date.now();
+  const [request] = await modelRequests('sign-in-failure-explainer', [failure('a'), failure('b')], 'Reviewed.', graphRequests);
+  assert.match(request!.prompt, /2 sign-in failures in the\s+last 24 hours\./);
+  // The 24 hours are in the query, not only in the prompt's wording.
+  const filter = String(graphRequests[0]!.query!.$filter);
+  const since = /^status\/errorCode ne 0 and createdDateTime ge (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)$/.exec(filter);
+  assert.ok(since, filter);
+  const hours = (before - Date.parse(since[1]!)) / 3_600_000;
+  assert.ok(hours > 23.99 && hours < 24.01, `${hours} hours`);
 });
 
 test('risky-sign-in-triage gives the roll-up the user each triage line is about', async () => {

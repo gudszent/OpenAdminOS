@@ -262,8 +262,9 @@ Templates use a small Liquid-style subset:
 ```
 
 Supported filters are `size`, `total`, `length`, `sample(n)`, `default(...)`,
-`join(...)`, `boundedJson(maxChars)`, `counts`, `top(n)`, `upper`, `lower`, and
-`type`. In prompts, prefer counts and bounded samples to whole inventories:
+`join(...)`, `boundedJson(maxChars)`, `counts`, `top(n)`, `hoursAgo`, `upper`, `lower`, and
+`type`. `hoursAgo` turns a number of hours into the Graph datetime that long ago, so a log read can ask for a
+window: `createdDateTime ge {{ settings.windowHours | hoursAgo }}`. An agent that uses it needs `minAppVersion: 0.8.2`. In prompts, prefer counts and bounded samples to whole inventories:
 Prefer step settings to filters in bundled agents: an app that predates a
 setting ignores it and still runs the agent, while an unknown filter stops the
 run. `counts` turns a `group-by-field` result into bucket counts, `top(n)` keeps the

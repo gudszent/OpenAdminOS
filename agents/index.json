@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "revision": 18,
+  "revision": 19,
   "agents": [
     {
       "id": "compliance-overview",
@@ -323,7 +323,7 @@
       "slug": "sign-in-failure-explainer",
       "name": "Sign-in failure explainer",
       "description": "Clusters recent failed sign-ins by error, app, user, client app, Conditional Access status, and location signals.",
-      "version": "1.2.0",
+      "version": "1.3.0",
       "mode": "read",
       "category": "policies",
       "tier": "agent",
@@ -339,9 +339,9 @@
       "services": [
         "entra"
       ],
-      "minAppVersion": "0.1.0",
+      "minAppVersion": "0.8.2",
       "manifestUrl": "https://raw.githubusercontent.com/OpenAdminOS/OpenAdminOS/main/agents/sign-in-failure-explainer/manifest.yaml",
-      "manifestSha256": "95aaeb0e7e8c732b1a644bd81e2134d51131600425d862858e31e06f0df41b91"
+      "manifestSha256": "1990c89cedd0f8dc7a39b9d2ee01170d8046bb1b6b85928a1ea7084de4787fa8"
     },
     {
       "id": "stale-guest-cleanup",

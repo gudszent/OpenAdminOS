@@ -68,6 +68,18 @@ describe("renderTemplate", () => {
     assert.equal(out, "a, b");
   });
 
+  it("turns a number of hours into the Graph datetime that long ago", () => {
+    const before = Date.now();
+    const filter = renderTemplate("createdDateTime ge {{ settings.windowHours | hoursAgo }}", { settings: { windowHours: 24 } }) as string;
+    const since = /^createdDateTime ge (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)$/.exec(filter);
+    assert.ok(since, filter);
+    const hours = (before - Date.parse(since[1]!)) / 3_600_000;
+    assert.ok(hours > 23.99 && hours < 24.01, `${hours} hours`);
+    // A setting saved as text counts as its number; anything else stops the run instead of reading everything.
+    assert.match(renderTemplate("{{ hours | hoursAgo }}", { hours: "6" }) as string, /Z$/);
+    for (const hours of [0, -1, "many", undefined]) assert.throws(() => renderTemplate("{{ hours | hoursAgo }}", { hours }), /hoursAgo requires/);
+  });
+
   it("throws on unknown filter", () => {
     assert.throws(() => renderTemplate("{{ x | nope }}", { x: 1 }), /Unknown template filter/);
   });
