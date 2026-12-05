@@ -4,7 +4,7 @@ import { readRedactionPreferences, resolveRedactionSettings, type RedactionPrefe
 import { redactSupportSecrets } from "./support-issue-format.js";
 import type { ChatDateTimeLocale } from "../src/shared/chat-date-time.js";
 import { activeModelProvider, isOnDeviceModel, providerForModel } from "@openadminos/agent-sdk";
-import { OfficeService } from "./office.js";
+import { officeModelPrompt, OfficeService } from "./office.js";
 import { describeNetworkFailure, timeoutWhenAborted, type ProxyResolver } from "./network-failure.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -78,7 +78,6 @@ import {
   probeSubscribedSkus,
   SubscribedSkusProbeError,
   findConnectorFactory,
-  fenceTenantData,
   withTenantDataInstructions,
   withTenantDataOutputFilter,
   wrapConnector,
@@ -2347,7 +2346,7 @@ export class AppStateStore {
           "The assigned provider did not answer within one minute. Check its status and try again.",
           this.tenantLifecycle.signal(p.tenantId),
         );
-        const prompt = `Admin question: ${question}\n\n${fenceTenantData({tenantId:p.tenantId,evidence:context.evidence,conversation:context.conversation}, "office:context")}`;
+        const prompt = officeModelPrompt(question, context, planning === true);
         // A planning reply is JSON, not an answer; only answers get the promise nudge.
         return planning ? once(prompt) : completeWithPromiseNudge(once, prompt);
       },

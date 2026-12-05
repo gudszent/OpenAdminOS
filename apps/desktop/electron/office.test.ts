@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { OfficePersonaInput, RunRecord } from "@openadminos/agent-sdk";
-import { OfficeService, type OfficeHost } from "./office.js";
+import { officeModelPrompt, OfficeService, type OfficeHost } from "./office.js";
 
 async function fixture() {
   const dir = await mkdtemp(join(tmpdir(), "office-test-"));
@@ -584,7 +584,11 @@ test("Chief planner accepts only assigned subsets and visibly falls back from in
       agentSlugs: ["two"],
       reason: "The first assessment already collected evidence.",
     });
-    f.host.complete = async () => answer;
+    const planned: Array<{ question: string; context: Parameters<NonNullable<OfficeHost["complete"]>>[2] }> = [];
+    f.host.complete = async (_persona, question, context) => {
+      planned.push({ question, context });
+      return answer;
+    };
     const {
       personas: [a],
     } = await f.service.save({
@@ -613,6 +617,14 @@ test("Chief planner accepts only assigned subsets and visibly falls back from in
     let m = f.service.state().missions.find((m) => m.personaId === b.id)!;
     assert.deepEqual(m.agentSlugs, ["two"]);
     assert.deepEqual(m.skippedAgentSlugs, ["one"]);
+    // The planner is asked about the handoff's question, and the model request carries it.
+    assert.match(planned[0]!.context.question, /^Investigate /);
+    const request = officeModelPrompt(planned[0]!.question, planned[0]!.context, true);
+    assert.match(request, /^Planning task: Select only the assigned workflows that are relevant to the assignment/);
+    assert.ok(request.includes(`"assignment":${JSON.stringify(planned[0]!.context.question)}`), request);
+    assert.ok(request.indexOf('"assignment"') > request.indexOf("<tenant_data"), "the assignment names tenant data and stays fenced");
+    // A teammate question is the admin's own; the handoff question is not added to it.
+    assert.doesNotMatch(officeModelPrompt("What changed?", planned[0]!.context), /"assignment"/);
     await f.service.tick();
     f.context.runs[0].status = "completed";
     await f.service.tick();

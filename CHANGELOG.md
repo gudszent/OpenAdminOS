@@ -33,6 +33,7 @@ All notable changes to OpenAdminOS are recorded here. Format follows [Keep a Cha
 - Nova keeps as much of the standing instructions as a model's profile room allows. The cut was twice the overage, so a small on-device model received none of a 900-character text where about 440 characters fit. An answer without an organization now also says when it gets a shortened profile.
 - Nova says the reasoning model is too small when a command cannot be given to it at all (Apple Foundation Models: the classifier's instructions alone exceed the 3,000-byte budget), and names the direct wordings that work. It used to answer "I could not reliably interpret that request", which no rewording could fix.
 - A spoken approval in common longer wordings ("yes, go ahead", "approve it", "ok, send it") keeps the pending preview on screen, as "yes" did. The click still confirms; only these fixed wordings keep a preview, never the classifier's reading.
+- The Agent Team planner receives the handoff's question, so it chooses workflows for the finding that triggered it and not from the evidence alone.
 - Chat cache schema: each cache refresh stores the resource's queryable schema, the prompt lists it, and local models decode tool calls against it. Day windows (`withinLastDays`, `olderThanDays`) are computed by the app. On the new chat cache eval, the local openadmin-8b went from 7/24 to 20/24 on the dev questions.
 
 - Fixed the Intune RBAC audit to include scope tag auto-assignment groups and report unread assignments as coverage gaps.
