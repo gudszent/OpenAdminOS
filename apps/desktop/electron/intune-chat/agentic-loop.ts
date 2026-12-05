@@ -1128,6 +1128,8 @@ const TERM_LINKS: ReadonlyArray<{ term: RegExp; filter: string; resource: GraphC
   // identities", counted only inProgress alerts as unresolved, and grouped Secure Score actions by rank.
   { term: /\bhybrid[- ]joined\b/i, filter: 'hybrid joined: entraDevices where {"trustType":"ServerAd"}', resource: "entraDevices", fields: ["trustType"] },
   { term: /\bjoin types?\b|\bjoined how\b/i, filter: "join type: entraDevices field trustType", resource: "entraDevices", fields: [] },
+  // Enterprise applications are service principals, not app registrations: the 4B counted single-tenant app registrations.
+  { term: /\benterprise app(lication)?s?\b/i, filter: 'enterprise application: servicePrincipals where {"servicePrincipalType":"Application"}', resource: "servicePrincipals", fields: ["servicePrincipalType"] },
   { term: /\bmanaged identit(y|ies)\b/i, filter: 'managed identity: servicePrincipals where {"servicePrincipalType":"ManagedIdentity"}', resource: "servicePrincipals", fields: ["servicePrincipalType"] },
   { term: /\bconditional access polic(y|ies)\b[^.?]*\b(enabled|disabled|turned on|turned off|active|inactive)\b|\b(enabled|disabled|active|inactive)\b[^.?]*\bconditional access polic(y|ies)\b/i, filter: 'Conditional Access policy state: conditionalAccessPolicies where {"state":"enabled"} or {"state":"disabled"}', resource: "conditionalAccessPolicies", fields: ["state"] },
   // What a Conditional Access policy grants or requires is in grantControls.builtInControls: the 4B guessed it from policy names.

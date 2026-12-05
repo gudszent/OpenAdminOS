@@ -1663,6 +1663,17 @@ describe("term links", () => {
     assert.match(termLinks("Which users had failed sign-ins this week?"), /groupBy \["userPrincipalName"\]/);
     assert.match(termLinks("Who signed in from Szeged?"), /groupBy \["userPrincipalName"\]/);
     assert.doesNotMatch(termLinks("Which guests have not signed in for 90 days?"), /groupBy/);
+    // Entra ID, Intune and Defender words.
+    assert.match(termLinks("How many Entra devices are hybrid joined?"), /trustType":"ServerAd"/);
+    assert.match(termLinks("How many enterprise applications are there?"), /servicePrincipals where \{"servicePrincipalType":"Application"\}/);
+    assert.match(termLinks("How many security alerts are still unresolved?"), /securityAlerts where \{"status":\{"neq":"resolved"\}\}/);
+    assert.match(termLinks("Which high severity incidents are still open?"), /securityIncidents where \{"status":"active"\}/);
+    assert.match(termLinks("Which Conditional Access policies require MFA?"), /grantControls\.builtInControls":\{"contains":"mfa"\}/);
+    assert.match(termLinks("How many detected apps are published by Microsoft?"), /publisher":\{"contains"/);
+    assert.equal(termLinks("How many security alerts do we have?"), "");
+    // The top of a sort is not a grouped count; a policy's own modification date answers "modified in the last N days".
+    assert.equal(questionShape("Which Secure Score action would raise the score most?").grouped, false);
+    assert.equal(dateEvent("How many configuration policies were modified in the last 30 days?"), "modified");
     // "client app" is clientAppUsed, another field.
     assert.equal(termLinks("How many sign-ins were there for each client app?"), "");
     assert.match(termLinks("Which guests have not signed in for 90 days?"), /olderThanDays":90/);
