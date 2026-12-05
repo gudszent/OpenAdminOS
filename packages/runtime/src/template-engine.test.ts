@@ -77,7 +77,7 @@ describe("renderTemplate", () => {
     assert.ok(hours > 23.99 && hours < 24.01, `${hours} hours`);
     // A setting saved as text counts as its number; anything else stops the run instead of reading everything.
     assert.match(renderTemplate("{{ hours | hoursAgo }}", { hours: "6" }) as string, /Z$/);
-    for (const hours of [0, -1, "many", undefined]) assert.throws(() => renderTemplate("{{ hours | hoursAgo }}", { hours }), /hoursAgo requires/);
+    for (const hours of [0, -1, "many", undefined, 1e9]) assert.throws(() => renderTemplate("{{ hours | hoursAgo }}", { hours }), /hoursAgo requires/);
   });
 
   it("throws on unknown filter", () => {

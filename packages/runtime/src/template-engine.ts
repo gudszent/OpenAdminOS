@@ -93,8 +93,9 @@ const FILTERS: Record<string, TemplateFilter> = {
   // instead of every retained entry.
   hoursAgo(value) {
     const hours = typeof value === "string" && value.trim() !== "" ? Number(value) : value;
-    if (typeof hours !== "number" || !Number.isFinite(hours) || hours <= 0) {
-      throw new Error("hoursAgo requires a number of hours above zero.");
+    // Ten years is past any log retention, and keeps the date one JavaScript can represent.
+    if (typeof hours !== "number" || !Number.isFinite(hours) || hours <= 0 || hours > 87_600) {
+      throw new Error("hoursAgo requires a number of hours above zero and at most 87,600 (ten years).");
     }
     return new Date(Date.now() - hours * 3_600_000).toISOString().replace(/\.\d{3}Z$/, "Z");
   },
