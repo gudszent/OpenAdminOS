@@ -197,7 +197,16 @@ export function questionCoverage(input: CoverageInput): Coverage {
   named ||= input.terms.some(term => term.resource === resource && term.rows === true && !term.undecided);
   if (!named) return decline(`the question does not name ${resource}`);
   if (nouns.needs && !nouns.needs.test(question) && !input.terms.some(term => term.resource === resource)) return decline(`a bare noun is not taken for ${resource}`);
-  for (const match of question.matchAll(nouns.words ?? /$^/g)) useSpan(match.index, match.index + match[0].length);
+  // Words that only describe the resource ("managed", "Intune") do so next to its noun; "managed by Intune" is a
+  // condition on who manages the device.
+  for (const match of question.matchAll(nouns.words ?? /$^/g)) {
+    if (/^\s+by\b/i.test(question.slice(match.index + match[0].length)) || /\bby\s+$/i.test(question.slice(0, match.index))) continue;
+    useSpan(match.index, match.index + match[0].length);
+  }
+  // "Users that have guests" relates two kinds of rows; a count of one kind is not that.
+  for (const term of input.terms) {
+    if (term.rows && /\b(?:have|has|had|with|without)\s+(?:a\s+|an\s+|any\s+|the\s+|no\s+)?$/i.test(question.slice(0, term.start))) return decline(`"${term.text}" is what the counted rows have, not the rows`);
+  }
 
   // Terms whose filter the host knows: the call has to carry exactly that filter.
   let groupAnchor: number | undefined;
@@ -243,6 +252,8 @@ export function questionCoverage(input: CoverageInput): Coverage {
     const condition = windows[0]!;
     const window = input.window;
     if (!window) return decline(`the question names no period for ${condition.field}`);
+    // "Enrolled for the last 7 days" is a duration (at least that long ago), not an event within the period.
+    if (window.kind === "recent" && /\bfor(?:\s+the)?\s*$/i.test(question.slice(0, window.start))) return decline("a duration, not a recent period");
     if ((window.kind === "recent") !== (condition.op === "withinLastDays") || window.days !== condition.operand) return decline(`the period on ${condition.field} is not the question's`);
     if (!window.fields.includes(condition.field)) return decline(`${condition.field} is not the date the question's period is about`);
     condition.anchored = true;
@@ -452,7 +463,15 @@ function alike(a: string, b: string): boolean {
 
 /** Negations just before a token ("are not encrypted", "did not come from"), nearest first, unused ones only. */
 function negatorsBefore(tokens: readonly Token[], index: number): Token[] {
-  return tokens.slice(Math.max(0, index - 4), index).filter(token => !token.used && (NEGATIONS.has(token.text) || token.text.endsWith("n't")));
+  // Only across frame words ("did not come from"): past another word the negation belongs to that word ("not in
+  // Sales are enabled" does not negate "enabled").
+  const found: Token[] = [];
+  for (let at = index - 1; at >= Math.max(0, index - 4); at -= 1) {
+    const token = tokens[at]!;
+    if (!token.used && (NEGATIONS.has(token.text) || token.text.endsWith("n't"))) { found.push(token); continue; }
+    if (token.used || token.code || !FRAME.has(token.text)) break;
+  }
+  return found;
 }
 
 /**

@@ -243,6 +243,21 @@ describe("whether a count covers the question", () => {
     assert.deepEqual(questionCoverage({ question: "How many users are there?", resource: "users", where: { department: "There" }, groupBy: [], schema: users, terms: [] }), { covered: true, drop: ["department"] });
   });
 
+  it("declines the cases the fifth review reproduced", () => {
+    // Who manages the device is a condition; "managed" next to the noun is only its name.
+    assert.equal(cover("How many devices are managed by Intune?", "managedDevices", {}).covered, false);
+    assert.deepEqual(cover("How many Intune managed devices do we have?", "managedDevices", {}), { covered: true });
+    // A duration is not a recent period.
+    assert.equal(cover("How many devices have been enrolled for the last 7 days?", "managedDevices", { where: { enrolledDateTime: { withinLastDays: 7 } } }).covered, false);
+    // A negation belongs to the word it stands before.
+    const users = { rows: 3, fields: [{ path: "department", types: ["text" as const], filled: 3, values: ["HR", "Sales"] }, { path: "accountEnabled", types: ["boolean" as const], filled: 3, values: [false, true] }] };
+    const ask = (where: Record<string, unknown>) => questionCoverage({ question: "How many users not in Sales are enabled?", resource: "users", where, groupBy: [], schema: users, terms: [] }).covered;
+    assert.equal(ask({ accountEnabled: false, department: "Sales" }), false);
+    assert.equal(ask({ accountEnabled: true, department: { neq: "Sales" } }), true);
+    // What the counted rows have is not the rows.
+    assert.equal(cover("How many users have guests?", "users", { where: { userType: "Guest" } }).covered, false);
+  });
+
   it("declines wording it does not know, whatever the call", () => {
     // Another language, a qualifier with no filter, a bare noun that could be another resource.
     assert.equal(cover("Hány eszköz nincs titkosítva?", "managedDevices", { where: { isEncrypted: false } }).covered, false);
