@@ -122,6 +122,15 @@ it('accepts only exact classifier shapes for settings and attention', () => {
   assert.deepEqual(novaCommand('yes'), { kind: 'clarify', reason: 'approval' });
 });
 
+it('reads a spoken approval in its common wordings and nothing that names more', () => {
+  for (const text of ['yes', 'Yes please.', 'confirm', 'approve', 'do it', 'go ahead', 'send it now', 'run it now',
+    'Yes, go ahead', 'yes do it', 'Approve it', 'ok go ahead', 'Okay, confirm that', 'please confirm', 'sure, send it', 'go ahead please', 'do it now', 'Yeah, run it'])
+    assert.deepEqual(novaCommand(text), { kind: 'clarify', reason: 'approval' }, text);
+  // Anything that names a destination, a time, a subject or another action is a request of its own.
+  for (const text of ['send it', 'run it', 'sure', 'ok', 'do it tomorrow', 'yes send it to Teams', 'approve the report', 'go ahead and delete it', 'yes but use Outlook', "don't do it", 'confirm the device count'])
+    assert.notDeepEqual(novaCommand(text), { kind: 'clarify', reason: 'approval' }, text);
+});
+
 it('runs a saved shortcut only on its exact name, and asks when an agent has the same name', () => {
   const context = { agents: [{ name: 'Find inactive devices', slug: 'find-inactive-devices' }], shortcuts: [{ name: 'Morning check' }, { name: 'Find inactive devices' }] };
   assert.deepEqual(novaContextualCommand('Run morning check', context), { kind: 'shortcut', name: 'Morning check' });

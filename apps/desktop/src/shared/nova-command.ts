@@ -160,11 +160,31 @@ export function novaAttentionCommand(text: string): boolean {
   return /^(?:so )?(?:what|which things?|anything|is (?:there )?anything|does anything)(?: else)? (?:needs?|requires?|waits? for|is waiting (?:for|on)|needs? to be (?:reviewed|approved) by) (?:me|my (?:attention|review|approval)|us|our (?:attention|review|approval))(?: today| now| right now)?$|^(?:what(?:'s| is)|anything) (?:waiting|pending) (?:for|on) (?:me|my (?:review|approval))(?: today| now)?$|^anything for me(?: today| now)?$/i.test(q);
 }
 
+/**
+ * A spoken approval and nothing else: "yes", "go ahead", "yes, do it",
+ * "approve it", "ok, send it". Only these wordings keep a pending preview on
+ * screen; a classifier's reading of other wording never does, because a
+ * misread request would leave a replaced preview up for confirmation. A
+ * request that names anything more ("send it to Teams", "do it tomorrow")
+ * is not an approval. "send it" and "run it" alone ask for a new action, so
+ * they count only after an affirmation or with "now".
+ */
+const NOVA_AFFIRMATION = "(?:yes|yeah|yep|ok|okay|sure)";
+const NOVA_APPROVAL = new RegExp(
+  "^(?:" + [
+    "yes(?: please)?",
+    `(?:${NOVA_AFFIRMATION}[,\\s]+)?(?:please[,\\s]+)?(?:(?:confirm|approve)(?: (?:it|that|this))?|proceed|go ahead|do (?:it|that))(?:[,\\s]+(?:now|please))?`,
+    `${NOVA_AFFIRMATION}[,\\s]+(?:please[,\\s]+)?(?:send|run) (?:it|that)(?:[,\\s]+(?:now|please))?`,
+    "(?:send|run) it now",
+  ].join("|") + ")$",
+  "i",
+);
+
 /** Fast paths are deliberately conservative. Unfamiliar wording goes to a bounded classifier. */
 export function novaCommand(text: string): NovaCommand | undefined {
   if (isNovaIntroduction(text)) return { kind: "capabilities", topic: "general" };
   const q = requestText(text).replace(/^(?:hey|hello|hi)[,\s]+(?=are|what|which)/i, '').replace(/[?.!]+$/, '').trim();
-  if (/^(?:yes|yes please|confirm|approve|do it|go ahead|send it now|run it now)$/i.test(q)) return { kind: 'clarify', reason: 'approval' };
+  if (NOVA_APPROVAL.test(q)) return { kind: 'clarify', reason: 'approval' };
   // Never interpret quoted examples, negation or conditional instructions as an action.
   if (/^(?:["“']|if\b|when\b|don't\b|do not\b|never\b|the (?:report|user|document)\b)/i.test(q)) return { kind: 'research' };
   if (novaAttentionCommand(text)) return { kind: 'attention' };

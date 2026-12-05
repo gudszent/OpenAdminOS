@@ -872,7 +872,11 @@ shows the exact body and resolved destination, even when Conversation is hidden.
 “My WhatsApp” means the linked account itself; “my email” means the active tenant
 account username. Other sends use configured connector destinations. Nova can also
 prepare an installed agent by name. A click confirms each action; spoken approval
-cannot authorize it. Agent launches retain ordinary runtime preflight, write-plan
+cannot authorize it. A spoken approval keeps the pending preview on screen and
+repeats that the click confirms. Only fixed wordings count ("yes", "go ahead",
+"yes, do it", "approve it", "ok, send it"); the classifier's reading of other
+wording never keeps a preview, because a misread request would leave a replaced
+preview up for confirmation (2026-12-05). Agent launches retain ordinary runtime preflight, write-plan
 review and previously configured result delivery. Drafts expire after five minutes,
 are consumed once, and are invalidated by interruption, replacement or scope changes.
 Connector configuration is checked again before sending. Sends use the runtime
