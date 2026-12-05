@@ -5479,6 +5479,31 @@ and enum values (`status:"success"` on the signInStatus object, `riskState:
     what was counted (the 4B once called the failed sign-ins "successful and
     failed"); and whether counting again without filters the question has no
     words for is acceptable without telling the admin more than the trace does.
+- Reasoning models on LM Studio, Lemonade and llama.cpp (2026-12-05). The
+  OpenAI-compatible adapter now does what the Ollama adapter already did: every
+  request asks the model to answer without reasoning first
+  (`chat_template_kwargs: {"enable_thinking": false}`), reasoning that arrives
+  in `reasoning_content` or in `<think>` tags never becomes the answer, and a
+  reply with reasoning and no answer fails with `ReasoningWithoutAnswerError`
+  (the Chat "thinking-only" state) instead of "returned no content".
+  `reasoning_effort` is not sent with it: Qwen4's chat template refuses the
+  pair ("Conflicting thinking settings"). A server that refuses the field, or
+  whose template fails on it (HTTP 400 or 500 naming it), gets the request
+  again without it, and that endpoint is not sent it again. The model server's
+  own settings are not changed.
+  - Found because the Llama app's Qwen4-35B-A3B preset has no
+    `enable_thinking: false` (the Qwen3.5 presets have it), so Qwen4 reasoned
+    before every answer and twice returned reasoning only.
+  - Chat cache eval, 141 questions: Qwen4 136 and 136 with reasoning off
+    (139 and 136 with it on), 198 and 200 model calls (218), 82 to 84 answers
+    after one call (75); no more out-of-budget or empty replies. Its five
+    misses are the same questions in both runs: it groups ("by deviceCount",
+    "by city") and works out the condition from the groups instead of writing
+    the filter, and twice states a wrong number (7 for 5, 8 for 6). Qwen3.5-4B
+    unchanged at 141 and 141.
+  - Not done: no check when a model is chosen of whether it reasons and whether
+    that can be turned off; a model that cannot (gpt-oss) shows as
+    reasoning-only replies with their own message.
 - Inkling 2 Mini speed on llama.cpp (2026-12-04; Apple Silicon, 64 GB, build
   12774, ggml-org/Inkling-2-Mini-GGUF NVFP4; two independent models reviewed
   the plan before it was applied). The "3x faster from simple config" claim is
