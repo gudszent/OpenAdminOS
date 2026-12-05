@@ -5504,6 +5504,24 @@ and enum values (`status:"success"` on the signInStatus object, `riskState:
   - Not done: no check when a model is chosen of whether it reasons and whether
     that can be turned off; a model that cannot (gpt-oss) shows as
     reasoning-only replies with their own message.
+- Reply schema rules for a second model (2026-12-05, Qwen4-35B-A3B with
+  thinking off). Qwen4's misses on the Chat cache eval were one kind: asked
+  "how many apps are on more than 10 devices" or "how many devices are not
+  Windows", it grouped by the field and worked the condition out from the
+  groups, twice stating a wrong number. Two grammar rules, for any local model:
+  - A question that compares a number or negates, and asks for no split
+    ("per", "by", "most", "break down"), gets no `groupBy`, so the condition has
+    to be a filter. Plain two-condition questions keep it: without it the 4B
+    counted "sign-ins from Budapest from managed devices" from listed rows (4
+    for 6), where it had read a split before.
+  - A question that compares a number ("more than 10", "20 or more") must carry
+    a `where` with at least one filter on the first read.
+  - A negated term that is a "not equal" filter gets its complement ("not
+    unresolved" is status resolved); unit-tested, not measured on a model.
+  - Measured, 141 questions: Qwen4 140 and 141 (136 and 136 before), 198 model
+    calls, 84 answers after one call; its one miss stated the right number (25
+    sign-ins that did not fail) by subtracting a lookup. Qwen3.5-4B 141 and 141,
+    199 to 200 calls, as before.
 - Inkling 2 Mini speed on llama.cpp (2026-12-04; Apple Silicon, 64 GB, build
   12774, ggml-org/Inkling-2-Mini-GGUF NVFP4; two independent models reviewed
   the plan before it was applied). The "3x faster from simple config" claim is
