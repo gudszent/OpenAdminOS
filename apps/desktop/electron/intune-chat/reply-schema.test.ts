@@ -80,6 +80,19 @@ describe("reply schema", () => {
     assert.deepEqual(where.properties.title.anyOf[0], { type: "string" });
   });
 
+  it("offers only the sorted read on a resource whose answer is the top of a sort", () => {
+    const scores = buildCacheSchema([{ id: "1", createdDateTime: "2026-12-05T00:00:00Z", currentScore: 400 }]);
+    const sorted = buildReplySchema({ resources: [{ resource: "secureScores", schema: scores }, { resource: "signIns", schema }], otherResources: [], otherTools: [], sortedReads: { secureScores: { field: "createdDateTime", direction: "desc", limit: 1 } } }) as Schema;
+    const onScores = (sorted.anyOf as Schema[]).filter(entry => entry.properties.params?.properties.resource.const === "secureScores");
+    assert.equal(onScores.length, 1);
+    assert.equal(onScores[0]!.properties.tool.const, "query_cache");
+    assert.deepEqual(onScores[0]!.properties.params.required, ["resource", "sort", "limit"]);
+    assert.equal(onScores[0]!.properties.params.properties.where, undefined);
+    assert.deepEqual(onScores[0]!.properties.params.properties.sort.properties.field, { const: "createdDateTime" });
+    // Other resources keep their queries.
+    assert.equal((sorted.anyOf as Schema[]).filter(entry => entry.properties.params?.properties.resource.const === "signIns").length, 2);
+  });
+
   it("requires kind and sources on every envelope only while the question is being classified", () => {
     for (const entry of reply.anyOf as Schema[]) assert.equal(entry.required.includes("kind"), false);
     const classifying = buildReplySchema({ resources: [{ resource: "signIns", schema }], otherResources: ["users"], otherTools: ["graph_get"], requireKind: true }) as Schema;

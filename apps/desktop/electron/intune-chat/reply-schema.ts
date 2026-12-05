@@ -40,6 +40,13 @@ export interface ReplySchemaInput {
    * names the filter and still left the condition out.
    */
   requiredFilters?: Readonly<Record<string, readonly string[]>>;
+  /**
+   * Resources whose answer is the top of a sort (the newest Secure Score,
+   * the action worth the most): the only cache query offered on them is
+   * that sorted read, without a filter. A small model otherwise invented a
+   * tenant id filter or read one row unsorted.
+   */
+  sortedReads?: Readonly<Record<string, { field: string; direction: "asc" | "desc"; limit: number }>>;
 }
 
 type Schema = Record<string, unknown>;
@@ -220,6 +227,29 @@ export function buildReplySchema(input: ReplySchemaInput): Schema {
   const required = input.requireKind ? ["kind", "sources"] : [];
   const tools = input.countOnly ? ["count_cached"] as const : ["count_cached", "query_cache"] as const;
   for (const { resource, schema } of input.resources) {
+    const sorted = input.sortedReads?.[resource];
+    if (sorted && schema.fields.some(field => field.path === sorted.field)) {
+      envelopes.push({
+        type: "object",
+        properties: {
+          ...kindProperties,
+          tool: { const: "query_cache" },
+          params: {
+            type: "object",
+            properties: {
+              resource: { const: resource },
+              sort: { type: "object", properties: { field: { const: sorted.field }, direction: { const: sorted.direction } }, required: ["field", "direction"], additionalProperties: false },
+              limit: { const: sorted.limit },
+            },
+            required: ["resource", "sort", "limit"],
+            additionalProperties: false,
+          },
+        },
+        required: ["tool", "params", ...required],
+        additionalProperties: false,
+      });
+      continue;
+    }
     for (const tool of tools) envelopes.push(cacheQuery(tool, resource, schema, required, input.requiredFilters?.[resource], input.requireGroupBy));
   }
   for (const resource of input.otherResources) {

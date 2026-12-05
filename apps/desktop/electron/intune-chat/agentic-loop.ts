@@ -1137,7 +1137,7 @@ function modelFacingResult(result: unknown): unknown {
  * naming the filter at the end of the prompt, only for terms the question
  * contains, is where a model reads it. Static text: no tenant values.
  */
-const TERM_LINKS: ReadonlyArray<{ term: RegExp; filter: string; resource: GraphCacheResourceKind; fields: readonly string[]; grouped?: boolean; sorted?: boolean }> = [
+const TERM_LINKS: ReadonlyArray<{ term: RegExp; filter: string; resource: GraphCacheResourceKind; fields: readonly string[]; grouped?: boolean; sort?: { field: string; direction: "asc" | "desc"; limit: number } }> = [
   // Entra ID and Defender words (2026-12-05): the 4B looked for a Graph endpoint for "hybrid joined" and "managed
   // identities", counted only inProgress alerts as unresolved, and grouped Secure Score actions by rank.
   { term: /\bhybrid[- ]joined\b/i, filter: 'hybrid joined: entraDevices where {"trustType":"ServerAd"}', resource: "entraDevices", fields: ["trustType"] },
@@ -1160,8 +1160,8 @@ const TERM_LINKS: ReadonlyArray<{ term: RegExp; filter: string; resource: GraphC
   { term: /\breport[- ]only\b/i, filter: 'report-only: conditionalAccessPolicies where {"state":"enabledForReportingButNotEnforced"}', resource: "conditionalAccessPolicies", fields: ["state"] },
   { term: /\b(unresolved|open|not resolved|not closed)\b[^.?]*\balerts?\b|\balerts?\b[^.?]*\b(unresolved|open|not resolved|not closed)\b/i, filter: 'unresolved alert: securityAlerts where {"status":{"neq":"resolved"}}', resource: "securityAlerts", fields: ["status"] },
   { term: /\b(unresolved|open|not resolved|not closed)\b[^.?]*\bincidents?\b|\bincidents?\b[^.?]*\b(unresolved|open|not resolved|not closed)\b/i, filter: 'open incident: securityIncidents where {"status":"active"}', resource: "securityIncidents", fields: ["status"] },
-  { term: /\b(current|latest|today'?s|our)\b[^.?]*\bsecure score\b|\bsecure score\b[^.?]*\b(now|today|currently)\b/i, filter: 'current Secure Score: query_cache secureScores with sort {"field":"createdDateTime","direction":"desc"} and limit 1; state currentScore of maxScore', resource: "secureScores", fields: [] },
-  { term: /\bsecure score\b[^.?]*\b(most|biggest|largest|highest|best)\b|\b(most|biggest|largest|highest|best)\b[^.?]*\bsecure score\b/i, filter: 'Secure Score action worth the most: query_cache secureScoreControlProfiles with sort {"field":"maxScore","direction":"desc"}', resource: "secureScoreControlProfiles", fields: [], sorted: true },
+  { term: /\b(current|latest|today'?s|our)\b[^.?]*\bsecure score\b|\bsecure score\b[^.?]*\b(now|today|currently)\b/i, filter: 'current Secure Score: query_cache secureScores with sort {"field":"createdDateTime","direction":"desc"} and limit 1; state currentScore of maxScore', resource: "secureScores", fields: [], sort: { field: "createdDateTime", direction: "desc", limit: 1 } },
+  { term: /\bsecure score\b[^.?]*\b(most|biggest|largest|highest|best)\b|\b(most|biggest|largest|highest|best)\b[^.?]*\bsecure score\b/i, filter: 'Secure Score action worth the most: query_cache secureScoreControlProfiles with sort {"field":"maxScore","direction":"desc"}', resource: "secureScoreControlProfiles", fields: [], sort: { field: "maxScore", direction: "desc", limit: 5 } },
   // On the real tenant the 4B listed "guests not signed in for 90 days" without the guest filter, and split
   // "which application had the most sign-ins" by the resource the app called.
   { term: /\bguests?\b/i, filter: 'guest: users where {"userType":"Guest"}', resource: "users", fields: ["userType"] },
@@ -1234,7 +1234,7 @@ function plannedDateFields(input: RunAgenticChatInput): string[] {
  * terms and its day window name must be filtered on. Field names only, from
  * the fixed lists above; never a tenant value.
  */
-export function questionShape(question: string, dateFields: readonly string[] = []): { countOnly: boolean; grouped: boolean; listRows: boolean; requiredFilters: Record<string, string[]> } {
+export function questionShape(question: string, dateFields: readonly string[] = []): { countOnly: boolean; grouped: boolean; listRows: boolean; requiredFilters: Record<string, string[]>; sortedReads: Record<string, { field: string; direction: "asc" | "desc"; limit: number }> } {
   const requiredFilters: Record<string, string[]> = {};
   const require = (resource: string, field: string) => {
     const fields = (requiredFilters[resource] ??= []);
@@ -1248,10 +1248,11 @@ export function questionShape(question: string, dateFields: readonly string[] = 
   const asksRows = /^\s*(which|who|list)\b/i.test(question);
   // The largest group or a split is one grouped count ("most recent" is a sort, not a group).
   // A term whose answer is the top of a sort (the action with the highest score) is not a grouped count.
-  const sorted = TERM_LINKS.some(link => link.sorted && link.term.test(question));
+  const sortedReads = Object.fromEntries(TERM_LINKS.filter(link => link.sort && link.term.test(question)).map(link => [link.resource, link.sort!]));
+  const sorted = Object.keys(sortedReads).length > 0;
   const grouped = !sorted && ((/\b(most|least|fewest|per|break ?down|broken down|each)\b/i.test(question) && !/\b(most|least) recent/i.test(question))
     || TERM_LINKS.some(link => link.grouped && link.term.test(question)));
-  return { countOnly: grouped || (asksCount && !/\b(which|who|list|name them)\b/i.test(question)), grouped, listRows: asksRows && !grouped, requiredFilters };
+  return { countOnly: grouped || (asksCount && !/\b(which|who|list|name them)\b/i.test(question)), grouped, listRows: asksRows && !grouped, requiredFilters, sortedReads };
 }
 
 /**
@@ -1799,7 +1800,7 @@ function localReplySchema(input: RunAgenticChatInput, questionKind: IntuneChatQu
   return buildReplySchema({
     countOnly: shape.countOnly,
     // Only until a read has answered: a follow-up may need the same resource without the term's filter.
-    ...(firstRead ? { requiredFilters: shape.requiredFilters, requireGroupBy: shape.grouped } : {}),
+    ...(firstRead ? { requiredFilters: shape.requiredFilters, requireGroupBy: shape.grouped, sortedReads: shape.sortedReads } : {}),
     // The classifying reply must carry the kind and its sources.
     requireKind: questionKind === undefined,
     resources: typed,

@@ -1674,6 +1674,9 @@ describe("term links", () => {
     // The top of a sort is not a grouped count; a policy's own modification date answers "modified in the last N days".
     assert.equal(questionShape("Which Secure Score action would raise the score most?").grouped, false);
     assert.equal(dateEvent("How many configuration policies were modified in the last 30 days?"), "modified");
+    // The answer to these is the top of a sort, so the reply schema offers only that read.
+    assert.deepEqual(questionShape("What is our current Secure Score?").sortedReads, { secureScores: { field: "createdDateTime", direction: "desc", limit: 1 } });
+    assert.deepEqual(questionShape("Which Secure Score action would raise the score most?").sortedReads, { secureScoreControlProfiles: { field: "maxScore", direction: "desc", limit: 5 } });
     // "client app" is clientAppUsed, another field.
     assert.equal(termLinks("How many sign-ins were there for each client app?"), "");
     assert.match(termLinks("Which guests have not signed in for 90 days?"), /olderThanDays":90/);
@@ -1685,11 +1688,11 @@ describe("term links", () => {
   });
 
   it("reads the query shape a question's wording fixes", () => {
-    assert.deepEqual(questionShape("How many sign-ins came from unmanaged devices?"), { countOnly: true, grouped: false, listRows: false, requiredFilters: {} });
-    assert.deepEqual(questionShape("Which accounts got locked out?"), { countOnly: true, grouped: true, listRows: false, requiredFilters: { signIns: ["status.errorCode"] } });
-    assert.deepEqual(questionShape("List the disabled user accounts."), { countOnly: false, grouped: false, listRows: true, requiredFilters: {} });
+    assert.deepEqual(questionShape("How many sign-ins came from unmanaged devices?"), { countOnly: true, grouped: false, listRows: false, requiredFilters: {}, sortedReads: {} });
+    assert.deepEqual(questionShape("Which accounts got locked out?"), { countOnly: true, grouped: true, listRows: false, requiredFilters: { signIns: ["status.errorCode"] }, sortedReads: {} });
+    assert.deepEqual(questionShape("List the disabled user accounts."), { countOnly: false, grouped: false, listRows: true, requiredFilters: {}, sortedReads: {} });
     // The largest group and a split are one grouped count, not a list of rows; "most recent" is neither.
-    assert.deepEqual(questionShape("Which application had the most sign-ins, and how many?"), { countOnly: true, grouped: true, listRows: false, requiredFilters: {} });
+    assert.deepEqual(questionShape("Which application had the most sign-ins, and how many?"), { countOnly: true, grouped: true, listRows: false, requiredFilters: {}, sortedReads: {} });
     assert.equal(questionShape("Show the number of sign-ins per city.").grouped, true);
     assert.equal(questionShape("Which device synced most recently?").grouped, false);
     assert.deepEqual(questionShape("How many security groups do we have?").requiredFilters, { groups: ["securityEnabled", "isMicrosoft365Group"] });
