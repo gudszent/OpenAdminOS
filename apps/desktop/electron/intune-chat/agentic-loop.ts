@@ -1,4 +1,5 @@
 import { buildReplySchema } from "./reply-schema.js";
+import { countAnswer } from "./count-answer.js";
 import { formatCacheSchema } from "./cache-schema.js";
 import { isSophosReadTool, SOPHOS_READ_TOOLS } from "../sophos/reads.js";
 import { assertVoicePromptBudget, clipVoiceText, VOICE_ANSWER_INSTRUCTIONS, VOICE_PROMPT_BYTE_LIMIT } from "./voice-context.js";
@@ -1059,6 +1060,19 @@ export async function runAgenticChat(
         ? `${action.tool} failed.`
         : execution.trace.resultSummary,
     });
+    // A count or a breakdown on a local model is answered by code from the result: the model filled in the
+    // query, and a second call to word the number is where small models misstated it.
+    if (input.providerIsLocal && action.tool === "count_cached" && !execution.trace.error && !input.voice && invalidQueries.size === 0 && [...required].every(id => attemptedServers.has(id))) {
+      const shape = questionShape(input.adminQuestion ?? input.question, plannedDateFields(input));
+      const resource = cacheToolResource(action.tool, action.params);
+      const written = shape.countOnly && resource
+        ? countAnswer({ question: input.adminQuestion ?? input.question, label: GRAPH_CACHE_RESOURCES.find(entry => entry.resource === resource)?.label ?? resource, params: action.params, result: execution.result, grouped: shape.grouped })
+        : undefined;
+      if (written) {
+        writeChatDebugEntry({ kind: "code-answer", iteration, attempts, answer: written });
+        return { ok: true, answer: written, toolTrace, iterations: iteration, ...(responseModel ? { model: responseModel } : {}), documentationSources: [], followUps: [] };
+      }
+    }
     turns.push({
       role: "observation",
       source: execution.trace.mcpSource

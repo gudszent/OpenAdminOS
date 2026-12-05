@@ -80,7 +80,8 @@ const NUMBER_WORDS = ["zero", "one", "two", "three", "four", "five", "six", "sev
 
 /** Numbers stated in an answer, as digits or as words ("Seven devices"). */
 function statedNumbers(answer: string): Set<number> {
-  const numbers = new Set((answer.replace(/(\d),(\d{3})/g, "$1$2").match(/\d+(?:\.\d+)?/g) ?? []).map(Number));
+  // Digits inside a field name (isMicrosoft365Group) are not a stated number.
+  const numbers = new Set((answer.replace(/(\d),(\d{3})/g, "$1$2").match(/(?<![A-Za-z\d])\d+(?:\.\d+)?(?![A-Za-z\d])/g) ?? []).map(Number));
   for (const word of answer.toLowerCase().match(/[a-z]+/g) ?? []) {
     const value = NUMBER_WORDS.indexOf(word);
     if (value >= 0) numbers.add(value);
