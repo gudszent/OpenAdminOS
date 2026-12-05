@@ -6,6 +6,8 @@ All notable changes to OpenAdminOS are recorded here. Format follows [Keep a Cha
 
 ### Added
 
+- `run-chat-docs-check.ts` runs documentation questions through the Chat loop on a local model and reports, over repeated runs, whether each answered in the JSON protocol, looked a Graph path up, reached for a tenant tool and gave follow-ups. The cache eval covers tenant questions only.
+- Recorded in `docs/research/prompt-necessity-review-2026-12-05.md` that removing prompt text no code reads changes a 4B model's answers: without the unread `next` lines Qwen3.5-4B grouped one eval question by the wrong field in 14 of 20 runs, against 1 of 20 with them. No prompt text was removed.
 - Recorded a read-only review of every prompt the app sends to a model in `docs/research/prompt-necessity-review-2026-12-05.md`: measured request sizes, 15 verified defects where a prompt is refused, starved or contradicted, the text no model can act on, and a three-step proposal.
 - Chat answers "which users or guests have not signed in for N days" from the users cache's `signInActivity`, lists users with no recorded sign-in separately, and says when the tenant's licence or consent does not allow it.
 - `OPENADMINOS_CHAT_DEBUG_LOG` writes every Chat tool-loop model call (prompt, reply schema, raw reply) and the loop's end reason to a local JSONL file for debugging.
@@ -30,9 +32,9 @@ All notable changes to OpenAdminOS are recorded here. Format follows [Keep a Cha
 
 ### Fixed
 
+- Chat's repair after a malformed tool reply shows only calls that turn can make: no cache read on a documentation question, and `count_cached` where a local model's reply schema offers only counts. It always showed a `query_cache` call on `managedDevices`.
 - Chat keeps the rows of a tool result that is over the observation limit. Trimming cut object keys at the same rate as list entries, and a cache result ends with its rows, so a page of wide records (25 sign-ins) reached the model as counts with no rows. Lists and long text now shrink first, every field of a kept row stays, and the result names each list that was cut with how many entries are shown.
 - `sign-in-failure-explainer` reads the sign-in failures of a real time window: a `windowHours` setting (24 by default) goes into the Graph query through the new `hoursAgo` template filter. The query had no time filter, so the agent read the whole retained log while its prompt said 24 hours. The agent needs app version 0.8.2.
-- Chat's repair after a malformed tool reply shows only calls that turn can make: no cache read on a documentation question, and `count_cached` where a local model's reply schema offers only counts. It always showed a `query_cache` call on `managedDevices`.
 - The Agent Team agents `team-evidence-review` and `team-script-draft` receive their task as a directive and a subject. The directive is fixed host text the model follows; the subject, a finding's title, stays fenced as tenant data. The whole task used to sit inside a fence, where the model is told not to follow instructions. Both agents need app version 0.8.2.
 - Nova keeps as much of the standing instructions as a model's profile room allows. The cut was twice the overage, so a small on-device model received none of a 900-character text where about 440 characters fit. An answer without an organization now also says when it gets a shortened profile.
 - Nova says the reasoning model is too small when a command cannot be given to it at all (Apple Foundation Models: the classifier's instructions alone exceed the 3,000-byte budget), and names the direct wordings that work. It used to answer "I could not reliably interpret that request", which no rewording could fix.

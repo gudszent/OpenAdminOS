@@ -121,7 +121,7 @@ Three packages, in this order. Both reviews agree on the order and on every item
 - Outside the files the other session is editing, and able to start on a separate branch now: 2, 6, 7, 8, 9, 12, 13 and 14.
 - In `agentic-loop.ts`, `tools.ts`, `reply-schema.ts` and the voice path of `service.ts`, to be done together after that work lands: 1, 3, 4, 5, 10, 11 and 15. Items 1, 3, 4 and 5 share the voice builder and the observation trim and should be one change. For Apple Foundation, package 1 delivers the minimum instructions that let a grounded answer fit; further shortening stays in package 3.
 
-**2. Delete and deduplicate, with no change to what the model can do.** Each item is checked by comparing the captured first-turn request (system and turn notes) before and after:
+**2. Delete and deduplicate.** Measured on 2026-12-05 and found not to be neutral on a 4B model (see "Package 2 measured"); what follows is the plan as it stood, and each item now needs the checks of package 3. Each item is checked by comparing the captured first-turn request (system and turn notes) before and after:
 - split `buildIntuneChatSystemPrompt` into a shared core and pack rules that only the deterministic path adds, rewriting the two live clauses (`tenantTotal`, `pageLimitReached`) with the keys the tools return;
 - state the answer style once; drop the provider line and the tool-visibility sentence;
 - move `next` into `kindProtocol`, keep it in `DOCS_TOOL_PROTOCOL`, drop it in voice;
@@ -184,9 +184,49 @@ Branch `chat/prompt-defects`, from `d4afade5`, 2026-12-05. It holds the defects 
 | A1 observation trimming | Done | `trimObservation` shrinks lists and long text before it drops any key, keeps every field of a kept row, and names each cut list with how many entries are shown (`listsCut`). The repeat guard is unchanged: with the rows kept, the first result is usable. |
 | A3, A4, A5, A10, A11, A15 | Waiting | In `agentic-loop.ts`, `tools.ts`, `reply-schema.ts` or the voice path. Another session has uncommitted edits in `runAgenticChat`, the term links and parts of `tools.ts`; fixes here stay in the regions it has not touched. A10, A11 and A15 are assigned to the second reviewer, whose quota ran out on 2026-12-05 until 16:15. |
 
-Package 2 and package 3 have not started: package 2 is mostly in the same waiting files, and package 3 needs the checks described above.
+Package 2 was written and measured, and none of it was kept; see "Package 2 measured" below. Package 3 has not started.
 
 Checks run on the branch: 2,054 desktop main-process tests (one failure, `retrieval/local-redirect.test.ts`, which fails the same way on `d4afade5`), 646 runtime tests, 1,060 renderer tests, the three TypeScript projects, and the script tests (one failure, `release-workflows.test.mjs`, also present on `d4afade5`). No live model was used.
+
+## Package 2 measured: removing unread text is not neutral
+
+Measured on 2026-12-05 with Qwen3.5-4B (llama.cpp, Q4_K_M) on this branch. The package 2 deletions were written, captured and run before any was kept. None was kept.
+
+**Tenant questions.** `run-chat-cache-eval.ts --split all` passed 101 of 101 on the unchanged prompt and 100 of 101 with five deletions applied (tenant system prompt 14,099 to 13,036 characters). The one failure, "How many sign-ins were there for each client app?", grouped by `appDisplayName` in place of `clientAppUsed`. Repeating that one question:
+
+| Prompt | Wrong grouping field |
+|---|---:|
+| Unchanged | 1 of 30, 3 of 40 |
+| All five deletions | 14 of 30 |
+| All five restored again | 1 of 20 |
+| Only the `next` follow-up lines removed | 14 of 20 |
+| Only "Every tool call is visible to the admin…" removed | 7 of 20 |
+| Only the answer-pack sentences replaced by the two live clauses | 3 of 20 |
+| Only the `Provider:` line removed | 3 of 20 |
+| Only the duplicate answer-style line removed | 1 of 20 |
+| Answer-pack sentences replaced and style line removed | 6 of 40 |
+
+The `next` lines are read by no code on a tenant question, and the visibility sentence by none at all. Removing either changes which field a 4B model groups by on an unrelated question. A single eval pass does not show this reliably: replies vary from run to run at temperature 0.1, and the full run differed in one case of 101.
+
+**Documentation questions.** No eval covered them, so `run-chat-docs-check.ts` was added. With the cache rules and answer-pack rules left out of a docs request (6,585 to 3,575 characters), over 30 runs of six questions:
+
+| | Unchanged | Shortened |
+|---|---:|---:|
+| Answered | 30 of 30 | 30 of 30 |
+| Looked a Graph path up with `find_graph_endpoint` (two path questions) | 0 of 10, 3 of 10 | 10 of 10 |
+| Follow-ups on "report-only mode" and "retire and wipe" | 16 of 16 runs | 0 of 16 runs |
+| Model calls | 31 | 46 |
+
+The shortened prompt looked paths up and named the right one where the unchanged prompt answered `/devices` and a path under `policies/{policyId}` from memory. It also answered in prose where the JSON protocol is asked for, which the parser accepts as the answer and which loses the follow-ups and the title. A docs request has no reply schema, so nothing but the prompt holds the protocol. The change trades one behaviour for another, so it was not kept either.
+
+**Consequences for the proposal.**
+
+- Package 2 as written does not exist. Every change to prompt text, including a deletion of text no code reads, belongs behind the checks of package 3.
+- One run per question is not a check. A change is compared on repeated runs of the affected questions, and the full suite is run more than once.
+- The docs path needs a reply schema before its prompt is shortened. With the protocol enforced by the grammar, the shorter prompt's better tool use may come without the loss of follow-ups; that is the next thing to measure.
+- "How many sign-ins for each client app" depends on wording nothing in the prompt intends. A term link from "client app" to `clientAppUsed` would make it robust; the term links are in the region another session is editing.
+
+What was kept from this step is not a deletion: the malformed-reply repair now shows only calls the turn can make (no cache call on a docs question, `count_cached` where a local reply schema offers only counts). It is sent only after a reply that was not valid JSON.
 
 ## Not traced
 

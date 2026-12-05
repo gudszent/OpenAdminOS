@@ -162,6 +162,9 @@ export const AGENTIC_TOOL_PROTOCOL = [
   "Tenant rows are not supplied in this prompt and documentation is not tenant evidence. Call a tool before answering any question about tenant state.",
   "When you have enough evidence, return:",
   '```json\n{"final":true,"answer":"...","next":["..."]}\n```',
+  // The host drops next after tenant data was read, and these two lines stay all the same: without them
+  // Qwen3.5-4B grouped "sign-ins for each client app" by the wrong field in 14 of 20 runs, against 1 of 20
+  // with them (2026-12-05). Text no code reads still steers a small model; change it only behind repeated evals.
   "next is optional: up to two short read-only questions the admin could ask next, each under 120 characters.",
   FOLLOW_UP_SCOPE,
 ].join("\n");
@@ -1390,9 +1393,6 @@ export function numberedMcpResults(results: readonly McpResultItem[], cites: rea
   return [...groups.values()].map((group) => [group.head, ...group.excerpts].join("\n")).join("\n\n");
 }
 
-/** A tool call that reads tenant evidence: the first planned resource, or the cache inventory to choose one from. */
-function evidenceExample(resource: GraphCacheResourceKind | undefined): string {
-  return resource
 /**
  * A cache read as this turn's reply can make it: the first planned resource,
  * and a count where a local model's reply schema offers only counts.
@@ -1403,6 +1403,9 @@ function cacheReadExample(input: RunAgenticChatInput): string {
   return `\`\`\`json\n${JSON.stringify(countOnly ? { tool: "count_cached", params: { resource } } : { tool: "query_cache", params: { resource, limit: 25 } })}\n\`\`\``;
 }
 
+/** A tool call that reads tenant evidence: the first planned resource, or the cache inventory to choose one from. */
+function evidenceExample(resource: GraphCacheResourceKind | undefined): string {
+  return resource
     ? `\`\`\`json\n${JSON.stringify({ tool: "query_cache", params: { resource, limit: 25 } })}\n\`\`\``
     : '```json\n{"tool":"list_cached_resources","params":{}}\n```\nThen query the resource that answers the question with query_cache, or read it with graph_get.';
 }
