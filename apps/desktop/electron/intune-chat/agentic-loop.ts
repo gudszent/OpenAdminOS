@@ -1038,7 +1038,9 @@ export async function runAgenticChat(
         ? undefined
         : read.resolvedNames?.length
           ? "the filter put a display name into a user principal name field. resolvedNames in that result lists the matching users' principal names: filter with them."
-          : read.cachedValues?.length ? "no cached row holds a value given in that filter. cachedValues in that result lists the values the field holds." : undefined;
+          : read.cachedValues?.length ? "no cached row holds a value given in that filter. cachedValues in that result lists the values the field holds."
+            // A zero whose result already counted the corrected filter (text that is only part of the values) is not the answer either.
+            : correctedCount !== undefined ? "the filter as written matched no row. The note in that result gives the count for the corrected filter." : undefined;
     }
     // Cache reads and endpoint lookups are deterministic until a refresh; live reads and MCP calls may page or change.
     if (action.tool === "refresh_resource") { answeredCalls.clear(); answeredPages.clear(); rejectedCalls.clear(); }
@@ -1121,7 +1123,18 @@ function modelFacingResult(result: unknown): unknown {
  * naming the filter at the end of the prompt, only for terms the question
  * contains, is where a model reads it. Static text: no tenant values.
  */
-const TERM_LINKS: ReadonlyArray<{ term: RegExp; filter: string; resource: GraphCacheResourceKind; fields: readonly string[]; grouped?: boolean }> = [
+const TERM_LINKS: ReadonlyArray<{ term: RegExp; filter: string; resource: GraphCacheResourceKind; fields: readonly string[]; grouped?: boolean; sorted?: boolean }> = [
+  // Entra ID and Defender words (2026-12-05): the 4B looked for a Graph endpoint for "hybrid joined" and "managed
+  // identities", counted only inProgress alerts as unresolved, and grouped Secure Score actions by rank.
+  { term: /\bhybrid[- ]joined\b/i, filter: 'hybrid joined: entraDevices where {"trustType":"ServerAd"}', resource: "entraDevices", fields: ["trustType"] },
+  { term: /\bjoin types?\b|\bjoined how\b/i, filter: "join type: entraDevices field trustType", resource: "entraDevices", fields: [] },
+  { term: /\bmanaged identit(y|ies)\b/i, filter: 'managed identity: servicePrincipals where {"servicePrincipalType":"ManagedIdentity"}', resource: "servicePrincipals", fields: ["servicePrincipalType"] },
+  { term: /\bconditional access polic(y|ies)\b[^.?]*\b(enabled|disabled|turned on|turned off|active|inactive)\b|\b(enabled|disabled|active|inactive)\b[^.?]*\bconditional access polic(y|ies)\b/i, filter: 'Conditional Access policy state: conditionalAccessPolicies where {"state":"enabled"} or {"state":"disabled"}', resource: "conditionalAccessPolicies", fields: ["state"] },
+  { term: /\breport[- ]only\b/i, filter: 'report-only: conditionalAccessPolicies where {"state":"enabledForReportingButNotEnforced"}', resource: "conditionalAccessPolicies", fields: ["state"] },
+  { term: /\b(unresolved|open|not resolved|not closed)\b[^.?]*\balerts?\b|\balerts?\b[^.?]*\b(unresolved|open|not resolved|not closed)\b/i, filter: 'unresolved alert: securityAlerts where {"status":{"neq":"resolved"}}', resource: "securityAlerts", fields: ["status"] },
+  { term: /\b(unresolved|open|not resolved|not closed)\b[^.?]*\bincidents?\b|\bincidents?\b[^.?]*\b(unresolved|open|not resolved|not closed)\b/i, filter: 'open incident: securityIncidents where {"status":"active"}', resource: "securityIncidents", fields: ["status"] },
+  { term: /\b(current|latest|today'?s|our)\b[^.?]*\bsecure score\b|\bsecure score\b[^.?]*\b(now|today|currently)\b/i, filter: 'current Secure Score: query_cache secureScores with sort {"field":"createdDateTime","direction":"desc"} and limit 1; state currentScore of maxScore', resource: "secureScores", fields: [] },
+  { term: /\bsecure score\b[^.?]*\b(most|biggest|largest|highest|best)\b|\b(most|biggest|largest|highest|best)\b[^.?]*\bsecure score\b/i, filter: 'Secure Score action worth the most: query_cache secureScoreControlProfiles with sort {"field":"maxScore","direction":"desc"}', resource: "secureScoreControlProfiles", fields: [], sorted: true },
   // On the real tenant the 4B listed "guests not signed in for 90 days" without the guest filter, and split
   // "which application had the most sign-ins" by the resource the app called.
   { term: /\bguests?\b/i, filter: 'guest: users where {"userType":"Guest"}', resource: "users", fields: ["userType"] },
@@ -1198,8 +1211,10 @@ export function questionShape(question: string, dateFields: readonly string[] = 
   const asksCount = /^\s*(how many|count|what is the (number|count) of|what's the (number|count) of)\b/i.test(question);
   const asksRows = /^\s*(which|who|list)\b/i.test(question);
   // The largest group or a split is one grouped count ("most recent" is a sort, not a group).
-  const grouped = (/\b(most|least|fewest|per|break ?down|broken down|each)\b/i.test(question) && !/\b(most|least) recent/i.test(question))
-    || TERM_LINKS.some(link => link.grouped && link.term.test(question));
+  // A term whose answer is the top of a sort (the action with the highest score) is not a grouped count.
+  const sorted = TERM_LINKS.some(link => link.sorted && link.term.test(question));
+  const grouped = !sorted && ((/\b(most|least|fewest|per|break ?down|broken down|each)\b/i.test(question) && !/\b(most|least) recent/i.test(question))
+    || TERM_LINKS.some(link => link.grouped && link.term.test(question)));
   return { countOnly: grouped || (asksCount && !/\b(which|who|list|name them)\b/i.test(question)), grouped, listRows: asksRows && !grouped, requiredFilters };
 }
 

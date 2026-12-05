@@ -415,7 +415,7 @@ describe("Intune Chat read-only tools", () => {
     const store = seededStore(dir, 12);
     try {
       const result = await executeIntuneChatTool(toolContext(store), "query_cache", { resource: "managedDevices", where: { deviceName: "WIN-0" } });
-      assert.match((result.result as { note: string }).note, /10 cached rows contain that text in deviceName; eq matches whole values only, so use contains\./);
+      assert.match((result.result as { note: string }).note, /No deviceName equals that text, but 10 cached rows contain it; eq matches whole values only\. With \{"contains":"[^"]+"\} instead, 10 cached rows match\./);
     } finally {
       store.close();
       await rm(dir, { recursive: true, force: true });

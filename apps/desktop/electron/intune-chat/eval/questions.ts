@@ -10,6 +10,8 @@ export interface EvalExpectation {
   numbers?: number[];
   /** Every text must appear in the answer (case-insensitive); "a|b" accepts either form. */
   texts?: string[];
+  /** The number is a value read from one row (a score), not a count: no lookup total has to equal it. */
+  valueRead?: boolean;
   /** No text may appear: names the answer must not include (precision for "which" questions). */
   absent?: string[];
 }
@@ -34,6 +36,11 @@ const byKey = (rows: Row[], key: (row: Row) => string) => {
   return out;
 };
 const top = (map: Map<string, number>) => [...map.entries()].sort((a, b) => b[1] - a[1])[0]!;
+/** The names of the matching rows are expected, and no other row's name may appear. */
+const named = (rows: Row[], test: (row: Row) => boolean, key = "displayName"): EvalExpectation => ({
+  texts: rows.filter(test).map(row => String(row[key])),
+  absent: rows.filter(row => !test(row)).map(row => String(row[key])),
+});
 
 export const EVAL_QUESTIONS: EvalQuestion[] = [
   // ---- dev ----
@@ -123,4 +130,52 @@ export const EVAL_QUESTIONS: EvalQuestion[] = [
   { id: "h28", split: "holdout", question: "Which device synced most recently?", expect: t => ({ texts: [String([...t.managedDevices].sort((a, b) => Date.parse(String(b.lastSyncDateTime)) - Date.parse(String(a.lastSyncDateTime)))[0]!.deviceName)] }) },
   { id: "h29", split: "holdout", question: "Count the sign-ins made from a browser.", expect: t => ({ numbers: [count(t.signIns, s => s.clientAppUsed === "Browser")] }) },
   { id: "h30", split: "holdout", question: "Which ownership type has the fewest devices?", expect: t => { const [owner, n] = [...byKey(t.managedDevices, d => String(d.managedDeviceOwnerType)).entries()].sort((x, y) => x[1] - y[1])[0]!; return { texts: [owner], numbers: [n] }; } },
+
+  // ---- Entra ID, Intune and Defender (2026-12-05) ----
+  // Odd numbers are dev, even numbers holdout. Expectations are computed from the fixture rows.
+  // Entra ID
+  { id: "e01", split: "dev", question: "How many devices are registered in Entra ID?", expect: t => ({ numbers: [t.entraDevices.length] }) },
+  { id: "e02", split: "holdout", question: "How many Entra devices are hybrid joined?", expect: t => ({ numbers: [count(t.entraDevices, d => d.trustType === "ServerAd")] }) },
+  { id: "e03", split: "dev", question: "Break down the Entra devices by join type.", expect: t => ({ numbers: [...byKey(t.entraDevices, d => String(d.trustType)).values()] }) },
+  { id: "e04", split: "holdout", question: "How many Entra devices have not signed in for 90 days?", expect: t => ({ numbers: [count(t.entraDevices, d => d.approximateLastSignInDateTime !== null && ago(t, d.approximateLastSignInDateTime) > 90 * DAY)] }) },
+  { id: "e05", split: "dev", question: "How many Conditional Access policies are enabled?", expect: t => ({ numbers: [count(t.conditionalAccessPolicies, p => p.state === "enabled")] }) },
+  { id: "e06", split: "holdout", question: "Which Conditional Access policies are in report-only mode?", expect: t => named(t.conditionalAccessPolicies, p => p.state === "enabledForReportingButNotEnforced") },
+  { id: "e07", split: "dev", question: "Which Conditional Access policies require MFA?", expect: t => named(t.conditionalAccessPolicies, p => ((p.grantControls as { builtInControls: string[] }).builtInControls).includes("mfa")) },
+  { id: "e08", split: "holdout", question: "How many app registrations do we have?", expect: t => ({ numbers: [t.applications.length] }) },
+  { id: "e09", split: "dev", question: "How many app registrations are multi-tenant?", expect: t => ({ numbers: [count(t.applications, a => a.signInAudience === "AzureADMultipleOrgs")] }) },
+  { id: "e10", split: "holdout", question: "How many service principals are disabled?", expect: t => ({ numbers: [count(t.servicePrincipals, sp => sp.accountEnabled === false)] }) },
+  { id: "e11", split: "dev", question: "How many managed identities are there?", expect: t => ({ numbers: [count(t.servicePrincipals, sp => sp.servicePrincipalType === "ManagedIdentity")] }) },
+  { id: "e12", split: "holdout", question: "How many directory audit events failed?", expect: t => ({ numbers: [count(t.directoryAudits, a => a.result === "failure")] }) },
+  { id: "e13", split: "dev", question: "Which audit category had the most events, and how many?", expect: t => { const [category, n] = top(byKey(t.directoryAudits, a => String(a.category))); return { texts: [`${category}|${category.replace(/([a-z])([A-Z])/g, "$1 $2")}`], numbers: [n] }; } },
+  { id: "e14", split: "holdout", question: "How many users were deleted according to the directory audit log?", expect: t => ({ numbers: [count(t.directoryAudits, a => a.activityDisplayName === "Delete user")] }) },
+  { id: "e15", split: "dev", question: "Which directory roles are active in the tenant?", expect: t => ({ texts: t.directoryRoles.map(r => String(r.displayName)) }) },
+  { id: "e16", split: "holdout", question: "How many Entra devices are disabled?", expect: t => ({ numbers: [count(t.entraDevices, d => d.accountEnabled === false)] }) },
+  // Intune
+  { id: "i01", split: "dev", question: "How many compliance policies do we have?", expect: t => ({ numbers: [t.deviceCompliancePolicies.length] }) },
+  { id: "i02", split: "holdout", question: "How many compliance policies are for iOS?", expect: t => ({ numbers: [count(t.deviceCompliancePolicies, p => String(p["@odata.type"]).includes("iosCompliancePolicy"))] }) },
+  { id: "i03", split: "dev", question: "How many settings catalog policies are assigned?", expect: t => ({ numbers: [count(t.configurationPolicies, p => p.isAssigned === true)] }) },
+  { id: "i04", split: "holdout", question: "Which configuration policies are not assigned?", expect: t => named(t.configurationPolicies, p => p.isAssigned === false, "name") },
+  { id: "i05", split: "dev", question: "How many configuration policies target macOS?", expect: t => ({ numbers: [count(t.configurationPolicies, p => p.platforms === "macOS")] }) },
+  { id: "i06", split: "holdout", question: "Which configuration policy has the most settings?", expect: t => { const best = [...t.configurationPolicies].sort((a, b) => Number(b.settingCount) - Number(a.settingCount))[0]!; return { texts: [String(best.name)], numbers: [Number(best.settingCount)] }; } },
+  { id: "i07", split: "dev", question: "How many detected apps are published by Microsoft?", expect: t => ({ numbers: [count(t.detectedApps, a => String(a.publisher).includes("Microsoft"))] }) },
+  { id: "i08", split: "holdout", question: "Which detected app is installed on the most devices?", expect: t => { const best = [...t.detectedApps].sort((a, b) => Number(b.deviceCount) - Number(a.deviceCount))[0]!; return { texts: [String(best.displayName)], numbers: [Number(best.deviceCount)] }; } },
+  { id: "i09", split: "dev", question: "How many detected apps are installed on more than 10 devices?", expect: t => ({ numbers: [count(t.detectedApps, a => Number(a.deviceCount) > 10)] }) },
+  { id: "i10", split: "holdout", question: "How many configuration policies were modified in the last 30 days?", expect: t => ({ numbers: [count(t.configurationPolicies, p => ago(t, p.lastModifiedDateTime) <= 30 * DAY)] }) },
+  { id: "i11", split: "dev", question: "Break down the settings catalog policies by platform.", expect: t => ({ numbers: [...byKey(t.configurationPolicies, p => String(p.platforms)).values()] }) },
+  { id: "i12", split: "holdout", question: "How many Windows compliance policies are there?", expect: t => ({ numbers: [count(t.deviceCompliancePolicies, p => String(p["@odata.type"]).includes("windows10CompliancePolicy"))] }) },
+  // Defender
+  { id: "s01", split: "dev", question: "How many security alerts are still unresolved?", expect: t => ({ numbers: [count(t.securityAlerts, a => a.status !== "resolved")] }) },
+  { id: "s02", split: "holdout", question: "How many high severity alerts do we have?", expect: t => ({ numbers: [count(t.securityAlerts, a => a.severity === "high")] }) },
+  { id: "s03", split: "dev", question: "Break down the security alerts by severity.", expect: t => ({ numbers: [...byKey(t.securityAlerts, a => String(a.severity)).values()] }) },
+  { id: "s04", split: "holdout", question: "Which Defender service raised the most alerts?", expect: t => { const [, n] = top(byKey(t.securityAlerts, a => String(a.serviceSource))); return { texts: ["Defender for Endpoint|DefenderForEndpoint"], numbers: [n] }; } },
+  { id: "s05", split: "dev", question: "How many alerts came from Defender for Office 365?", expect: t => ({ numbers: [count(t.securityAlerts, a => a.serviceSource === "microsoftDefenderForOffice365")] }) },
+  { id: "s06", split: "holdout", question: "Which high severity incidents are still open?", expect: t => named(t.securityIncidents, i => i.severity === "high" && i.status === "active") },
+  { id: "s07", split: "dev", question: "How many security incidents are active?", expect: t => ({ numbers: [count(t.securityIncidents, i => i.status === "active")] }) },
+  { id: "s08", split: "holdout", question: "How many incidents were classified as true positive?", expect: t => ({ numbers: [count(t.securityIncidents, i => i.classification === "truePositive")] }) },
+  { id: "s09", split: "dev", question: "What is our current Secure Score?", expect: t => { const latest = [...t.secureScores].sort((a, b) => Date.parse(String(b.createdDateTime)) - Date.parse(String(a.createdDateTime)))[0]!; return { numbers: [Number(latest.currentScore)], valueRead: true }; } },
+  { id: "s10", split: "holdout", question: "How many Secure Score improvement actions are in the Identity category?", expect: t => ({ numbers: [count(t.secureScoreControlProfiles, c => c.controlCategory === "Identity")] }) },
+  { id: "s11", split: "dev", question: "Which Secure Score action would raise the score most?", expect: t => { const best = [...t.secureScoreControlProfiles].sort((a, b) => Number(b.maxScore) - Number(a.maxScore))[0]!; return { texts: [String(best.title)] }; } },
+  { id: "s12", split: "holdout", question: "How many security alerts were raised in the last 7 days?", expect: t => ({ numbers: [count(t.securityAlerts, a => ago(t, a.createdDateTime) <= 7 * DAY)] }) },
+  { id: "s13", split: "dev", question: "How many medium severity alerts are still new?", expect: t => ({ numbers: [count(t.securityAlerts, a => a.severity === "medium" && a.status === "new")] }) },
+  { id: "s14", split: "holdout", question: "Break down the security incidents by status.", expect: t => ({ numbers: [...byKey(t.securityIncidents, i => String(i.status)).values()] }) },
 ];

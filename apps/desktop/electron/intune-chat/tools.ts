@@ -1511,6 +1511,7 @@ function queryCache(ctx: IntuneChatToolContext, params: unknown): unknown {
     })(),
     // An unfiltered read that pages through more rows than it returns gets an overview of the main dimensions.
     ...(result.totalCount > 0 ? valueCountsFor(ctx, resource, filters, selectedFields, !filters?.length && !selectedFields?.length && result.hasMore) : {}),
+    ...numericExtremes(ctx, resource, filters, result.totalCount),
     rows: result.rows.map((entry) => ({
       refreshedAt: entry.refreshedAt,
       row: compactValue(selectedFields && entry.row && typeof entry.row === 'object' ? Object.fromEntries(selectedFields.filter(field => Object.hasOwn(entry.row as object, field)).map(field => [field, (entry.row as Record<string, unknown>)[field]])) : entry.row),
@@ -1657,7 +1658,10 @@ function missedValueHint(ctx: IntuneChatToolContext, resource: GraphCacheResourc
       if (wanted.length !== 1) continue;
       const partial = count([{ field: filter.field, op: 'contains', value: wanted[0]! }]);
       if (partial > 0) {
-        hints.push(`${partial} cached ${partial === 1 ? 'row contains' : 'rows contain'} that text in ${filter.field}; eq matches whole values only, so use contains.`);
+        // "Microsoft" asked of a publisher that reads "Microsoft Corporation": the same query with contains, counted here.
+        const contained = count((filters ?? []).map(entry => (entry === filter ? { ...entry, op: 'contains' as const, value: wanted[0]! } : entry)));
+        correctedCount = contained;
+        hints.push(`No ${filter.field} equals that text, but ${partial} cached ${partial === 1 ? 'row contains' : 'rows contain'} it; eq matches whole values only. With {"contains":${JSON.stringify(wanted[0])}} instead, ${contained} cached ${contained === 1 ? 'row matches' : 'rows match'}.`);
         continue;
       }
       // A guessed identifier (anna.kovacs@contoso.com) for a person or
@@ -1833,6 +1837,7 @@ function countCached(ctx: IntuneChatToolContext, params: unknown): unknown {
     ...(valueHint?.correctedCount !== undefined ? { correctedCount: valueHint.correctedCount } : {}),
     ...(missingValues.length ? { missingValues } : {}),
     ...(!groupBy.length && counted.total > 0 ? valueCountsFor(ctx, resource, filters, undefined) : {}),
+    ...numericExtremes(ctx, resource, filters, counted.total),
     note: note ?? [valueHint?.text, missingValuesNote(missingValues), "Counts cover every cached row of this resource. State these numbers; do not count rows yourself. If they answer the admin's question, return the final answer now."].filter(Boolean).join(" "),
     ...(listed ? { returnedRows: listed.length, rows: listed } : { returnedRows: 0 }),
   };
@@ -1907,6 +1912,49 @@ function valueCountsFor(ctx: IntuneChatToolContext, resource: GraphCacheResource
   } catch {
     // Said, not dropped: the model then counts with count_cached instead of guessing from rows.
     return { valueCountsNote: `Per-value counts for ${fields.join(", ")} could not be computed for this read. Use count_cached with groupBy for them; never count listed rows yourself.` };
+  }
+}
+
+const EXTREME_FIELDS = 3;
+const ROW_LABEL_KEYS = ["displayName", "name", "title", "deviceName", "userPrincipalName", "id"];
+
+/**
+ * The rows with the highest and the lowest value of each numeric measure
+ * (deviceCount, settingCount, maxScore), over every matching row. "Which
+ * detected app is on the most devices" was answered from a grouped list of
+ * rows read by eye, and a real tenant has more rows than a result lists.
+ * Fields with at least three distinct numbers qualify, never codes or ids.
+ */
+function numericExtremes(ctx: IntuneChatToolContext, resource: GraphCacheResourceKind, filters: readonly GraphCacheQueryPredicate[] | undefined, total: number): { extremes?: Record<string, unknown>; extremesNote?: string } {
+  if (total < 2) return {};
+  const measures = (ctx.store.graphCacheSchema(ctx.tenantId, resource)?.fields ?? [])
+    .filter(field => field.types.length === 1 && field.types[0] === "number" && field.filled > 0 && (field.values === undefined || field.values.length >= 3)
+      && !/(code|id|version)$/i.test(field.path) && !(filters ?? []).some(filter => filter.field === field.path && filter.op === "eq"))
+    .slice(0, EXTREME_FIELDS);
+  if (!measures.length) return {};
+  const label = (row: unknown) => {
+    const record = (row ?? {}) as Record<string, unknown>;
+    const key = ROW_LABEL_KEYS.find(name => typeof record[name] === "string" && record[name]);
+    return key ? String(record[key]) : "";
+  };
+  try {
+    const extremes = Object.fromEntries(measures.flatMap(field => {
+      const end = (direction: "asc" | "desc") => {
+        const rows = ctx.store.queryGraphCache({ tenantId: ctx.tenantId, resource, filters: [...(filters ?? []), { field: field.path, op: "neq", value: null }], sort: { field: field.path, direction }, limit: 3 }).rows.map(entry => entry.row as Record<string, unknown>);
+        const value = field.path.split(".").reduce<unknown>((current, key) => (current && typeof current === "object" ? (current as Record<string, unknown>)[key] : undefined), rows[0]);
+        if (typeof value !== "number") return undefined;
+        const tied = rows.filter(row => field.path.split(".").reduce<unknown>((current, key) => (current && typeof current === "object" ? (current as Record<string, unknown>)[key] : undefined), row) === value);
+        return { value, rows: tied.map(label).filter(Boolean) };
+      };
+      const highest = end("desc");
+      const lowest = end("asc");
+      return highest && lowest && highest.value !== lowest.value ? [[field.path, { highest, lowest }]] : [];
+    }));
+    return Object.keys(extremes).length
+      ? { extremes, extremesNote: "extremes names the rows with the highest and the lowest value of each numeric field over all matching rows. Use it for the most, the fewest, the largest or the smallest; never pick them from listed rows." }
+      : {};
+  } catch {
+    return {};
   }
 }
 

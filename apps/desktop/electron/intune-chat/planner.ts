@@ -783,7 +783,10 @@ export function planChatContext(question: string): PlannedChatContext {
       "assignmentFilters",
     );
   }
-  if (matchesAny(lower, ["settings catalog", "baseline", "administrative template", "gpo", "group policy", "conflict", "not applicable", "error 65000", "firewall", "defender", "asr", "attack surface", "account protection", "security baseline", "security policies", "endpoint security", "wifi", "vpn", "certificate", "scep", "pkcs", "duplicated"])) {
+  if (matchesAny(lower, ["settings catalog", "baseline", "administrative template", "gpo", "group policy", "conflict", "not applicable", "error 65000", "firewall", "asr", "attack surface", "account protection", "security baseline", "security policies", "endpoint security", "wifi", "vpn", "certificate", "scep", "pkcs", "duplicated"])
+    // "Defender" next to alerts or incidents is the security service, not a Defender policy: the six policy
+    // resources would push the alert caches out of the schemas a local model is shown.
+    || (lower.includes("defender") && !/\b(alerts?|incidents?)\b/.test(lower))) {
     add(
       "deviceCompliancePolicies",
       "deviceConfigurations",
@@ -858,7 +861,7 @@ export function planChatContext(question: string): PlannedChatContext {
   if (matchesAny(lower, ["administrative unit", "admin unit", "scoped administration", "delegated administration"])) {
     add("administrativeUnits", "users", "groups");
   }
-  if (matchesAny(lower, ["app registration", "app secret", "client secret", "certificate expiry", "expiring certificate", "expiring secret", "service principal", "enterprise application", "app credential"])) {
+  if (matchesAny(lower, ["app registration", "app secret", "client secret", "certificate expiry", "expiring certificate", "expiring secret", "service principal", "enterprise application", "app credential", "managed identity", "managed identities"])) {
     add("applications", "servicePrincipals");
   }
   if (matchesAny(lower, ["domain", "domains", "federated", "federation", "dns", "verified domain"])) {

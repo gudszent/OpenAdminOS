@@ -120,10 +120,27 @@ export function filterableSchemaPaths(schema: CacheSchema): string[] {
  * password" on the locked-account code, although hints elsewhere in the
  * prompt said otherwise. The value line is where it looks.
  */
+const DEFENDER_SERVICES: Record<string, string> = {
+  microsoftDefenderForEndpoint: "Defender for Endpoint",
+  microsoftDefenderForOffice365: "Defender for Office 365",
+  microsoftDefenderForIdentity: "Defender for Identity",
+  microsoftDefenderForCloudApps: "Defender for Cloud Apps",
+  microsoftDefenderForCloud: "Defender for Cloud",
+};
+
 const VALUE_MEANINGS: Record<string, Record<string, string>> = {
   groupTypes: { Unified: "Microsoft 365 group", DynamicMembership: "dynamic membership" },
   "status.errorCode": { "0": "success", "50126": "invalid username or password", "50053": "account locked", "50074": "MFA required", "50076": "MFA required", "53003": "blocked by Conditional Access" },
   conditionalAccessStatus: { failure: "blocked by Conditional Access", notApplied: "no policy applied" },
+  // Entra ID
+  trustType: { AzureAd: "Microsoft Entra joined", ServerAd: "Microsoft Entra hybrid joined", Workplace: "Microsoft Entra registered" },
+  state: { enabledForReportingButNotEnforced: "report-only" },
+  signInAudience: { AzureADMyOrg: "single tenant", AzureADMultipleOrgs: "multi-tenant", AzureADandPersonalMicrosoftAccount: "multi-tenant and personal accounts" },
+  servicePrincipalType: { ManagedIdentity: "managed identity", Application: "enterprise application" },
+  // Defender
+  status: { new: "open, not triaged", inProgress: "open", active: "open" },
+  serviceSource: DEFENDER_SERVICES,
+  detectionSource: DEFENDER_SERVICES,
 };
 
 /**
@@ -134,6 +151,9 @@ const VALUE_MEANINGS: Record<string, Record<string, string>> = {
 const FIELD_MEANINGS: Record<string, string> = {
   "status.errorCode": "The sign-in result: 0 succeeded, any other code failed. Filter on it only when the admin asks about failed or successful sign-ins",
   conditionalAccessStatus: "The Conditional Access outcome, not the sign-in result",
+  trustType: "How the device is joined",
+  activityDisplayName: 'The operation in words, such as "Delete user"; filter it for one kind of change',
+  currentScore: "The Secure Score of that day; the newest row is the current score",
   // The path is not unique to sign-ins, so the wording holds wherever a resource is named next to an app.
   resourceDisplayName: "The API that was accessed, not the app signed in to",
 };

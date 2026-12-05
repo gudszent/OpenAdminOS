@@ -3,7 +3,7 @@
  * a synthetic Graph-shaped tenant and scores the final answers.
  *
  *   node --import tsx electron/intune-chat/eval/run-chat-cache-eval.ts \
- *     [--split dev|holdout|all] [--only d01,d02] [--endpoint http://localhost:1234] \
+ *     [--split dev|holdout|all] [--only d01,d02] [--prefix e,i,s] [--endpoint http://localhost:1234] \
  *     [--model OpenAdminOS/openadmin-8b:Q4_K_M] [--out results.json]
  *
  * Contributor tooling only. It needs a running OpenAI-compatible local
@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { DEFAULT_GRAPH_READ_SCOPE_NAMES, type RunLlmApi } from "@openadminos/agent-sdk";
 import { createLmStudioLlm } from "@openadminos/runtime";
 import { runAgenticChat } from "../agentic-loop.js";
-import { planChatContext } from "../planner.js";
+import { GRAPH_CACHE_RESOURCES, planChatContext } from "../planner.js";
 import { IntelligenceSqliteStore } from "../sqlite-store.js";
 import type { IntuneChatToolContext } from "../tools.js";
 import { buildEvalTenant } from "./fixtures.js";
@@ -27,6 +27,8 @@ const arg = (name: string, fallback?: string) => {
 };
 const split = arg("split", "dev")!;
 const only = arg("only")?.split(",");
+// Question id prefixes, for one domain: d and h (devices, users, groups, sign-ins), e (Entra ID), i (Intune), s (Defender).
+const prefixes = arg("prefix")?.split(",");
 const endpoint = arg("endpoint", "http://localhost:1234")!;
 const model = arg("model", "OpenAdminOS/openadmin-8b:Q4_K_M")!;
 const out = arg("out");
@@ -54,17 +56,16 @@ store.queryGraphCache = (input) => {
   return result;
 };
 const refreshedAt = new Date(tenant.now).toISOString();
-const seed = (resource: "managedDevices" | "users" | "groups" | "signIns", rows: Array<Record<string, unknown>>, scope: string) =>
-  store.replaceGraphResources({ tenantId: "tenant-eval", resource, label: resource, scopeSet: [scope], refreshedAt, rows });
-seed("managedDevices", tenant.managedDevices, "DeviceManagementManagedDevices.Read.All");
-seed("users", tenant.users, "User.Read.All");
-seed("groups", tenant.groups, "Group.Read.All");
-seed("signIns", tenant.signIns, "AuditLog.Read.All");
+// Every resource the synthetic tenant holds is seeded with the scopes its cache definition asks for.
+const seeded = GRAPH_CACHE_RESOURCES.filter(definition => Array.isArray((tenant as unknown as Record<string, unknown>)[definition.resource]));
+for (const definition of seeded) {
+  store.replaceGraphResources({ tenantId: "tenant-eval", resource: definition.resource, label: definition.label, scopeSet: [...definition.scopes], refreshedAt, rows: (tenant as unknown as Record<string, Array<Record<string, unknown>>>)[definition.resource]! });
+}
 
 const tools = {
   tenantId: "tenant-eval",
   store,
-  grantedScopes: new Set(DEFAULT_GRAPH_READ_SCOPE_NAMES),
+  grantedScopes: new Set([...DEFAULT_GRAPH_READ_SCOPE_NAMES, ...seeded.flatMap(definition => definition.scopes)]),
   graphForScopes: async () => ({
     async listManagedDevices() { return []; },
     async retireManagedDevice() { throw new Error("The eval never writes."); },
@@ -108,7 +109,7 @@ export function score(answer: string, expected: EvalExpectation): string[] {
   return misses;
 }
 
-const selected = EVAL_QUESTIONS.filter(q => (split === "all" || q.split === split) && (!only || only.includes(q.id)));
+const selected = EVAL_QUESTIONS.filter(q => (split === "all" || q.split === split) && (!only || only.includes(q.id)) && (!prefixes || prefixes.some(prefix => q.id.startsWith(prefix))));
 const results: Array<Record<string, unknown>> = [];
 let passed = 0;
 for (const item of selected) {
@@ -147,7 +148,7 @@ for (const item of selected) {
   const misses = ok ? score(answer, expected) : ["no answer"];
   // A single expected count must also come from a lookup: a right number
   // that no tool returned was not read from the data.
-  if (ok && expected.numbers?.length === 1 && !expected.texts?.length) {
+  if (ok && expected.numbers?.length === 1 && !expected.texts?.length && !expected.valueRead) {
     const value = expected.numbers[0]!;
     // A grouped count carries its numbers in the groups, not the summary.
     // A read that matched nothing returns zero ("no rows matched this filter").
