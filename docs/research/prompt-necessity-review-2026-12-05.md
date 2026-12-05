@@ -208,6 +208,17 @@ Measured on 2026-12-05 with Qwen3.5-4B (llama.cpp, Q4_K_M) on this branch. The p
 
 The `next` lines are read by no code on a tenant question, and the visibility sentence by none at all. Removing either changes which field a 4B model groups by on an unrelated question. A single eval pass does not show this reliably: replies vary from run to run at temperature 0.1, and the full run differed in one case of 101.
 
+**Control.** The review of this work pointed out that those runs had no meaning-free change to compare with, so they could not tell "this text steers the model" from "this question flips on any change nearby". Four versions were then run in rotation, 24 runs each:
+
+| Prompt | Wrong grouping field |
+|---|---:|
+| Unchanged | 1 of 24 |
+| The two `next` lines replaced by filler of the same length that states no rule | 1 of 24 |
+| The two `next` lines moved to the top of the protocol | 1 of 24 |
+| The two `next` lines removed | 18 of 24 |
+
+The content of the lines does not matter: filler in their place, or the same lines elsewhere, leaves the answer as it was. Removing them does. The question depends on the prompt's layout, which nothing in the prompt intends. So the lines are not needed for what they say, and they cannot simply be deleted either: the dependable order is to make the fragile question robust in code first (a term link from "client app" to `clientAppUsed`), then measure the deletions again.
+
 **Documentation questions.** No eval covered them, so `run-chat-docs-check.ts` was added. With the cache rules and answer-pack rules left out of a docs request (6,585 to 3,575 characters), over 30 runs of six questions:
 
 | | Unchanged | Shortened |
@@ -222,7 +233,8 @@ The shortened prompt looked paths up and named the right one where the unchanged
 **Consequences for the proposal.**
 
 - Package 2 as written does not exist. Every change to prompt text, including a deletion of text no code reads, belongs behind the checks of package 3.
-- One run per question is not a check. A change is compared on repeated runs of the affected questions, and the full suite is run more than once.
+- One run per question is not a check. A change is compared on repeated runs of the affected questions, run in rotation with the unchanged prompt and with a meaning-free change of the same size, and the full suite is run more than once. The full suite was not rerun for each deletion here, so a question a deletion would have fixed was never looked for.
+- "Keep all text" is not the conclusion. The text is kept for now because one question depends on the layout; once that question is robust, the deletions are worth measuring again.
 - The docs path needs a reply schema before its prompt is shortened. With the protocol enforced by the grammar, the shorter prompt's better tool use may come without the loss of follow-ups; that is the next thing to measure.
 - "How many sign-ins for each client app" depends on wording nothing in the prompt intends. A term link from "client app" to `clientAppUsed` would make it robust; the term links are in the region another session is editing.
 

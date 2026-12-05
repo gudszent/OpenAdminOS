@@ -162,9 +162,10 @@ export const AGENTIC_TOOL_PROTOCOL = [
   "Tenant rows are not supplied in this prompt and documentation is not tenant evidence. Call a tool before answering any question about tenant state.",
   "When you have enough evidence, return:",
   '```json\n{"final":true,"answer":"...","next":["..."]}\n```',
-  // The host drops next after tenant data was read, and these two lines stay all the same: without them
-  // Qwen3.5-4B grouped "sign-ins for each client app" by the wrong field in 14 of 20 runs, against 1 of 20
-  // with them (2026-12-05). Text no code reads still steers a small model; change it only behind repeated evals.
+  // The host drops next after tenant data was read, and these two lines stay all the same. With them removed
+  // Qwen3.5-4B grouped "sign-ins for each client app" by the wrong field in 18 of 24 runs, against 1 of 24
+  // with them. Filler of the same length in their place also gave 1 of 24, so it is the layout the model
+  // depends on, not what the lines say (2026-12-05). Change this text only behind repeated, interleaved runs.
   "next is optional: up to two short read-only questions the admin could ask next, each under 120 characters.",
   FOLLOW_UP_SCOPE,
 ].join("\n");
