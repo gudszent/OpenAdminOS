@@ -599,8 +599,8 @@ export async function runAgenticChat(
         role: "repair",
         content: [
           "That was not valid tool JSON. Reply with exactly one fenced JSON block and nothing else.",
-          "To read cached rows:",
-          '```json\n{"tool":"query_cache","params":{"resource":"managedDevices","limit":25}}\n```',
+          // Only calls this turn can make: a documentation question has no cache tool.
+          ...(questionKind === "docs" ? [] : ["To read cached rows:", cacheReadExample(input)]),
           "To find a Graph path when you do not know it:",
           '```json\n{"tool":"find_graph_endpoint","params":{"query":"conditional access named locations"}}\n```',
           "To finish:",
@@ -1393,6 +1393,16 @@ export function numberedMcpResults(results: readonly McpResultItem[], cites: rea
 /** A tool call that reads tenant evidence: the first planned resource, or the cache inventory to choose one from. */
 function evidenceExample(resource: GraphCacheResourceKind | undefined): string {
   return resource
+/**
+ * A cache read as this turn's reply can make it: the first planned resource,
+ * and a count where a local model's reply schema offers only counts.
+ */
+function cacheReadExample(input: RunAgenticChatInput): string {
+  const resource = input.plannedResources[0] ?? "managedDevices";
+  const countOnly = input.providerIsLocal && questionShape(input.adminQuestion ?? input.question).countOnly;
+  return `\`\`\`json\n${JSON.stringify(countOnly ? { tool: "count_cached", params: { resource } } : { tool: "query_cache", params: { resource, limit: 25 } })}\n\`\`\``;
+}
+
     ? `\`\`\`json\n${JSON.stringify({ tool: "query_cache", params: { resource, limit: 25 } })}\n\`\`\``
     : '```json\n{"tool":"list_cached_resources","params":{}}\n```\nThen query the resource that answers the question with query_cache, or read it with graph_get.';
 }
