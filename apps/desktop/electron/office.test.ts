@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { OfficePersonaInput, RunRecord } from "@openadminos/agent-sdk";
-import { officeModelPrompt, OfficeService, type OfficeHost } from "./office.js";
+import { OFFICE_HANDOFF_DIRECTIVE, OFFICE_REVIEW_DIRECTIVE, officeModelPrompt, OfficeService, type OfficeHost } from "./office.js";
 
 async function fixture() {
   const dir = await mkdtemp(join(tmpdir(), "office-test-"));
@@ -153,6 +153,9 @@ test("handoff budgets count UTF-8 bytes and preserve source references when omit
     await f.service.tick();
     assert.deepEqual(f.calls, ["one", "two"]);
     const context = f.context.runs[0].officeContext!;
+    // A run of the teammate's own work order has a directive and no subject.
+    assert.equal(context.directive, OFFICE_REVIEW_DIRECTIVE);
+    assert.equal(context.subject, undefined);
     assert.ok(Buffer.byteLength(JSON.stringify(context), "utf8") <= 36000);
     assert.equal(context.evidence[0].runId, source.id);
     assert.equal(context.evidence[0].result, undefined);
@@ -619,6 +622,10 @@ test("Chief planner accepts only assigned subsets and visibly falls back from in
     assert.deepEqual(m.skippedAgentSlugs, ["one"]);
     // The planner is asked about the handoff's question, and the model request carries it.
     assert.match(planned[0]!.context.question, /^Investigate /);
+    // An agent's prompt follows the fixed directive and fences the finding's title, so the two travel apart.
+    assert.equal(planned[0]!.context.directive, OFFICE_HANDOFF_DIRECTIVE);
+    assert.equal(planned[0]!.context.question, `Investigate ${planned[0]!.context.subject}. Explain the change and recommend the next step using the supplied evidence.`);
+    assert.ok(!OFFICE_HANDOFF_DIRECTIVE.includes(planned[0]!.context.subject!));
     const request = officeModelPrompt(planned[0]!.question, planned[0]!.context, true);
     assert.match(request, /^Planning task: Select only the assigned workflows that are relevant to the assignment/);
     assert.ok(request.includes(`"assignment":${JSON.stringify(planned[0]!.context.question)}`), request);

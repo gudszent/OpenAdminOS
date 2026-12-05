@@ -2,8 +2,9 @@ descriptor:
   id: team-evidence-review
   name: Team evidence review
   description: Investigates evidence handed to an Agent Team persona without collecting tenant data again.
-  version: 1.0.1
-  minAppVersion: 0.6.3
+  version: 1.1.0
+  # 0.8.2 adds task.directive and task.subject.
+  minAppVersion: 0.8.2
   author:
     name: OpenAdminOS
     handle: openadminos
@@ -27,7 +28,8 @@ skills:
       prompt: |
         Explain the finding, compare the supplied evidence, identify gaps and recommend a specific next step. Cite source run IDs. Do not infer policy causation from aggregate counts.
         Prefer original structured result fields such as totalDevices and counts over model-written summaries or reports. If a summary conflicts with those fields, identify the discrepancy and quote the structured source run. Do not add OS, ownership or enrollment totals to compliance totals; they describe the same population. Zero is a reported count, not missing evidence. Keep the review under 200 words and state when only an unverified model summary is available.
-        Task: {{ task.question | default("No task supplied. Ask the admin to run this through Agent Team.") }}
+        Task: {{ task.directive | default("No task supplied. Ask the admin to run this through Agent Team.") }}
+        Subject of the task: {{ task.subject | default("none named") }}
         Admin-approved standing instructions: {{ task.instructions | default("") }}
         Evidence: {{ task.evidenceJson | default("[]") }}
       temperature: 0.1

@@ -257,11 +257,12 @@ export function renderPromptTemplate(input: string, ctx: TemplateContext): strin
     const path = parseExpression(expr).path;
     const text = typeof value === "string" ? value : JSON.stringify(value) ?? "";
     if (value === undefined || value === null || typeof value === "number" || typeof value === "boolean") return text;
-    // Saved settings and admin-approved standing instructions stay trusted. Pipeline
-    // outputs, map bindings and task evidence can contain tenant-authored text.
+    // Saved settings, admin-approved standing instructions and the host's own task
+    // directive stay trusted. Pipeline outputs, map bindings, the task's subject and
+    // its evidence can contain tenant-authored text.
     const root = path.split(".")[0]!;
     if (ctx[PROMPT_INSTRUCTION_ROOTS]?.[root] === ctx[root] &&
-      /^(?:settings\.|descriptor\.|ctx\.|task\.instructions$)/.test(path)) return text;
+      /^(?:settings\.|descriptor\.|ctx\.|task\.(?:instructions|directive)$)/.test(path)) return text;
     return fenceTenantData(text, `template:${path}`);
   });
 }

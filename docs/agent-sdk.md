@@ -281,6 +281,15 @@ The template context includes `settings.<id>`, prior step outputs as
 `<step_id>.output`, `item`/`items`/`index` during write action rendering, and
 the variable named by `map.settings.as` during map iterations.
 
+An agent that Agent Team runs reads its assignment from `task`. `task.directive`
+is what the teammate is asked to do: fixed host text, so a prompt gets it as an
+instruction. `task.subject` is what that is about, such as a finding's title; it
+can come from tenant data, so a prompt gets it fenced. `task.instructions` holds
+the admin-approved standing instructions and `task.evidenceJson` the handed-over
+evidence. `task.question` is the directive and the subject in one sentence and
+is fenced as a whole; it remains for agents written before 0.8.2, which is the
+`minAppVersion` an agent needs to use `task.directive` and `task.subject`.
+
 ## Settings And Triggers
 
 Settings are shown at install/configuration time and merged into

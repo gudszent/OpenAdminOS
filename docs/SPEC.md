@@ -4844,6 +4844,8 @@ Hosted or write Team retries return to the owning Team assignment for review.
 Ordinary failed starts display their actionable error. Team evidence cannot be
 retargeted through the generic current-tenant retry button.
 
+(2026-12-05) A registry agent that reads a log asks Graph for a time window: the `hoursAgo` template filter turns a number of hours into a Graph datetime, and `sign-in-failure-explainer` uses it with a `windowHours` setting. An Agent Team run gives its agent the task in two parts: `task.directive`, fixed host text the prompt follows, and `task.subject`, the finding's title, which stays fenced. Agents that use either need `minAppVersion: 0.8.2`.
+
 Report templates may use `boundedJson(maxChars)` on an array to supply whole records
 within an explicit character budget. Its JSON envelope identifies total, included
 and omitted records and partial coverage. Oversized records are omitted explicitly,

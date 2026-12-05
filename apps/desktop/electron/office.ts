@@ -72,6 +72,11 @@ const active = (run: RunRecord) =>
 /** Host-owned persistence and bounded coordination. No model or tenant credentials
  * enter the Office renderer; every task uses the existing run service. */
 
+/** What a teammate is asked to do with a handed-off finding. Fixed text: prompts follow it unfenced. */
+export const OFFICE_HANDOFF_DIRECTIVE = "Investigate the finding named as the subject. Explain the change and recommend the next step using the supplied evidence.";
+/** What a teammate is asked to do on a run of its own work order. */
+export const OFFICE_REVIEW_DIRECTIVE = "Review the supplied evidence under the saved standing instructions.";
+
 /**
  * The request of one teammate model call. A planning call also carries the
  * handoff's question as the assignment: the planner chooses workflows for it.
@@ -905,6 +910,11 @@ export class OfficeService {
       question:
         handoff?.question ??
         "Review the supplied evidence under the saved standing instructions.",
+      // The directive is fixed text and the subject is the finding's title, so an agent's
+      // prompt can follow the first and fence the second. A handoff saved before the
+      // subject existed falls back to its whole question as the subject.
+      directive: handoff ? OFFICE_HANDOFF_DIRECTIVE : OFFICE_REVIEW_DIRECTIVE,
+      ...(handoff ? { subject: handoff.subject ?? handoff.question } : {}),
       assessmentKey: createHash("sha256")
         .update(
           JSON.stringify([
@@ -1028,6 +1038,7 @@ export class OfficeService {
         revision: f.revision,
         sourceRunIds: f.runIds.slice(0, 2),
         question: `Investigate ${f.title}. Explain the change and recommend the next step using the supplied evidence.`,
+        subject: f.title,
         reason: `${watch.event} finding from ${this.persona(f.personaId).name}, revision ${f.revision}.`,
         createdAt: new Date(this.now()).toISOString(),
       };

@@ -60,7 +60,9 @@ for (const slug of ["team-evidence-review", "team-script-draft"])
     run.tenantId = "tenant-a";
     run.officeContext = {
       tenantId: "tenant-a",
-      question: "Explain the change.",
+      question: "Investigate Compliance drift. Explain the change.",
+      directive: "Investigate the finding named as the subject.",
+      subject: "Compliance drift",
       instructions: "Cite the source.",
       evidence: [
         {
@@ -85,6 +87,9 @@ for (const slug of ["team-evidence-review", "team-script-draft"])
     assert.match(prompt, /source-1/);
     assert.match(prompt, /noncompliant/);
     assert.match(prompt, /Cite the source/);
+    // The host's directive is an instruction; the subject names tenant data and is fenced.
+    assert.match(prompt, /Task: Investigate the finding named as the subject\.\n/);
+    assert.match(prompt, /Subject of the task: <tenant_data source="template:task\.subject" nonce="[a-f0-9]+">\nCompliance drift\n<\/tenant_data/);
   });
 
 for (const slug of ['compliance-overview', 'tenant-health-report'])

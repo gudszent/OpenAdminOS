@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "revision": 19,
+  "revision": 20,
   "agents": [
     {
       "id": "compliance-overview",
@@ -375,7 +375,7 @@
       "slug": "team-evidence-review",
       "name": "Team evidence review",
       "description": "Investigates evidence handed to an Agent Team persona without collecting tenant data again.",
-      "version": "1.0.1",
+      "version": "1.1.0",
       "mode": "read",
       "category": "compliance",
       "tier": "agent",
@@ -387,16 +387,16 @@
       },
       "scopes": [],
       "services": [],
-      "minAppVersion": "0.6.3",
+      "minAppVersion": "0.8.2",
       "manifestUrl": "https://raw.githubusercontent.com/OpenAdminOS/OpenAdminOS/main/agents/team-evidence-review/manifest.yaml",
-      "manifestSha256": "1c96070c3aa72510c5081407ec2e8b0aba5609b8c3d02b9324d81ff26ea54078"
+      "manifestSha256": "b02ef95c6c542afb293bdcb1b14ca63ac25ea0ed7f76a3966683fd321503db94"
     },
     {
       "id": "team-script-draft",
       "slug": "team-script-draft",
       "name": "Team PowerShell draft",
       "description": "Prepares a PowerShell script for review from an Agent Team task and its supplied evidence.",
-      "version": "1.0.1",
+      "version": "1.1.0",
       "mode": "read",
       "category": "devices",
       "tier": "agent",
@@ -408,9 +408,9 @@
       },
       "scopes": [],
       "services": [],
-      "minAppVersion": "0.6.0",
+      "minAppVersion": "0.8.2",
       "manifestUrl": "https://raw.githubusercontent.com/OpenAdminOS/OpenAdminOS/main/agents/team-script-draft/manifest.yaml",
-      "manifestSha256": "f69de9ae482f4d187f8733dde1926cc6ed6c74506076c27891b60e80e6e6c92f"
+      "manifestSha256": "9875a46393aab814d48caaaa8083e407635a5769c11dfdc3295393499b50b438"
     },
     {
       "id": "tenant-change-audit",
