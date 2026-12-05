@@ -68,6 +68,18 @@ describe("reply schema", () => {
     assert.equal(envelope("count_cached", "signIns").properties.params.required.includes("groupBy"), false);
   });
 
+  it("closes the values of a Graph enumeration field to its members and anything else the cache holds", () => {
+    const alerts = buildCacheSchema([{ id: "1", severity: "low", status: "new", title: "Malware detected" }, { id: "2", severity: "critical", status: "resolved", title: "Phishing" }]);
+    const closed = buildReplySchema({ resources: [{ resource: "securityAlerts", schema: alerts }], otherResources: [], otherTools: [] }) as Schema;
+    const where = (closed.anyOf as Schema[]).find(entry => entry.properties.tool?.const === "count_cached")!.properties.params.properties.where.anyOf[0] as Schema;
+    // Every member, cached or not (an honest zero for "high"), plus a cached value the list does not know.
+    assert.deepEqual(where.properties.severity.anyOf[0].enum, ["informational", "low", "medium", "high", "critical"]);
+    assert.deepEqual(where.properties.severity.anyOf[2].properties.in.items.enum, ["informational", "low", "medium", "high", "critical"]);
+    // Text matching and open fields stay free.
+    assert.deepEqual(where.properties.severity.anyOf[2].properties.contains, { type: "string" });
+    assert.deepEqual(where.properties.title.anyOf[0], { type: "string" });
+  });
+
   it("requires kind and sources on every envelope only while the question is being classified", () => {
     for (const entry of reply.anyOf as Schema[]) assert.equal(entry.required.includes("kind"), false);
     const classifying = buildReplySchema({ resources: [{ resource: "signIns", schema }], otherResources: ["users"], otherTools: ["graph_get"], requireKind: true }) as Schema;
