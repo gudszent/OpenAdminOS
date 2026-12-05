@@ -6,6 +6,7 @@ import type {
   RunLlmApi,
 } from "@openadminos/agent-sdk";
 import { describeModelServerCheckFailure, modelServerHttpFailure } from "./model-server-check-failure.js";
+import { createInlineThinkFilter, ReasoningWithoutAnswerError } from "./llm-ollama.js";
 
 /**
  * A local model server that speaks the OpenAI chat completions API
@@ -112,9 +113,14 @@ interface ChatResponse {
   choices?: Array<{
     message?: {
       content?: string;
+      /** llama.cpp and LM Studio put a reasoning model's chain of thought here, apart from the answer. */
+      reasoning_content?: string;
+      reasoning?: string;
     };
     delta?: {
       content?: string;
+      reasoning_content?: string;
+      reasoning?: string;
     };
     finish_reason?: string | null;
   }>;
@@ -197,6 +203,33 @@ export function createOpenAiCompatibleLlm(
     return new Error(message);
   };
 
+  /**
+   * Posts a chat request with the reasoning control, and once more without it
+   * when the server refuses it or its chat template fails on it (HTTP 400 or
+   * 500 naming it).
+   */
+  const postChat = async (opts: LlmOptions, model: string, stream: boolean, signal: AbortSignal): Promise<Response> => {
+    const post = (reasoningControl: boolean) => fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(createChatRequestBody({ ...opts, model, stream, reasoningControl })),
+      signal,
+      redirect: modelServerRedirect(url),
+    });
+    const controlled = !refusesReasoningControl.has(url);
+    const response = await post(controlled);
+    if (!controlled || (response.status !== 400 && response.status !== 500)) return response;
+    const detail = await response.clone().text().catch(() => "");
+    if (!REASONING_FIELDS.test(detail)) return response;
+    refusesReasoningControl.add(url);
+    return post(false);
+  };
+
+  /** The failure for a reply that had reasoning and no answer. */
+  const reasoningOnly = (model: string, finishReason: string | null | undefined) => new ReasoningWithoutAnswerError(finishReason === "length"
+    ? `${name} stopped "${model}" at the token limit while it was still reasoning, so there is no answer. Turn off thinking for this model in its server settings, raise the token limit, or pick a model that answers without reasoning.`
+    : `${name} returned only reasoning from "${model}" and no answer. Turn off thinking for this model in its server settings, retry, or pick a model that answers without reasoning.`);
+
   return {
     available: true,
     defaultModel,
@@ -220,13 +253,7 @@ export function createOpenAiCompatibleLlm(
       try {
         await ensureListed(model, controller.signal, opts.signal);
         try {
-          response = await fetch(url, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify(createChatRequestBody({ ...opts, model, stream: false })),
-            signal: controller.signal,
-            redirect: modelServerRedirect(url),
-          });
+          response = await postChat(opts, model, false, controller.signal);
         } catch (error) {
           throw requestError(error, url, opts.signal);
         }
@@ -246,8 +273,12 @@ export function createOpenAiCompatibleLlm(
       if (payloadError) {
         throw (await contextOverflow(payloadError, model, opts)) ?? new Error(`${name} error: ${payloadError}`);
       }
-      const text = payload.choices?.[0]?.message?.content;
+      const choice = payload.choices?.[0];
+      // Reasoning written inline in think tags is not the answer either.
+      const filter = createInlineThinkFilter();
+      const text = (filter.push(choice?.message?.content ?? "") + filter.flush()).trim();
       if (!text) {
+        if (filter.reasoned || choice?.message?.reasoning_content || choice?.message?.reasoning) throw reasoningOnly(model, choice?.finish_reason);
         throw new Error(`${name} returned no content.`);
       }
       const tokenUsage = tokenUsageFrom(payload);
@@ -276,13 +307,7 @@ export function createOpenAiCompatibleLlm(
       try {
         await ensureListed(model, controller.signal, opts.signal);
         try {
-          response = await fetch(url, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify(createChatRequestBody({ ...opts, model, stream: true })),
-            signal: controller.signal,
-            redirect: modelServerRedirect(url),
-          });
+          response = await postChat(opts, model, true, controller.signal);
         } catch (error) {
           throw requestError(error, url, opts.signal);
         }
@@ -327,6 +352,16 @@ export function createOpenAiCompatibleLlm(
       const streamNamesModel = server.streamNamesModel ?? true;
       let actualModel = model;
       let finalTokenUsage: LlmTokenUsage | undefined;
+      const thinkFilter = createInlineThinkFilter();
+      let reasoned = false;
+      let finishReason: string | null | undefined;
+      // A stream that ends with reasoning and no answer fails with that cause, never as an empty answer.
+      const ended = () => {
+        const rest = thinkFilter.flush();
+        if (rest) accumulated += rest;
+        if (accumulated.trim() === "" && (reasoned || thinkFilter.reasoned)) throw reasoningOnly(actualModel, finishReason);
+        return rest;
+      };
 
       try {
         while (true) {
@@ -341,8 +376,9 @@ export function createOpenAiCompatibleLlm(
             if (!trimmed.startsWith("data:")) continue;
             const data = trimmed.slice("data:".length).trim();
             if (data === "[DONE]") {
+              const rest = ended();
               yield {
-                delta: "",
+                delta: rest,
                 accumulated,
                 done: true,
                 model: actualModel,
@@ -365,7 +401,10 @@ export function createOpenAiCompatibleLlm(
             }
             const tokenUsage = tokenUsageFrom(payload);
             if (tokenUsage) finalTokenUsage = tokenUsage;
-            const delta = payload.choices?.[0]?.delta?.content ?? "";
+            const streamed = payload.choices?.[0];
+            if (streamed?.finish_reason) finishReason = streamed.finish_reason;
+            if (streamed?.delta?.reasoning_content || streamed?.delta?.reasoning) reasoned = true;
+            const delta = thinkFilter.push(streamed?.delta?.content ?? "");
             if (delta.length === 0) continue;
             accumulated += delta;
             yield {
@@ -378,8 +417,9 @@ export function createOpenAiCompatibleLlm(
           }
         }
 
+        const rest = ended();
         yield {
-          delta: "",
+          delta: rest,
           accumulated,
           done: true,
           model: actualModel,
@@ -554,8 +594,22 @@ function allModelIds(data: OpenAiCompatibleModel[]): string[] {
     .filter((id): id is string => typeof id === "string" && id.length > 0);
 }
 
+/**
+ * How a request asks a reasoning model to answer without reasoning first,
+ * as Ollama requests do with `think: false`: `chat_template_kwargs` turns
+ * thinking off in the chat template of Qwen, DeepSeek and similar models on
+ * llama.cpp and vLLM. `reasoning_effort` is not sent with it: Qwen4's
+ * template refuses the pair ("Conflicting thinking settings"). A server
+ * ignores fields it does not know; one that refuses this one, or whose
+ * template fails on it, gets the request again without it, and requests to
+ * that endpoint leave it out from then on.
+ */
+const REASONING_OFF = { chat_template_kwargs: { enable_thinking: false } } as const;
+const REASONING_FIELDS = /chat_template_kwargs|enable_thinking|thinking/i;
+const refusesReasoningControl = new Set<string>();
+
 function createChatRequestBody(
-  opts: LlmOptions & { model: string; stream: boolean },
+  opts: LlmOptions & { model: string; stream: boolean; reasoningControl: boolean },
 ): Record<string, unknown> {
   const messages: { role: string; content: string }[] = [];
   if (opts.system) {
@@ -577,6 +631,7 @@ function createChatRequestBody(
   if (opts.responseSchema) {
     body.response_format = { type: "json_schema", json_schema: { name: "reply", strict: true, schema: opts.responseSchema } };
   }
+  if (opts.reasoningControl) Object.assign(body, REASONING_OFF);
   return body;
 }
 

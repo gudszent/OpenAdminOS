@@ -81,6 +81,70 @@ describe("createLmStudioLlm", () => {
     });
   });
 
+  it("asks a reasoning model to answer without reasoning first", async () => {
+    let capturedBody: Record<string, unknown> | undefined;
+    await withFetch(async (_input, init) => {
+      capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return jsonResponse({ model: "local-model-a", choices: [{ message: { content: "6" } }] });
+    }, async () => {
+      await createLmStudioLlm({ defaultModel: "local-model-a" }).complete({ prompt: "p" });
+      assert.deepEqual(capturedBody?.chat_template_kwargs, { enable_thinking: false });
+      // Not with reasoning_effort: Qwen4's template refuses the pair.
+      assert.equal(capturedBody?.reasoning_effort, undefined);
+    });
+  });
+
+  it("sends the request again without the reasoning fields when the server refuses them, and leaves them out after", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    await withFetch(async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      bodies.push(body);
+      if ("chat_template_kwargs" in body) return new Response(JSON.stringify({ error: { message: "Unrecognized request argument supplied: chat_template_kwargs" } }), { status: 400, headers: { "content-type": "application/json" } });
+      return jsonResponse({ model: "m", choices: [{ message: { content: "OK" } }] });
+    }, async () => {
+      const llm = createLmStudioLlm({ endpoint: "http://127.0.0.1:1299/v1", defaultModel: "m" });
+      assert.equal((await llm.complete({ prompt: "p" })).text, "OK");
+      assert.equal((await llm.complete({ prompt: "p" })).text, "OK");
+      assert.deepEqual(bodies.map(body => "chat_template_kwargs" in body), [true, false, false]);
+    });
+  });
+
+  it("sends the request again without the reasoning field when the chat template fails on it", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    await withFetch(async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      bodies.push(body);
+      if ("chat_template_kwargs" in body) return new Response(JSON.stringify({ error: { code: 500, message: "Jinja Exception: Conflicting thinking settings", type: "server_error" } }), { status: 500, headers: { "content-type": "application/json" } });
+      return jsonResponse({ model: "m", choices: [{ message: { content: "OK" } }] });
+    }, async () => {
+      assert.equal((await createLmStudioLlm({ endpoint: "http://127.0.0.1:1298/v1", defaultModel: "m" }).complete({ prompt: "p" })).text, "OK");
+      assert.deepEqual(bodies.map(body => "chat_template_kwargs" in body), [true, false]);
+    });
+  });
+
+  it("keeps reasoning out of the answer, and fails with its own cause when there is no answer", async () => {
+    const llm = createLmStudioLlm({ defaultModel: "local-model-a" });
+    await withFetch(async () => jsonResponse({ model: "local-model-a", choices: [{ message: { content: "<think>count the sides</think>6" } }] }), async () => {
+      assert.equal((await llm.complete({ prompt: "p" })).text, "6");
+    });
+    await withFetch(async () => jsonResponse({ model: "local-model-a", choices: [{ message: { content: "", reasoning_content: "still thinking" }, finish_reason: "length" }] }), async () => {
+      await assert.rejects(llm.complete({ prompt: "p" }), (error: Error) => error.name === "ReasoningWithoutAnswerError" && /at the token limit while it was still reasoning/.test(error.message));
+    });
+    await withFetch(async () => {
+      const encoder = new TextEncoder();
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"reasoning_content":"hmm"}}]}\n\n'));
+          controller.enqueue(encoder.encode('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'));
+          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+          controller.close();
+        },
+      }), { status: 200, headers: { "content-type": "text/event-stream" } });
+    }, async () => {
+      await assert.rejects(async () => { for await (const _chunk of llm.stream({ prompt: "p" })) { /* drain */ } }, (error: Error) => error.name === "ReasoningWithoutAnswerError");
+    });
+  });
+
   it("posts chat completions with system and user messages", async () => {
     let capturedBody: Record<string, unknown> | undefined;
     await withFetch(async (_input, init) => {
@@ -267,6 +331,7 @@ describe("LM Studio context length too small", () => {
         messages: [{ role: "system", content: "sys" }, { role: "user", content: "hi" }],
         stream: false,
         max_tokens: 64,
+        chat_template_kwargs: { enable_thinking: false },
       });
     } finally {
       await server.close();

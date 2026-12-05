@@ -1340,9 +1340,14 @@ export class OllamaReasoningWithoutAnswerError extends Error {
   override name = "OllamaReasoningWithoutAnswerError";
 }
 
+/** A reply from an OpenAI-compatible local server (LM Studio, Lemonade, llama.cpp) that had reasoning and no answer. */
+export class ReasoningWithoutAnswerError extends Error {
+  override name = "ReasoningWithoutAnswerError";
+}
+
 /** Whether an error is a reply with reasoning and no answer, also across wrappers that keep the name. */
 export function isReasoningWithoutAnswerError(error: unknown): boolean {
-  return error instanceof Error && error.name === "OllamaReasoningWithoutAnswerError";
+  return error instanceof Error && (error.name === "OllamaReasoningWithoutAnswerError" || error.name === "ReasoningWithoutAnswerError");
 }
 
 /** Whether a reply with reasoning and no answer is the error or one of its causes. */
