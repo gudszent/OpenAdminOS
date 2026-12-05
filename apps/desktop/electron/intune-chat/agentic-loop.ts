@@ -1130,6 +1130,13 @@ const TERM_LINKS: ReadonlyArray<{ term: RegExp; filter: string; resource: GraphC
   { term: /\bjoin types?\b|\bjoined how\b/i, filter: "join type: entraDevices field trustType", resource: "entraDevices", fields: [] },
   { term: /\bmanaged identit(y|ies)\b/i, filter: 'managed identity: servicePrincipals where {"servicePrincipalType":"ManagedIdentity"}', resource: "servicePrincipals", fields: ["servicePrincipalType"] },
   { term: /\bconditional access polic(y|ies)\b[^.?]*\b(enabled|disabled|turned on|turned off|active|inactive)\b|\b(enabled|disabled|active|inactive)\b[^.?]*\bconditional access polic(y|ies)\b/i, filter: 'Conditional Access policy state: conditionalAccessPolicies where {"state":"enabled"} or {"state":"disabled"}', resource: "conditionalAccessPolicies", fields: ["state"] },
+  // What a Conditional Access policy grants or requires is in grantControls.builtInControls: the 4B guessed it from policy names.
+  { term: /\b(requires?|requiring|enforces?|with) (mfa|multi-?factor( authentication)?)\b/i, filter: 'requires MFA: conditionalAccessPolicies where {"grantControls.builtInControls":{"contains":"mfa"}}', resource: "conditionalAccessPolicies", fields: ["grantControls.builtInControls"] },
+  { term: /\bconditional access polic(y|ies)\b[^.?]*\bblock/i, filter: 'blocks access: conditionalAccessPolicies where {"grantControls.builtInControls":{"contains":"block"}}', resource: "conditionalAccessPolicies", fields: ["grantControls.builtInControls"] },
+  { term: /\b(requires?|requiring) (a )?compliant devices?\b/i, filter: 'requires a compliant device: conditionalAccessPolicies where {"grantControls.builtInControls":{"contains":"compliantDevice"}}', resource: "conditionalAccessPolicies", fields: ["grantControls.builtInControls"] },
+  // Directory audit operations are named in activityDisplayName; operationType "Delete" also covers devices and groups.
+  { term: /\b(deleted|removed) users?\b|\busers? (was |were |got )?(deleted|removed)\b|\buser deletions?\b/i, filter: 'deleted user in the audit log: directoryAudits where {"activityDisplayName":"Delete user"}', resource: "directoryAudits", fields: ["activityDisplayName"] },
+  { term: /\bpassword resets?\b|\breset (a |the |their |user )?passwords?\b|\bpasswords? (was |were )?reset\b/i, filter: 'password reset in the audit log: directoryAudits where {"activityDisplayName":{"contains":"password"}}', resource: "directoryAudits", fields: ["activityDisplayName"] },
   { term: /\breport[- ]only\b/i, filter: 'report-only: conditionalAccessPolicies where {"state":"enabledForReportingButNotEnforced"}', resource: "conditionalAccessPolicies", fields: ["state"] },
   { term: /\b(unresolved|open|not resolved|not closed)\b[^.?]*\balerts?\b|\balerts?\b[^.?]*\b(unresolved|open|not resolved|not closed)\b/i, filter: 'unresolved alert: securityAlerts where {"status":{"neq":"resolved"}}', resource: "securityAlerts", fields: ["status"] },
   { term: /\b(unresolved|open|not resolved|not closed)\b[^.?]*\bincidents?\b|\bincidents?\b[^.?]*\b(unresolved|open|not resolved|not closed)\b/i, filter: 'open incident: securityIncidents where {"status":"active"}', resource: "securityIncidents", fields: ["status"] },
@@ -1772,7 +1779,8 @@ function localReplySchema(input: RunAgenticChatInput, questionKind: IntuneChatQu
       "list_cached_resources", "find_graph_endpoint", "graph_get", "refresh_resource", "resolve_intune_access",
       // With query_cache gone, a model that starts writing "query_" can only finish it as query_drift:
       // the 4B asked for the change history of managedDevices on a device count. Offered only when changes are asked about.
-      ...(shape.countOnly && !/\b(chang\w*|modif\w*|drift\w*|removed|deleted)\b/i.test(input.adminQuestion ?? input.question) ? [] : ["query_drift"]),
+      // Nor when a term of the question already names a cache filter ("deleted users" is a directory audit operation).
+      ...(shape.countOnly && (Object.keys(shape.requiredFilters).length > 0 || !/\b(chang\w*|modif\w*|drift\w*|removed|deleted)\b/i.test(input.adminQuestion ?? input.question)) ? [] : ["query_drift"]),
       ...(input.tools.webSearch ? ["web_search"] : []),
       ...(input.tools.mcp?.tools.map(tool => tool.name) ?? []),
       ...(input.tools.splashtop?.tools ?? []),

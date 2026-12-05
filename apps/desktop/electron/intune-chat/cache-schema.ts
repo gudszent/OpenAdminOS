@@ -135,6 +135,7 @@ const VALUE_MEANINGS: Record<string, Record<string, string>> = {
   // Entra ID
   trustType: { AzureAd: "Microsoft Entra joined", ServerAd: "Microsoft Entra hybrid joined", Workplace: "Microsoft Entra registered" },
   state: { enabledForReportingButNotEnforced: "report-only" },
+  "grantControls.builtInControls": { mfa: "require multifactor authentication", block: "block access", compliantDevice: "require a compliant device", domainJoinedDevice: "require a hybrid joined device" },
   signInAudience: { AzureADMyOrg: "single tenant", AzureADMultipleOrgs: "multi-tenant", AzureADandPersonalMicrosoftAccount: "multi-tenant and personal accounts" },
   servicePrincipalType: { ManagedIdentity: "managed identity", Application: "enterprise application" },
   // Defender
