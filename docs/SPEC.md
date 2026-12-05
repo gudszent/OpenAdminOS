@@ -5307,6 +5307,41 @@ and enum values (`status:"success"` on the signInStatus object, `riskState:
     a sort and was right only because the newest row came first.
   - Not covered: mobile apps (the test tenant has none cached, and the shape
     was not guessed), app protection, Autopilot, scripts and update rings.
+- Code-written answers for counts and breakdowns on a local model (2026-12-05,
+  Qwen3.5-4B only). The model fills in the constrained query; when a
+  `count_cached` call answers a count or the grouped count the question asked
+  for, code writes the answer from the result (`count-answer.ts`) and no second
+  model call is made: "6 of 32 Entra devices match trustType is "ServerAd"
+  (Microsoft Entra hybrid joined)." This extends what the device questions
+  already do (code computes and writes the answer) to every cached resource.
+  - Why: with the query right, the remaining misses were in the wording of the
+    result ("8 users" for 8 sign-ins, a per-user count read by eye, names given
+    diacritics). The number in a code-written answer is the tool's number.
+  - The model still writes the answer when the result needs judgement (a zero
+    the tool diagnosed, `widerMatches`, a pinned group), when the question has
+    several parts ("users and groups": the first version answered after
+    counting users), when the call's shape is not what the question asked, when
+    "the most" may mean a numeric measure (`extremes` is present), and for
+    lists, sorted reads and explanations.
+  - Wording: the Graph field names as filtered, value meanings in brackets,
+    the largest group first with ties named, rows with no value as "(no
+    value)", many equal groups as one sentence, the log window sentence, and
+    rows left out for having no value. English only.
+  - Where the answer is the top of a sort (the current Secure Score, the action
+    worth the most), the reply schema offers only that sorted read on the
+    resource: the 4B otherwise added a tenant id filter that matched nothing,
+    or read one row unsorted.
+  - Measured on 101 questions, four runs at once (two with, two without):
+    accuracy 98 and 98 against 101 and 101 for the first version (it answered
+    "most settings" and "most devices" from group sizes), then 100, 101 and 101 with those left to the model, and 101, 101, 101
+    once the sorted read was the only query offered for a Secure Score question.
+    Model calls 134 and 136 against 206 and 208, summed time 444 s and 443 s
+    against 624 s and 630 s. 71 to 72 of the 101 answers were written by code.
+  - In the app on the real tenant: 45 questions once, all 45 right against
+    counts computed from the cache, 32 written by code, 60 model calls.
+  - Open for Ugur: whether templated answers with Graph field names are
+    acceptable in Chat, or fields need display labels first; and what a Hungarian
+    question should get.
 - Inkling 2 Mini speed on llama.cpp (2026-12-04; Apple Silicon, 64 GB, build
   12774, ggml-org/Inkling-2-Mini-GGUF NVFP4; two independent models reviewed
   the plan before it was applied). The "3x faster from simple config" claim is
