@@ -7,7 +7,7 @@ import { formatChatDateTime, type ChatDateTimeLocale } from "../src/shared/chat-
 import { activeModelProvider, hostedOllamaDestination, type HostedOllamaDestination } from "@openadminos/agent-sdk";
 import { isNovaIntroduction, novaAudienceReply, NOVA_INTRODUCTION, NOVA_PUBLIC_INTRODUCTION } from "../src/shared/nova-conversation.js";
 import { novaStopCommand } from "../src/shared/nova-transcript.js";
-import { novaScreenQuestion, novaContextualCommand, novaConnectorReply, novaDeliveryRequest, novaPages, novaClarifications, parseNovaCommand, type NovaCommand } from "../src/shared/nova-command.js";
+import { novaScreenQuestion, novaContextualCommand, novaConnectorReply, novaDeliveryRequest, novaPages, novaClarifications, NovaCommandBudgetError, parseNovaCommand, type NovaCommand } from "../src/shared/nova-command.js";
 import { NOVA_SETTINGS_UNREADABLE, NOVA_VOICE_CONSENT_NOT_KEPT, novaConnectorSetupIssue, prepareNovaAction, prepareNovaFollowUp, prepareNovaNote, prepareNovaProfileChange, readNovaSettings, requireNovaCapability, type NovaActionHost, type NovaSettings, type PreparedNovaAction } from "./nova-actions.js";
 import { novaAttention } from "./nova-attention.js";
 import { hasStrongTenantReference } from "./intune-chat/planner.js";
@@ -638,6 +638,7 @@ export class NovaService {
         this.pendingAnswer = controller;
         const signal = AbortSignal.any([controller.signal, session.controller.signal, AbortSignal.timeout(15000)]);
         onActivity?.({ kind: "action", status: "running", message: "Understanding your request." });
+        let budgetRefusal: string | undefined;
         try {
           const raw = await Promise.race([
             (input.text.length <= 2400 ? this.actions?.classifyCommand?.(input.text, context, { signal, scope: { tenantId, sessionId: session.id, providerId: session.providerId, model: session.model, isLocal: session.reasoningIsLocal } }) : undefined) ?? Promise.resolve(''),
@@ -646,13 +647,18 @@ export class NovaService {
           command = parseNovaCommand(raw, context);
           // Only the explicit approval fast path can preserve a pending preview.
           if (command.kind === "clarify" && command.reason === "approval") command = { kind: "clarify", reason: "ambiguous" };
-        } catch { command = { kind: "clarify", reason: "unavailable" }; }
+        } catch (error) {
+          // The reasoning model was never asked: say why, not that the request was unclear.
+          if (error instanceof NovaCommandBudgetError) budgetRefusal = error.message;
+          command = { kind: "clarify", reason: "unavailable" };
+        }
         finally { controller.abort(); if (this.pendingAnswer === controller) this.pendingAnswer = undefined; }
         const latest = await this.state();
         if (revision !== this.answerRevision || session !== this.session || session.controller.signal.aborted ||
             latest.activeTenantId !== session.tenantId || latest.activeProviderId !== session.providerId ||
             selectedNovaModel(latest) !== session.model || novaReasoningProvider(latest)?.isLocal !== session.reasoningIsLocal)
           throw new Error("This request was replaced or its tenant/provider changed.");
+        if (budgetRefusal) return { text: budgetRefusal, answerError: budgetRefusal };
       }
       if (command.kind === "research" && (novaDeliveryRequest(input.text) || (connectorReply && followUp)))
         command = { kind: "clarify", reason: "destination" };

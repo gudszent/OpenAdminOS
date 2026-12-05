@@ -38,6 +38,23 @@ export const novaClarifications = {
   enable: 'Turn Nova abilities on in Settings, Nova. I can prepare turning one off, never on.',
 };
 
+/**
+ * The classifier's request did not fit the reasoning model's input budget,
+ * so the model was never asked. Nova says this, not that the request was
+ * unclear: repeating an unclear request helps, repeating this one does not
+ * when the fixed instructions alone are over the budget.
+ */
+export class NovaCommandBudgetError extends Error {
+  /** `requestCanFit` is false when no wording of the request fits, however short. */
+  constructor(readonly requestCanFit: boolean) {
+    super(requestCanFit ? NOVA_COMMAND_TOO_LONG : NOVA_COMMAND_MODEL_TOO_SMALL);
+    this.name = "NovaCommandBudgetError";
+  }
+}
+export const NOVA_COMMAND_TOO_LONG = "This command exceeds the reasoning model's input budget. Repeat it as one shorter request.";
+export const NOVA_COMMAND_MODEL_TOO_SMALL =
+  "The selected reasoning model is too small to interpret this wording. Ask a direct question, such as how many devices are noncompliant, or give a direct command, such as open Connectors or send this via Outlook. A larger reasoning model in Settings, Providers, understands free wording.";
+
 /** Text limits of a proposal; Settings applies the same ones when it saves. */
 const PROPOSAL_TEXT_MAX = 4000;
 const PROPOSAL_NAME_MAX = 40;

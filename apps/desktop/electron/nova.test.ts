@@ -3,6 +3,7 @@ import { novaSettingsHost } from "./nova-test-settings.js";
 import { it } from "node:test";
 import { NOVA_DOCUMENTATION_SETTINGS, NOVA_SESSION_CONTEXT_CHANGED } from "../src/shared/nova-session.js";
 import { NOVA_SETTINGS_UNREADABLE, NOVA_VOICE_CONSENT_NOT_KEPT } from "./nova-actions.js";
+import { NOVA_COMMAND_MODEL_TOO_SMALL, NovaCommandBudgetError } from "../src/shared/nova-command.js";
 import {
   NovaService,
   buildNovaInstructions,
@@ -734,6 +735,7 @@ it('fails closed on interpretation failures and discards replaced or cross-tenan
     connectors: async () => [], send: async () => { throw new Error('Unexpected send'); }, startRun: async () => { throw new Error('Unexpected run'); },
   });
   const { sessionId } = await nova.handle({ action: 'start', mode: 'local', tenantId: 'tenant-a', consent: false });
+      if (mode === 'budget') throw new NovaCommandBudgetError(false);
   const ask = (text: string) => nova.handle({ action: 'answer', sessionId: sessionId!, text });
   assert.match((await ask('Pop the report in my inbox')).text!, /could not reliably interpret/);
   mode = 'error'; assert.match((await ask('Outlook')).text!, /could not reliably interpret/);
@@ -742,6 +744,11 @@ it('fails closed on interpretation failures and discards replaced or cross-tenan
   const pending = ask('Forward those findings');
   await new Promise(r => setImmediate(r));
   assert.equal((contexts.at(-1) as any).previousRequest, undefined);
+  // A request the reasoning model could not be given is reported as that, not as unclear wording.
+  mode = 'budget';
+  const tooSmall = await ask('Are my devices compliant?');
+  assert.equal(tooSmall.text, NOVA_COMMAND_MODEL_TOO_SMALL); assert.equal(tooSmall.answerError, NOVA_COMMAND_MODEL_TOO_SMALL);
+  assert.equal(chats, 0);
   const rejected = assert.rejects(pending, /replaced/);
   await ask('Open connectors');
   assert.equal(signal?.aborted, true);

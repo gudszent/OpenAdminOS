@@ -6106,14 +6106,15 @@ export class AppStateStore {
         throw new Error("Nova's tenant or provider changed. Start a new conversation.");
     };
     await check();
-    const { novaCommandInstructions } = await import("../src/shared/nova-command.js");
+    const { novaCommandInstructions, NovaCommandBudgetError } = await import("../src/shared/nova-command.js");
     const budget = options.scope.providerId === "apple-foundation" ? 3000 : 12000;
     const agents = context.agents.slice();
     const encode = () => JSON.stringify({ currentRequest: text, ...(context.previousRequest ? { previousRequest: context.previousRequest } : {}), agents });
     let prompt = encode();
     while (agents.length && Buffer.byteLength(novaCommandInstructions + prompt, "utf8") > budget) { agents.pop(); prompt = encode(); }
     if (Buffer.byteLength(novaCommandInstructions + prompt, "utf8") > budget)
-      throw new Error("This command exceeds the reasoning model's input budget. Repeat it as one shorter request.");
+      // When the fixed instructions with an empty request are over the budget, no wording fits.
+      throw new NovaCommandBudgetError(Buffer.byteLength(novaCommandInstructions + JSON.stringify({ currentRequest: "", agents: [] }), "utf8") <= budget);
     const llm = await this.buildLlm(options.scope.providerId, options.scope.model, undefined, {
       tenantIds: options.scope.tenantId ? [options.scope.tenantId] : [],
       ...(options.scope.sessionId ? { sessionKey: `nova:${options.scope.sessionId}` } : {}),
