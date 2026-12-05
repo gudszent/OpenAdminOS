@@ -5342,6 +5342,125 @@ and enum values (`status:"success"` on the signInStatus object, `riskState:
   - Open for Ugur: whether templated answers with Graph field names are
     acceptable in Chat, or fields need display labels first; and what a Hungarian
     question should get.
+- Review of the code-written answers, and the coverage check (2026-12-05,
+  Qwen3.5-4B). GPT-6.2 Astra reviewed the branch and found that the gate above
+  could state a wrong count; a probe of 16 unseen questions on the 4B reproduced
+  it. "How many sign-ins succeeded?" was counted with no filter and answered "40
+  Sign-in logs are cached." (25 succeeded), four runs of four. The 101 of 101
+  above did not show it: failures on the holdout questions had led to code
+  changes, so that split measured known wording. Astra and Claude Fable each
+  proposed a fix and agreed on the rule: code finalizes only a call verified
+  against the whole question, and everything else stays with the model. The
+  check verifies the model's call against the question's words; it does not
+  parse the question into a query first. Astra reviewed the fix again and
+  reproduced seven more wrong answers in the first version of the check, which
+  are fixed and are tests now (see below).
+  - Coverage check (`question-coverage.ts`). Code writes the answer only when
+    the call covers the whole question, checked in both directions on every
+    count. Every word of the question is accounted for: by the frame of a count
+    question, a noun for the counted resource, or a filter or grouping of the
+    call. And every filter and grouping of the call is named by the question,
+    with the operator and value the wording gives. Known terms carry their exact
+    filter (`where` in `TERM_LINKS`); a yes/no field is checked for its polarity
+    ("not encrypted", "unmanaged", "disabled"), a number for its comparison ("at
+    least 10"), a day window for its length, kind and date field, and a ranking
+    for the field it ranks. A negated term that is one value of one field gets
+    the complement ("not hybrid joined" is every `trustType` but `ServerAd`).
+    A term names the counted rows only when it stands for rows ("managed
+    identities"); "locked accounts" in the sign-in log are events. A term whose
+    filter is only a search hint ("password reset" as activity names containing
+    "password") never decides. A text value has to be matched whole: a
+    part-of-text filter is accepted only for a field a known term names. Words
+    count as the same word only in another form of one root ("encrypted",
+    "encryption"), not when they look alike ("county", "country"). A value with
+    no field name that a sibling field holds too ("Budapest" as city and state)
+    is counted both ways, and code answers only when the counts agree.
+  - Anything the check does not recognise is a decline, and the model writes the
+    answer as before: another language, an unknown qualifier, a term negated
+    with no single complement, a resource with no noun entry, a question in
+    several parts, a comparison written as a symbol ("> 10"), a ranking of a
+    number field or of one-row groups. Words that point at a person or an
+    earlier answer ("my", "them") are not frame words, so a filter for them is
+    never taken for an addition. The word lists decide how often code answers in
+    one call; a word wrongly listed as frame is the way a wrong count could
+    still be stated, which is why the list holds function words only.
+  - Filters the question has no words for. When the question is covered without
+    some filters of the call, the host counts again without them and answers
+    from that count; both counts are in the trace. In the app on the real tenant
+    the 4B counted "sign-ins that did not come from Budapest" among the failed
+    ones and those with a non-empty name, and stated 8 or 6 for 71. A groupBy on
+    a plain count is left out the same way.
+  - What the host tells the model. When a known term's filter is missing from a
+    count, the result says so first (`questionCheck`) and an answer given after
+    such a count is sent back once. When a count filters the sign-in result and
+    the check found no words for that, the result says so, as a note only. A
+    different filter on a term's field gets no note: one that named the guest
+    filter for "non-guest" talked the 4B out of a right count of members.
+  - No final answer is offered before the first read of a tenant question. The
+    loop rejects it under the same conditions, and the 4B spent a call stating a
+    count from the prompt's row totals.
+  - Tools and store, from the same review. Text equality is exact apart from
+    case ("Agent" and "Agent." are two values; a miss by a trailing period is
+    diagnosed with the count for the contained text). "Within the last N days"
+    ends now. A timestamp field sorts by its instant, with rows that hold no
+    time or text that is no time last. Rows with no value in a
+    grouped field are counted apart (`missingGroups`) and are never the largest
+    group; a "not this value" filter reports the rows with no value it leaves
+    out. `extremes` covers up to three numeric measures (those that vary first),
+    also one with one or two values, for two rows or more, and marks ties it
+    does not name. A display name in a principal name
+    filter is resolved under the users grant, and only when every user with that
+    name fits one filter (20). The forced Secure Score sort keeps a category
+    filter and is forced only for a current-score question. A Conditional Access
+    grant control that is one option under operator OR is said to be
+    (`grantAlternatives`), in the tool result and in the code-written answer.
+    "At least N days" is a duration, not a ranking. Successful sign-ins have a
+    term link, and the note to count every outcome no longer fires for
+    "succeeded".
+  - Eval. The scorer is in `eval/score.ts` with tests: a split is scored as
+    label and count pairs (the right numbers on the wrong labels passed before),
+    number words go past twenty, and a split's counts must come from a lookup.
+    The splits are `dev`, `regression` (every former holdout question, the
+    review's probe questions, and fresh questions that led to a change) and
+    `fresh` (written after a code change and run for a number to report). The
+    runner counts model calls.
+  - Measured on the 4B with the final code, three runs: 141 of 141 each time
+    (119 dev and regression questions, 22 fresh), 197 to 198 model calls, 84 to
+    85 answers after one call. Before the review the count was 134 to 136 calls
+    for 101 questions with the unsafe gate, and 206 to 208 with no code-written
+    answers.
+  - The fresh questions, as first run: 24 were written after the first version
+    of the check and run three times on it. Two gave wrong answers through the
+    model: "users of each type" once in three runs (an "active" filter nobody
+    asked for) and "not hybrid joined" twice in three (one of the other join
+    types counted). Both led to changes (the general-word grouping anchor, the
+    complement of a negated term) and are regression questions now. The other
+    22 were right in every run; one was failed by the scorer for its wording and
+    its expectation was corrected.
+  - In the app on the real tenant (4B, "Always investigative", a copy of the
+    profile): 25 questions asked three times, 75 of 75 right against counts
+    computed from the cache, 66 written by code, 87 model calls. The first
+    round on the first version of the check had 63 of 66: "sign-ins that did
+    not come from Budapest" was wrong three times of three through the model,
+    which is what the recount without unasked filters is for.
+  - Not measured: the 9B and hosted providers on this code (the store and tool
+    changes apply to them; the unit tests cover those), and the second review's
+    fixes were not reviewed again.
+  - Not done. A field whose cached values are all empty still cannot be filtered
+    for "has no value" by a local model, and `mobileApps.appPlatform` is named in
+    the prompt but not in the reply schema: both widen the grammar for every
+    question, which was not measured. Several groupBy fields are still counted
+    one by one (the result says so, and code does not answer from them). "At
+    least 30 days" uses the "older than 30 days" filter, so the exact boundary
+    instant is excluded. `grantAlternatives` reads `builtInControls`, custom
+    factors, terms of use and an authentication strength; it does not evaluate
+    what an authentication strength itself requires. The scorer does not check
+    which lookup an answer's number came from beyond "a lookup returned it".
+  - Open for Ugur, in addition to the two above: whether a model-written answer
+    after a count the check declined should carry a host-written line saying
+    what was counted (the 4B once called the failed sign-ins "successful and
+    failed"); and whether counting again without filters the question has no
+    words for is acceptable without telling the admin more than the trace does.
 - Inkling 2 Mini speed on llama.cpp (2026-12-04; Apple Silicon, 64 GB, build
   12774, ggml-org/Inkling-2-Mini-GGUF NVFP4; two independent models reviewed
   the plan before it was applied). The "3x faster from simple config" claim is
