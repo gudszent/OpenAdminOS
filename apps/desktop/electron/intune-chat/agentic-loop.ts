@@ -1,5 +1,6 @@
 import { buildReplySchema } from "./reply-schema.js";
 import { countAnswer } from "./count-answer.js";
+import { questionCoverage, type KnownTerm } from "./question-coverage.js";
 import { formatCacheSchema } from "./cache-schema.js";
 import { isSophosReadTool, SOPHOS_READ_TOOLS } from "../sophos/reads.js";
 import { assertVoicePromptBudget, clipVoiceText, VOICE_ANSWER_INSTRUCTIONS, VOICE_PROMPT_BYTE_LIMIT } from "./voice-context.js";
@@ -432,6 +433,9 @@ export async function runAgenticChat(
   // The count that result gave for the corrected query; an answer that states it needs no repair.
   let correctedCount: number | undefined;
   let missedValuesRepaired = false;
+  // What the host knows the last count got wrong for this question (see the code-answer check); asked for once.
+  let questionCheck: string | undefined;
+  let questionCheckRepaired = false;
   // Successful cache reads, by tool and params, and the ones already repeated once.
   // A repeat repair names the filters the question's terms map to (static text, no tenant values).
   const repeatTermHint = () => {
@@ -501,7 +505,7 @@ export async function runAgenticChat(
       }
     }
     const schemaStarted = Date.now();
-    const responseSchema = input.providerIsLocal ? localReplySchema(input, questionKind, evidenceToolCalls === 0) : undefined;
+    const responseSchema = input.providerIsLocal ? localReplySchema(input, questionKind, evidenceToolCalls === 0, evidenceToolCalls === 0 && webSearchAttempts === 0 && invalidQueries.size === 0) : undefined;
     const schemaMs = Date.now() - schemaStarted;
     const options = {
       system,
@@ -793,6 +797,14 @@ export async function runAgenticChat(
       turns.push({ role: "repair", content: `The last lookup matched nothing because ${missedValues} Correct the filter and run it, or answer that no cached row has the value the admin asked about.` });
       continue;
     }
+    // The note in the result was not enough for the 4B in the app: it stated the count of the failed sign-ins as
+    // the count of all of them. An answer after such a count is sent back once.
+    if (action.kind === "final" && questionCheck && !questionCheckRepaired) {
+      questionCheckRepaired = true;
+      await settleModelStep({ kind: "repair", reason: "lookup" });
+      turns.push({ role: "repair", content: `The last count does not answer the question. ${questionCheck}` });
+      continue;
+    }
     // The same call again returns the same rows: it is not run, and the
     // model is told to use the result it has, without spending the budget.
     // The second repeat counts, so a model that keeps repeating still ends.
@@ -1062,15 +1074,77 @@ export async function runAgenticChat(
     });
     // A count or a breakdown on a local model is answered by code from the result: the model filled in the
     // query, and a second call to word the number is where small models misstated it.
+    // Only when the call covers the whole question, checked in code on every such call: an exact count of a
+    // query that left a condition out ("how many sign-ins succeeded" with no filter) is not the answer.
     if (input.providerIsLocal && action.tool === "count_cached" && !execution.trace.error && !input.voice && invalidQueries.size === 0 && [...required].every(id => attemptedServers.has(id))) {
-      const shape = questionShape(input.adminQuestion ?? input.question, plannedDateFields(input));
+      const question = input.adminQuestion ?? input.question;
       const resource = cacheToolResource(action.tool, action.params);
-      const written = shape.countOnly && resource
-        ? countAnswer({ question: input.adminQuestion ?? input.question, label: GRAPH_CACHE_RESOURCES.find(entry => entry.resource === resource)?.label ?? resource, params: action.params, result: execution.result, grouped: shape.grouped })
-        : undefined;
-      if (written) {
-        writeChatDebugEntry({ kind: "code-answer", iteration, attempts, answer: written });
-        return { ok: true, answer: written, toolTrace, iterations: iteration, ...(responseModel ? { model: responseModel } : {}), documentationSources: [], followUps: [] };
+      if (resource && questionShape(question, plannedDateFields(input)).countOnly) {
+        const params = (action.params ?? {}) as { where?: unknown; groupBy?: unknown };
+        const coverage = questionCoverage({
+          question,
+          resource,
+          where: params.where,
+          groupBy: typeof params.groupBy === "string" ? [params.groupBy] : Array.isArray(params.groupBy) ? params.groupBy.filter((field): field is string => typeof field === "string") : [],
+          ...(() => { const schema = input.tools.store.graphCacheSchema(input.tenant.id, resource); return schema ? { schema } : {}; })(),
+          terms: knownTerms(question),
+          ...(() => { const window = questionWindow(question, resource); return window ? { window } : {}; })(),
+        });
+        const label = GRAPH_CACHE_RESOURCES.find(entry => entry.resource === resource)?.label ?? resource;
+        const shape = coverage.covered ? { ...(coverage.rank ? { rank: coverage.rank } : {}), ...(coverage.plain ? { plain: true } : {}) } : {};
+        let written: string | undefined;
+        // A value the question gives without a field name sits in a sibling field too: the count with that field
+        // has to be the same, or which field was meant matters and the model keeps the answer.
+        const where = params.where !== null && typeof params.where === "object" ? params.where as Record<string, unknown> : {};
+        const kept = coverage.covered ? Object.fromEntries(Object.entries(where).filter(([field]) => !coverage.drop?.includes(field))) : where;
+        let settled = true;
+        for (const { field, other } of coverage.covered ? coverage.sameAs ?? [] : []) {
+          if (!(field in kept) || other in kept) { settled = false; break; }
+          const { [field]: value, ...rest } = kept;
+          const counts = await Promise.all([kept, { ...rest, [other]: value }].map(async filters => {
+            const counted = await executeIntuneChatTool(input.tools, "count_cached", { resource, where: filters });
+            return counted.trace.error ? undefined : (counted.result as { totalCount?: unknown } | undefined)?.totalCount;
+          }));
+          if (typeof counts[0] !== "number" || counts[0] !== counts[1]) { settled = false; break; }
+        }
+        if (!settled) {
+          writeChatDebugEntry({ kind: "code-answer-declined", iteration, reason: "the value is in two fields and the counts differ" });
+        } else if (coverage.covered && coverage.drop?.length && params.where !== null && typeof params.where === "object") {
+          // The call filters on fields the question has no words for, and the question is covered without them: the
+          // host counts again without those filters and answers from that count. Both counts are in the trace.
+          const dropped = coverage.drop;
+          const corrected = { ...(action.params as Record<string, unknown>), where: Object.fromEntries(Object.entries(params.where).filter(([field]) => !dropped.includes(field))) };
+          input.onToolStart?.({ tool: action.tool, params: corrected, message: summarizeToolCallForProgress(action.tool, corrected, undefined), startedAt: new Date().toISOString() });
+          const recount = await executeIntuneChatTool(input.tools, action.tool, corrected);
+          toolTrace.push(recount.trace);
+          input.onToolFinish?.({ traceEntry: recount.trace, message: recount.trace.error ? `${action.tool} failed.` : recount.trace.resultSummary });
+          if (!recount.trace.error) written = countAnswer({ label, params: corrected, result: recount.result, ...shape });
+        } else if (coverage.covered) {
+          written = countAnswer({ label, params: action.params, result: execution.result, ...shape });
+        }
+        if (written) {
+          writeChatDebugEntry({ kind: "code-answer", iteration, attempts, answer: written, ...(coverage.covered && coverage.drop?.length ? { dropped: coverage.drop } : {}) });
+          return { ok: true, answer: written, toolTrace, iterations: iteration, ...(responseModel ? { model: responseModel } : {}), documentationSources: [], followUps: [] };
+        }
+        if (settled) writeChatDebugEntry({ kind: "code-answer-declined", iteration, reason: coverage.covered ? "the result needs judgement" : coverage.reason });
+        // What the host knows this count got wrong, said first in the result the model reads: a condition whose
+        // filter is known and was left out, or a sign-in result filter on a question that names no result (on the
+        // real tenant the 4B counted "sign-ins that did not come from Budapest" among the failed ones only, and
+        // then stated that number for all of them).
+        const filtersOutcome = resource === "signIns" && params.where !== null && typeof params.where === "object"
+          && ("status.errorCode" in params.where || (typeof (params.where as { status?: unknown }).status === "object" && (params.where as { status?: unknown }).status !== null));
+        const missing = !coverage.covered && coverage.note
+          ? `${coverage.note} If the question asks for that, run the count again with the filter; this count does not answer it.`
+          : undefined;
+        // Only when the check found no words for that filter: a question that gives the code ("returned code
+        // 50126") or an outcome word the list misses keeps its filter, and this is a note, never a demand.
+        const outcome = !missing && !coverage.covered && filtersOutcome && coverage.unasked?.includes("status.errorCode") && unaskedOutcomeNote(question)
+          ? "The question names no sign-in result, and this count filters status.errorCode. If the question does not ask for a result, run the count again without that filter."
+          : undefined;
+        const check = missing ?? outcome;
+        if (check && observed && typeof observed === "object" && !Array.isArray(observed)) observed = { questionCheck: check, ...(observed as Record<string, unknown>) };
+        // An answer is sent back once only for a known term's missing filter. The latest count decides: a corrected one clears it.
+        questionCheck = missing;
       }
     }
     turns.push({
@@ -1137,50 +1211,76 @@ function modelFacingResult(result: unknown): unknown {
  * naming the filter at the end of the prompt, only for terms the question
  * contains, is where a model reads it. Static text: no tenant values.
  */
-const TERM_LINKS: ReadonlyArray<{ term: RegExp; filter: string; resource: GraphCacheResourceKind; fields: readonly string[]; grouped?: boolean; sort?: { field: string; direction: "asc" | "desc"; limit: number } }> = [
+interface TermLink {
+  term: RegExp;
+  filter: string;
+  resource: GraphCacheResourceKind;
+  /** Fields a first cache read on the resource must filter on. */
+  fields: readonly string[];
+  /**
+   * The exact filter, when the term fixes its value ("hybrid joined" is
+   * trustType ServerAd). Code writes a count as the answer only when the
+   * call carries this filter as written here.
+   */
+  where?: Readonly<Record<string, unknown>>;
+  /** The field the term groups by. */
+  group?: string;
+  /** The words the term accounts for, when its pattern reaches over other words of the question. */
+  words?: RegExp;
+  /** The term stands for the rows of its resource ("managed identities"), so a question needs no other noun for them. */
+  rows?: boolean;
+  /** The filter is a search hint, not a definition of the term: code never answers from it. */
+  hint?: boolean;
+  grouped?: boolean;
+  sort?: { field: string; direction: "asc" | "desc"; limit: number; filter?: boolean };
+}
+
+const TERM_LINKS: ReadonlyArray<TermLink> = [
   // Entra ID and Defender words (2026-12-05): the 4B looked for a Graph endpoint for "hybrid joined" and "managed
   // identities", counted only inProgress alerts as unresolved, and grouped Secure Score actions by rank.
-  { term: /\bhybrid[- ]joined\b/i, filter: 'hybrid joined: entraDevices where {"trustType":"ServerAd"}', resource: "entraDevices", fields: ["trustType"] },
-  { term: /\bjoin types?\b|\bjoined how\b/i, filter: "join type: entraDevices field trustType", resource: "entraDevices", fields: [] },
+  { term: /\bhybrid[- ]joined\b/i, filter: 'hybrid joined: entraDevices where {"trustType":"ServerAd"}', resource: "entraDevices", fields: ["trustType"], where: { trustType: "ServerAd" } },
+  { term: /\bjoin types?\b|\bjoined how\b/i, filter: "join type: entraDevices field trustType", resource: "entraDevices", fields: [], group: "trustType" },
   // Enterprise applications are service principals, not app registrations: the 4B counted single-tenant app registrations.
-  { term: /\benterprise app(lication)?s?\b/i, filter: 'enterprise application: servicePrincipals where {"servicePrincipalType":"Application"}', resource: "servicePrincipals", fields: ["servicePrincipalType"] },
-  { term: /\bmanaged identit(y|ies)\b/i, filter: 'managed identity: servicePrincipals where {"servicePrincipalType":"ManagedIdentity"}', resource: "servicePrincipals", fields: ["servicePrincipalType"] },
-  { term: /\bconditional access polic(y|ies)\b[^.?]*\b(enabled|disabled|turned on|turned off|active|inactive)\b|\b(enabled|disabled|active|inactive)\b[^.?]*\bconditional access polic(y|ies)\b/i, filter: 'Conditional Access policy state: conditionalAccessPolicies where {"state":"enabled"} or {"state":"disabled"}', resource: "conditionalAccessPolicies", fields: ["state"] },
+  { term: /\benterprise app(lication)?s?\b/i, filter: 'enterprise application: servicePrincipals where {"servicePrincipalType":"Application"}', resource: "servicePrincipals", fields: ["servicePrincipalType"], where: { servicePrincipalType: "Application" }, rows: true },
+  { term: /\bmanaged identit(y|ies)\b/i, filter: 'managed identity: servicePrincipals where {"servicePrincipalType":"ManagedIdentity"}', resource: "servicePrincipals", fields: ["servicePrincipalType"], where: { servicePrincipalType: "ManagedIdentity" }, rows: true },
+  { term: /\bconditional access polic(y|ies)\b[^.?]*\b(enabled|disabled|turned on|turned off|active|inactive)\b|\b(enabled|disabled|active|inactive)\b[^.?]*\bconditional access polic(y|ies)\b/i, filter: 'Conditional Access policy state: conditionalAccessPolicies where {"state":"enabled"} or {"state":"disabled"}', resource: "conditionalAccessPolicies", fields: ["state"], words: /$^/g },
   // What a Conditional Access policy grants or requires is in grantControls.builtInControls: the 4B guessed it from policy names.
-  { term: /\b(requires?|requiring|enforces?|with) (mfa|multi-?factor( authentication)?)\b/i, filter: 'requires MFA: conditionalAccessPolicies where {"grantControls.builtInControls":{"contains":"mfa"}}', resource: "conditionalAccessPolicies", fields: ["grantControls.builtInControls"] },
-  { term: /\bconditional access polic(y|ies)\b[^.?]*\bblock/i, filter: 'blocks access: conditionalAccessPolicies where {"grantControls.builtInControls":{"contains":"block"}}', resource: "conditionalAccessPolicies", fields: ["grantControls.builtInControls"] },
-  { term: /\b(requires?|requiring) (a )?compliant devices?\b/i, filter: 'requires a compliant device: conditionalAccessPolicies where {"grantControls.builtInControls":{"contains":"compliantDevice"}}', resource: "conditionalAccessPolicies", fields: ["grantControls.builtInControls"] },
+  { term: /\b(requires?|requiring|enforces?|with) (mfa|multi-?factor( authentication)?)\b/i, filter: 'MFA as a grant control: conditionalAccessPolicies where {"grantControls.builtInControls":{"contains":"mfa"}}; with grantControls.operator OR and other controls it is one option, not a requirement', resource: "conditionalAccessPolicies", fields: ["grantControls.builtInControls"], where: { "grantControls.builtInControls": { contains: "mfa" } } },
+  { term: /\bconditional access polic(y|ies)\b[^.?]*\bblock/i, filter: 'blocks access: conditionalAccessPolicies where {"grantControls.builtInControls":{"contains":"block"}}', resource: "conditionalAccessPolicies", fields: ["grantControls.builtInControls"], where: { "grantControls.builtInControls": { contains: "block" } }, words: /\bblock\w*/gi },
+  { term: /\b(requires?|requiring) (a )?compliant devices?\b/i, filter: 'compliant device as a grant control: conditionalAccessPolicies where {"grantControls.builtInControls":{"contains":"compliantDevice"}}; with grantControls.operator OR and other controls it is one option, not a requirement', resource: "conditionalAccessPolicies", fields: ["grantControls.builtInControls"], where: { "grantControls.builtInControls": { contains: "compliantDevice" } } },
   // A compliance policy's platform is its Graph type: "Windows compliance policies" was answered with all of them.
-  { term: /\bcompliance polic(y|ies)\b[^.?]*\b(windows|ios|ipados|android|macos)\b|\b(windows|ios|ipados|android|macos)\b[^.?]*\bcompliance polic(y|ies)\b/i, filter: 'compliance policy platform: deviceCompliancePolicies where {"@odata.type":{"contains":"windows"}} (or "ios", "android", "macOS")', resource: "deviceCompliancePolicies", fields: ["@odata.type"] },
+  { term: /\bcompliance polic(y|ies)\b[^.?]*\b(windows|ios|ipados|android|macos)\b|\b(windows|ios|ipados|android|macos)\b[^.?]*\bcompliance polic(y|ies)\b/i, filter: 'compliance policy platform: deviceCompliancePolicies where {"@odata.type":{"contains":"windows"}} (or "ios", "android", "macOS")', resource: "deviceCompliancePolicies", fields: ["@odata.type"], words: /$^/g },
   // A publisher is written in several ways ("Microsoft", "Microsoft Corporation"): match the name as part of the value.
   { term: /\b(published|made|developed|released) by\b|\bpublishers?\b|\bvendors?\b/i, filter: 'publisher: detectedApps where {"publisher":{"contains":"<name>"}}; contains, because one publisher has several spellings', resource: "detectedApps", fields: ["publisher"] },
   // Directory audit operations are named in activityDisplayName; operationType "Delete" also covers devices and groups.
-  { term: /\b(deleted|removed) users?\b|\busers? (was |were |got )?(deleted|removed)\b|\buser deletions?\b/i, filter: 'deleted user in the audit log: directoryAudits where {"activityDisplayName":"Delete user"}', resource: "directoryAudits", fields: ["activityDisplayName"] },
-  { term: /\bpassword resets?\b|\breset (a |the |their |user )?passwords?\b|\bpasswords? (was |were )?reset\b/i, filter: 'password reset in the audit log: directoryAudits where {"activityDisplayName":{"contains":"password"}}', resource: "directoryAudits", fields: ["activityDisplayName"] },
-  { term: /\breport[- ]only\b/i, filter: 'report-only: conditionalAccessPolicies where {"state":"enabledForReportingButNotEnforced"}', resource: "conditionalAccessPolicies", fields: ["state"] },
-  { term: /\b(unresolved|open|not resolved|not closed)\b[^.?]*\balerts?\b|\balerts?\b[^.?]*\b(unresolved|open|not resolved|not closed)\b/i, filter: 'unresolved alert: securityAlerts where {"status":{"neq":"resolved"}}', resource: "securityAlerts", fields: ["status"] },
-  { term: /\b(unresolved|open|not resolved|not closed)\b[^.?]*\bincidents?\b|\bincidents?\b[^.?]*\b(unresolved|open|not resolved|not closed)\b/i, filter: 'open incident: securityIncidents where {"status":"active"}', resource: "securityIncidents", fields: ["status"] },
-  { term: /\b(current|latest|today'?s|our)\b[^.?]*\bsecure score\b|\bsecure score\b[^.?]*\b(now|today|currently)\b/i, filter: 'current Secure Score: query_cache secureScores with sort {"field":"createdDateTime","direction":"desc"} and limit 1; state currentScore of maxScore', resource: "secureScores", fields: [], sort: { field: "createdDateTime", direction: "desc", limit: 1 } },
-  { term: /\bsecure score\b[^.?]*\b(most|biggest|largest|highest|best)\b|\b(most|biggest|largest|highest|best)\b[^.?]*\bsecure score\b/i, filter: 'Secure Score action worth the most: query_cache secureScoreControlProfiles with sort {"field":"maxScore","direction":"desc"}', resource: "secureScoreControlProfiles", fields: [], sort: { field: "maxScore", direction: "desc", limit: 5 } },
+  { term: /\b(deleted|removed) users?\b|\busers? (was |were |got )?(deleted|removed)\b|\buser deletions?\b/i, filter: 'deleted user in the audit log: directoryAudits where {"activityDisplayName":"Delete user"}', resource: "directoryAudits", fields: ["activityDisplayName"], where: { activityDisplayName: "Delete user" } },
+  { term: /\bpassword resets?\b|\breset (a |the |their |user )?passwords?\b|\bpasswords? (was |were )?reset\b/i, filter: 'password reset in the audit log: directoryAudits where {"activityDisplayName":{"contains":"password"}}', resource: "directoryAudits", fields: ["activityDisplayName"], hint: true },
+  { term: /\breport[- ]only\b/i, filter: 'report-only: conditionalAccessPolicies where {"state":"enabledForReportingButNotEnforced"}', resource: "conditionalAccessPolicies", fields: ["state"], where: { state: "enabledForReportingButNotEnforced" } },
+  { term: /\b(unresolved|open|not resolved|not closed)\b[^.?]*\balerts?\b|\balerts?\b[^.?]*\b(unresolved|open|not resolved|not closed)\b/i, filter: 'unresolved alert: securityAlerts where {"status":{"neq":"resolved"}}', resource: "securityAlerts", fields: ["status"], where: { status: { neq: "resolved" } }, words: /\b(?:still )?(?:unresolved|open|not resolved|not closed)\b/gi },
+  { term: /\b(unresolved|open|not resolved|not closed)\b[^.?]*\bincidents?\b|\bincidents?\b[^.?]*\b(unresolved|open|not resolved|not closed)\b/i, filter: 'open incident: securityIncidents where {"status":"active"}', resource: "securityIncidents", fields: ["status"], where: { status: "active" }, words: /\b(?:still )?(?:unresolved|open|not resolved|not closed)\b/gi },
+  { term: /\b(current|latest|today'?s)\b[^.?]*\bsecure score\b|\bsecure score\b[^.?]*\b(now|today|currently)\b|^\s*what(?:'s| is) our secure score\b/i, filter: 'current Secure Score: query_cache secureScores with sort {"field":"createdDateTime","direction":"desc"} and limit 1; state currentScore of maxScore', resource: "secureScores", fields: [], sort: { field: "createdDateTime", direction: "desc", limit: 1 } },
+  { term: /\bsecure score\b[^.?]*\b(most|biggest|largest|highest|best)\b|\b(most|biggest|largest|highest|best)\b[^.?]*\bsecure score\b/i, filter: 'Secure Score action worth the most: query_cache secureScoreControlProfiles with sort {"field":"maxScore","direction":"desc"}; a category the question names ("Identity") is a where filter on controlCategory', resource: "secureScoreControlProfiles", fields: [], sort: { field: "maxScore", direction: "desc", limit: 5, filter: true } },
   // On the real tenant the 4B listed "guests not signed in for 90 days" without the guest filter, and split
   // "which application had the most sign-ins" by the resource the app called.
-  { term: /\bguests?\b/i, filter: 'guest: users where {"userType":"Guest"}', resource: "users", fields: ["userType"] },
-  { term: /(?<!client )\b(apps?|applications?)\b.*\b(sign[- ]?ins?|log[- ]?ins?|log[- ]?ons?)\b|\b(sign[- ]?ins?|log[- ]?ins?|log[- ]?ons?)\b.*(?<!client )\b(apps?|applications?)\b/i, filter: 'application signed in to: signIns field appDisplayName; resourceDisplayName is the API that app called', resource: "signIns", fields: [] },
+  { term: /\bguests?\b/i, filter: 'guest: users where {"userType":"Guest"}', resource: "users", fields: ["userType"], where: { userType: "Guest" }, rows: true },
+  { term: /(?<!client )\b(apps?|applications?)\b.*\b(sign[- ]?ins?|log[- ]?ins?|log[- ]?ons?)\b|\b(sign[- ]?ins?|log[- ]?ins?|log[- ]?ons?)\b.*(?<!client )\b(apps?|applications?)\b/i, filter: 'application signed in to: signIns field appDisplayName; resourceDisplayName is the API that app called', resource: "signIns", fields: [], group: "appDisplayName", words: /\b(?:apps?|applications?)\b/gi },
   // One user has many sign-in rows: the 4B read 8 raw rows (14k characters) and miscounted them per user. The note
   // alone changed nothing in the app, so the reply schema also requires a grouped count (see questionShape).
-  { term: /\b(which|what) (users?|accounts?|people)\b.*\b(sign(ed)?[- ]?ins?|log(ged)?[- ]?ins?|locked)\b|\bwho\b.*\b(sign(ed)?[- ]?in|logged[- ]?in|locked)/i, filter: 'users in sign-in logs: count_cached on signIns with groupBy ["userPrincipalName"] names each user once with an exact count', resource: "signIns", fields: [], grouped: true },
-  { term: /\b(microsoft 365|m365|office 365|unified) groups?\b/i, filter: 'Microsoft 365 group: groups where {"isMicrosoft365Group":true}', resource: "groups", fields: ["isMicrosoft365Group"] },
-  { term: /\bsecurity groups?\b/i, filter: 'security group: groups where {"securityEnabled":true,"isMicrosoft365Group":false}', resource: "groups", fields: ["securityEnabled", "isMicrosoft365Group"] },
-  { term: /\bsecurity[- ]enabled\b/i, filter: 'security enabled: groups where {"securityEnabled":true}', resource: "groups", fields: ["securityEnabled"] },
-  { term: /\b(failed|unsuccessful|failing)\s+(sign[- ]?ins?|log[- ]?ins?|log[- ]?ons?)\b|\b(sign[- ]?ins?|log[- ]?ins?)\s+(that\s+)?(failed|were unsuccessful)\b|\bsign[- ]?in (errors?|failures?)\b|\bcould(n'?t| not) sign in\b/i, filter: 'failed sign-in: signIns where {"status.errorCode":{"neq":0}}; conditionalAccessStatus is only the policy outcome', resource: "signIns", fields: ["status.errorCode"] },
-  { term: /\b(wrong|bad|invalid|incorrect) (password|credentials)\b/i, filter: 'wrong password: signIns where {"status.errorCode":50126}', resource: "signIns", fields: ["status.errorCode"] },
-  { term: /\blocked(-| )out\b|\blocked accounts?\b|\baccounts? (is |was |were )?locked\b|\block-?outs?\b/i, filter: 'locked account: signIns where {"status.errorCode":50053}', resource: "signIns", fields: ["status.errorCode"] },
-  { term: /\b(blocked|denied) by conditional access\b|\bconditional access (blocked|block|denied)/i, filter: 'blocked by Conditional Access: signIns where {"conditionalAccessStatus":"failure"}', resource: "signIns", fields: ["conditionalAccessStatus"] },
+  { term: /\b(which|what) (users?|accounts?|people)\b.*\b(sign(ed)?[- ]?ins?|log(ged)?[- ]?ins?|locked)\b|\bwho\b.*\b(sign(ed)?[- ]?in|logged[- ]?in|locked)/i, filter: 'users in sign-in logs: count_cached on signIns with groupBy ["userPrincipalName"] names each user once with an exact count', resource: "signIns", fields: [], group: "userPrincipalName", words: /\b(?:users?|accounts?|people)\b/gi, grouped: true },
+  { term: /\b(microsoft 365|m365|office 365|unified) groups?\b/i, filter: 'Microsoft 365 group: groups where {"isMicrosoft365Group":true}', resource: "groups", fields: ["isMicrosoft365Group"], where: { isMicrosoft365Group: true } },
+  { term: /\bsecurity groups?\b/i, filter: 'security group: groups where {"securityEnabled":true,"isMicrosoft365Group":false}', resource: "groups", fields: ["securityEnabled", "isMicrosoft365Group"], where: { securityEnabled: true, isMicrosoft365Group: false } },
+  { term: /\bsecurity[- ]enabled\b/i, filter: 'security enabled: groups where {"securityEnabled":true}', resource: "groups", fields: ["securityEnabled"], where: { securityEnabled: true } },
+  { term: /\b(failed|unsuccessful|failing)\s+(sign[- ]?ins?|log[- ]?ins?|log[- ]?ons?)\b|\b(sign[- ]?ins?|log[- ]?ins?)\s+(that\s+)?(failed|were unsuccessful)\b|\bsign[- ]?in (errors?|failures?)\b|\bcould(n'?t| not) sign in\b/i, filter: 'failed sign-in: signIns where {"status.errorCode":{"neq":0}}; conditionalAccessStatus is only the policy outcome', resource: "signIns", fields: ["status.errorCode"], where: { "status.errorCode": { neq: 0 } } },
+  // "How many sign-ins succeeded?" was counted with no filter on the real 4B, four runs out of four.
+  { term: /\b(successful|succeeded)\s+(sign[- ]?ins?|log[- ]?ins?|log[- ]?ons?)\b|\b(sign[- ]?ins?|log[- ]?ins?|log[- ]?ons?)\s+(that\s+)?(succeeded|were successful|was successful)\b|\bsuccessfully (signed|logged) (in|on)\b/i, filter: 'successful sign-in: signIns where {"status.errorCode":0}', resource: "signIns", fields: ["status.errorCode"], where: { "status.errorCode": 0 } },
+  { term: /\b(wrong|bad|invalid|incorrect) (password|credentials)\b/i, filter: 'wrong password: signIns where {"status.errorCode":50126}', resource: "signIns", fields: ["status.errorCode"], where: { "status.errorCode": 50126 } },
+  { term: /\blocked(-| )out\b|\blocked accounts?\b|\baccounts? (is |was |were )?locked\b|\block-?outs?\b/i, filter: 'locked account: signIns where {"status.errorCode":50053}', resource: "signIns", fields: ["status.errorCode"], where: { "status.errorCode": 50053 } },
+  { term: /\b(blocked|denied) by conditional access\b|\bconditional access (blocked|block|denied)/i, filter: 'blocked by Conditional Access: signIns where {"conditionalAccessStatus":"failure"}', resource: "signIns", fields: ["conditionalAccessStatus"], where: { conditionalAccessStatus: "failure" } },
 ];
 
 /** Only unambiguous periods: "in the last 30 days" and "not signed in for 90 days"; anything else gets no note. */
 const RECENT_DAYS = /\b(?:in the |within the |over the |during the )?(?:last|past)\s+(\d+)\s+days?\b|\bwithin\s+(\d+)\s+days?\b/i;
-const IDLE_DAYS = /\b(?:not|never|haven'?t|hasn'?t|no)\s+(?:been\s+)?(?:signed in|logged in|log(?:ged)? on|synced|checked in|used|active)\s+(?:for|in)\s+(?:the\s+)?(?:last\s+|past\s+)?(\d+)\s+days?\b|\binactive (?:for|in) (?:the )?(?:last |past )?(\d+)\s+days?\b|\bolder than (\d+)\s+days?\b|\bmore than (\d+)\s+days? ago\b/i;
+const IDLE_DAYS = /\b(?:not|never|haven'?t|hasn'?t|no)\s+(?:been\s+)?(?:signed in|logged in|log(?:ged)? on|synced|checked in|used|active)\s+(?:for|in)\s+(?:at least\s+|more than\s+|over\s+)?(?:the\s+)?(?:last\s+|past\s+)?(\d+)\s+days?\b|\binactive (?:for|in) (?:the )?(?:last |past )?(\d+)\s+days?\b|\bolder than (\d+)\s+days?\b|\bmore than (\d+)\s+days? ago\b/i;
 
 /**
  * The date fields a day window can mean, per resource and kind of event, from
@@ -1234,7 +1334,7 @@ function plannedDateFields(input: RunAgenticChatInput): string[] {
  * terms and its day window name must be filtered on. Field names only, from
  * the fixed lists above; never a tenant value.
  */
-export function questionShape(question: string, dateFields: readonly string[] = []): { countOnly: boolean; grouped: boolean; listRows: boolean; requiredFilters: Record<string, string[]>; sortedReads: Record<string, { field: string; direction: "asc" | "desc"; limit: number }> } {
+export function questionShape(question: string, dateFields: readonly string[] = []): { countOnly: boolean; grouped: boolean; listRows: boolean; requiredFilters: Record<string, string[]>; sortedReads: Record<string, { field: string; direction: "asc" | "desc"; limit: number; filter?: boolean }> } {
   const requiredFilters: Record<string, string[]> = {};
   const require = (resource: string, field: string) => {
     const fields = (requiredFilters[resource] ??= []);
@@ -1250,7 +1350,8 @@ export function questionShape(question: string, dateFields: readonly string[] = 
   // A term whose answer is the top of a sort (the action with the highest score) is not a grouped count.
   const sortedReads = Object.fromEntries(TERM_LINKS.filter(link => link.sort && link.term.test(question)).map(link => [link.resource, link.sort!]));
   const sorted = Object.keys(sortedReads).length > 0;
-  const grouped = !sorted && ((/\b(most|least|fewest|per|break ?down|broken down|each)\b/i.test(question) && !/\b(most|least) recent/i.test(question))
+  // "At least 30 days" and "at most 10" compare a number; they ask for no largest or smallest group.
+  const grouped = !sorted && ((/\b(?<!at )(most|least)\b|\b(fewest|per|break ?down|broken down|each)\b/i.test(question) && !/\b(most|least) recent/i.test(question))
     || TERM_LINKS.some(link => link.grouped && link.term.test(question)));
   return { countOnly: grouped || (asksCount && !/\b(which|who|list|name them)\b/i.test(question)), grouped, listRows: asksRows && !grouped, requiredFilters, sortedReads };
 }
@@ -1262,12 +1363,20 @@ export function questionShape(question: string, dateFields: readonly string[] = 
  */
 export function unaskedOutcomeNote(question: string): string {
   if (!/\b(sign[- ]?ins?|log[- ]?ins?|log[- ]?ons?)\b/i.test(question)) return "";
-  if (/fail|success|error|wrong|invalid|incorrect|lock|block|denied|reject|refus|password|credential|mfa|result|outcome|status|reason|could(n'?t| not)|unable|problem|issue/i.test(question)) return "";
+  if (/fail|succe|error|code|wrong|invalid|incorrect|lock|block|denied|reject|refus|password|credential|mfa|result|outcome|status|reason|could(n'?t| not)|unable|problem|issue/i.test(question)) return "";
   return "The question names no sign-in result: count all sign-ins, successful and failed, with no filter on status.errorCode.";
 }
 
 export function termLinks(question: string, dateFields: readonly string[] = []): string {
-  const links = TERM_LINKS.filter(link => link.term.test(question)).map(link => link.filter);
+  // A negated term gets its complement, or no line at all: the term's own filter would be the opposite of the
+  // question ("not hybrid joined" was counted as trustType AzureAd or Workplace by the 4B, two runs of three).
+  const links = TERM_LINKS.flatMap(link => {
+    const match = link.term.exec(question);
+    if (!match) return [];
+    const negated = negatedTerm(link, question, match);
+    if (!negated) return [link.filter];
+    return negated.where ? [`not ${link.filter.slice(0, link.filter.indexOf(":"))}: ${link.resource} where ${JSON.stringify(negated.where)}`] : [];
+  });
   // A period relative to today is a day window on the date field, which the host resolves from its clock.
   const idle = IDLE_DAYS.exec(question);
   const recent = idle ? undefined : RECENT_DAYS.exec(question);
@@ -1282,6 +1391,74 @@ export function termLinks(question: string, dateFields: readonly string[] = []):
     links.push(`${label}: ${filters.length ? filters.join(" or ") : `${window} on the date field`}`);
   }
   return links.length ? `Terms in this question and their cache filters: ${links.join("; ")}.` : "";
+}
+
+/** The verbs that say which date a period is about, per kind of event: a day-window filter accounts for them. */
+const EVENT_WORDS: Readonly<Record<DateEvent, readonly string[]>> = {
+  modified: ["modified", "updated", "edited"],
+  event: ["changes", "change", "changed", "events"],
+  signIn: ["signed", "logged", "sign", "log", "in", "on", "inactive", "active"],
+  sync: ["synced", "sync", "checked", "check", "in"],
+  created: ["added", "created", "enrolled"],
+};
+
+/** A negation right before a term: "not hybrid joined", "non-guest", "aren't locked out". */
+const NEGATED_BEFORE = /(?:\b(?:non|not|no|never|without|except|excluding|other than)|n't)[-\s]*$/i;
+
+/**
+ * The filter of a negated term, when the term is one value of one field:
+ * "not hybrid joined" is every trustType but ServerAd. A term that is a
+ * comparison already, or several fields, has no such complement.
+ */
+function negatedTerm(link: TermLink, question: string, match: RegExpExecArray): { start: number; where?: Record<string, unknown> } | undefined {
+  // A term that reaches over other words is negated at its own word ("alerts that are not unresolved").
+  const own = link.words ? [...match[0].matchAll(link.words)][0] : undefined;
+  const before = NEGATED_BEFORE.exec(question.slice(0, match.index + (own?.index ?? 0)));
+  if (!before) return undefined;
+  const entries = Object.entries(link.where ?? {});
+  const [field, value] = entries[0] ?? [];
+  const where = entries.length !== 1 || field === undefined ? undefined
+    : typeof value === "boolean" ? { [field]: !value }
+      : typeof value === "string" || typeof value === "number" ? { [field]: { neq: value } } : undefined;
+  return { start: before.index, ...(where ? { where } : {}) };
+}
+
+/** The known terms a question contains, with the filter or grouping each one fixes, for the code-answer check. */
+export function knownTerms(question: string): KnownTerm[] {
+  return TERM_LINKS.flatMap((link): KnownTerm[] => {
+    const match = link.term.exec(question);
+    if (!match) return [];
+    const start = match.index;
+    // Only the term's own words: a pattern that reaches over other words ("incidents ... high severity ... open")
+    // does not account for them.
+    const own = link.words
+      ? [...match[0].matchAll(link.words)].map(found => [start + found.index, start + found.index + found[0].length] as const)
+      : [[start, start + match[0].length] as const];
+    const base = { resource: link.resource, fields: link.fields, ...(link.rows ? { rows: true } : {}) };
+    if (link.hint) return [{ ...base, text: match[0], start, spans: [], filter: link.filter, undecided: "is only a search hint" }];
+    const negated = negatedTerm(link, question, match);
+    if (negated) {
+      const first = own[0]?.[0] ?? start;
+      const from = Math.min(negated.start, first);
+      const text = question.slice(from, own.at(-1)?.[1] ?? start + match[0].length);
+      // With a complement the negation is part of the term; without one the term decides nothing.
+      return negated.where
+        ? [{ ...base, text, start: from, spans: [[negated.start, first] as const, ...own], filter: `${text}: ${link.resource} where ${JSON.stringify(negated.where)}`, where: negated.where }]
+        : [{ ...base, text, start: from, spans: [], filter: link.filter, undecided: "is negated" }];
+    }
+    return [{ ...base, text: match[0], start, spans: own, filter: link.filter, ...(link.where ? { where: link.where } : {}), ...(link.group ? { group: link.group } : {}) }];
+  });
+}
+
+/** The question's day window and the date field of a resource it is about, for the code-answer check. */
+export function questionWindow(question: string, resource: GraphCacheResourceKind): { kind: "recent" | "idle"; days: number; start: number; end: number; fields: string[]; words: readonly string[] } | undefined {
+  const idle = IDLE_DAYS.exec(question);
+  const match = idle ?? RECENT_DAYS.exec(question);
+  const days = Number(match?.slice(1).find(Boolean));
+  if (!match || !Number.isFinite(days)) return undefined;
+  const event = dateEvent(question);
+  const field = event ? DATE_FIELDS[resource]?.[event] : undefined;
+  return { kind: idle ? "idle" : "recent", days, start: match.index, end: match.index + match[0].length, fields: field ? [field] : [], words: event ? EVENT_WORDS[event] : [] };
 }
 
 const VALIDATION_ERROR = /\b(unsupported|has no change history|counts each timestamp separately|must be|is not a|not a .* field|invalid|unknown|is a tool parameter|needs a number|takes at most|is an object)\b/i;
@@ -1786,7 +1963,7 @@ function findBalancedJsonCandidates(text: string): string[] {
  * cache queries name only cached fields with values of the right type.
  * A docs question, or a tenant with nothing cached yet, decodes freely.
  */
-function localReplySchema(input: RunAgenticChatInput, questionKind: IntuneChatQuestionKind | undefined, firstRead: boolean): Record<string, unknown> | undefined {
+function localReplySchema(input: RunAgenticChatInput, questionKind: IntuneChatQuestionKind | undefined, firstRead: boolean, unread = false): Record<string, unknown> | undefined {
   if (questionKind === "docs" || input.noTenant) return undefined;
   // Every cached resource is typed, planned or not: the planner can miss a
   // resource the question needs, and its fields are known either way.
@@ -1803,6 +1980,10 @@ function localReplySchema(input: RunAgenticChatInput, questionKind: IntuneChatQu
     ...(firstRead ? { requiredFilters: shape.requiredFilters, requireGroupBy: shape.grouped, sortedReads: shape.sortedReads } : {}),
     // The classifying reply must carry the kind and its sources.
     requireKind: questionKind === undefined,
+    // A tenant question cannot be answered before a read: the loop rejects that answer (the no-evidence check,
+    // same conditions), so the turn is not offered. The 4B otherwise spent its first call stating a count from the
+    // prompt's row totals.
+    noFinal: unread && questionKind === "tenant" && !input.smallTalk,
     resources: typed,
     otherResources: GRAPH_CACHE_RESOURCES.map(entry => entry.resource).filter(resource => !typedNames.has(resource)),
     otherTools: [

@@ -1512,6 +1512,7 @@ function queryCache(ctx: IntuneChatToolContext, params: unknown): unknown {
     // An unfiltered read that pages through more rows than it returns gets an overview of the main dimensions.
     ...(result.totalCount > 0 ? valueCountsFor(ctx, resource, filters, selectedFields, !filters?.length && !selectedFields?.length && result.hasMore) : {}),
     ...numericExtremes(ctx, resource, filters, result.totalCount),
+    ...grantAlternatives(ctx, resource, filters, result.totalCount),
     ...widerTextMatches(ctx, resource, filters, result.totalCount),
     rows: result.rows.map((entry) => ({
       refreshedAt: entry.refreshedAt,
@@ -1696,6 +1697,9 @@ function valueInOtherField(ctx: IntuneChatToolContext, resource: GraphCacheResou
   return undefined;
 }
 
+/** An `in` filter takes at most 20 values, so that many same-named users can be resolved in one corrected count. */
+const RESOLVED_NAME_CAP = 20;
+
 /** A person's display name and the user principal names the users cache holds for it. */
 type ResolvedName = { displayName: string; userPrincipalNames: string[] };
 
@@ -1712,8 +1716,14 @@ function resolveDisplayName(ctx: IntuneChatToolContext, resource: GraphCacheReso
   if (!/\s/.test(name) || name.includes('@') || !/userPrincipalName$/i.test(filter.field)) return undefined;
   try {
     if (count([filter]) > 0) return undefined;
-    const users = ctx.store.countGraphCache({ tenantId: ctx.tenantId, resource: 'users', filters: [{ field: 'displayName', op: 'eq', value: name }], groupBy: [], listLimit: 5 });
-    const userPrincipalNames = (users.rows ?? []).map(row => (row as { userPrincipalName?: unknown }).userPrincipalName).filter((upn): upn is string => typeof upn === 'string' && upn.length > 0);
+    // The users cache is another resource: it is read only under its own grant, as a users query would be.
+    assertResourceGranted(ctx, 'users');
+    const users = ctx.store.countGraphCache({ tenantId: ctx.tenantId, resource: 'users', filters: [{ field: 'displayName', op: 'eq', value: name }], groupBy: [], listLimit: RESOLVED_NAME_CAP });
+    const rows = users.rows ?? [];
+    const userPrincipalNames = [...new Set(rows.map(row => (row as { userPrincipalName?: unknown }).userPrincipalName).filter((upn): upn is string => typeof upn === 'string' && upn.length > 0).map(upn => upn.toLowerCase()))];
+    // A corrected count is exact only over every user with the name: more users than the filter can hold, or one
+    // without a principal name, and no correction is offered.
+    if (users.total > rows.length || userPrincipalNames.length !== rows.length) return undefined;
     return userPrincipalNames.length ? { displayName: name, userPrincipalNames } : undefined;
   } catch {
     return undefined;
@@ -1832,6 +1842,9 @@ function countCached(ctx: IntuneChatToolContext, params: unknown): unknown {
     refreshedAtText: formatCacheRefreshTime(snapshot.refreshedAt, ctx.timestampLocale),
     ...(filters?.length ? { filters } : {}),
     ...(groupBy.length ? { groups: counted.groups } : {}),
+    // Rows with no value in a grouped field: they are in that field's "not reported" bucket, and are no group of their own.
+    ...(counted.missing ? { missingGroups: counted.missing, missingGroupsNote: "missingGroups counts the rows with no value in a grouped field. They are not a group: name the largest or the smallest among the real values, and report these rows separately." } : {}),
+    ...(groupBy.length > 1 ? { groupsNote: "Each groupBy field is counted on its own. These are not counts of combinations of the fields." } : {}),
     ...(comparison ? { comparison, comparisonNote: `${pinned} is filtered to one value, so groups holds only that one. comparison counts every ${pinned} value under the other filters: use it for the largest, the smallest or a split.` } : {}),
     ...(valueHint?.cachedValues.length ? { cachedValues: valueHint.cachedValues } : {}),
     ...(valueHint?.resolvedNames.length ? { resolvedNames: valueHint.resolvedNames } : {}),
@@ -1839,6 +1852,7 @@ function countCached(ctx: IntuneChatToolContext, params: unknown): unknown {
     ...(missingValues.length ? { missingValues } : {}),
     ...(!groupBy.length && counted.total > 0 ? valueCountsFor(ctx, resource, filters, undefined) : {}),
     ...numericExtremes(ctx, resource, filters, counted.total),
+    ...grantAlternatives(ctx, resource, filters, counted.total),
     ...widerTextMatches(ctx, resource, filters, counted.total),
     note: note ?? [valueHint?.text, missingValuesNote(missingValues), "Counts cover every cached row of this resource. State these numbers; do not count rows yourself. If they answer the admin's question, return the final answer now."].filter(Boolean).join(" "),
     ...(listed ? { returnedRows: listed.length, rows: listed } : { returnedRows: 0 }),
@@ -1951,13 +1965,17 @@ const ROW_LABEL_KEYS = ["displayName", "name", "title", "deviceName", "userPrinc
  * (deviceCount, settingCount, maxScore), over every matching row. "Which
  * detected app is on the most devices" was answered from a grouped list of
  * rows read by eye, and a real tenant has more rows than a result lists.
- * Fields with at least three distinct numbers qualify, never codes or ids.
+ * Every numeric field qualifies, never codes or ids: a measure with one
+ * value (every app on one device) still answers "the most", as a tie.
+ * Each end names at most three rows and says when more rows tie with them.
  */
 function numericExtremes(ctx: IntuneChatToolContext, resource: GraphCacheResourceKind, filters: readonly GraphCacheQueryPredicate[] | undefined, total: number): { extremes?: Record<string, unknown>; extremesNote?: string } {
   if (total < 2) return {};
   const measures = (ctx.store.graphCacheSchema(ctx.tenantId, resource)?.fields ?? [])
-    .filter(field => field.types.length === 1 && field.types[0] === "number" && field.filled > 0 && (field.values === undefined || field.values.length >= 3)
+    .filter(field => field.types.length === 1 && field.types[0] === "number" && field.filled > 0
       && !/(code|id|version)$/i.test(field.path) && !(filters ?? []).some(filter => filter.field === field.path && filter.op === "eq"))
+    // Measures that vary come first, so a constant field does not take a place from one that ranks rows.
+    .sort((a, b) => (b.values?.length ?? Number.MAX_SAFE_INTEGER) - (a.values?.length ?? Number.MAX_SAFE_INTEGER))
     .slice(0, EXTREME_FIELDS);
   if (!measures.length) return {};
   const label = (row: unknown) => {
@@ -1967,20 +1985,53 @@ function numericExtremes(ctx: IntuneChatToolContext, resource: GraphCacheResourc
   };
   try {
     const extremes = Object.fromEntries(measures.flatMap(field => {
+      const read = (row: Record<string, unknown>) => field.path.split(".").reduce<unknown>((current, key) => (current && typeof current === "object" ? (current as Record<string, unknown>)[key] : undefined), row);
       const end = (direction: "asc" | "desc") => {
-        const rows = ctx.store.queryGraphCache({ tenantId: ctx.tenantId, resource, filters: [...(filters ?? []), { field: field.path, op: "neq", value: null }], sort: { field: field.path, direction }, limit: 3 }).rows.map(entry => entry.row as Record<string, unknown>);
-        const value = field.path.split(".").reduce<unknown>((current, key) => (current && typeof current === "object" ? (current as Record<string, unknown>)[key] : undefined), rows[0]);
+        // One row more than is named, to see whether the tie goes on.
+        const rows = ctx.store.queryGraphCache({ tenantId: ctx.tenantId, resource, filters: [...(filters ?? []), { field: field.path, op: "neq", value: null }], sort: { field: field.path, direction }, limit: EXTREME_ROWS + 1 }).rows.map(entry => entry.row as Record<string, unknown>);
+        const value = read(rows[0] ?? {});
         if (typeof value !== "number") return undefined;
-        const tied = rows.filter(row => field.path.split(".").reduce<unknown>((current, key) => (current && typeof current === "object" ? (current as Record<string, unknown>)[key] : undefined), row) === value);
-        return { value, rows: tied.map(label).filter(Boolean) };
+        const tied = rows.filter(row => read(row) === value);
+        return { value, rows: tied.slice(0, EXTREME_ROWS).map(label).filter(Boolean), ...(tied.length > EXTREME_ROWS ? { moreTied: true } : {}) };
       };
       const highest = end("desc");
       const lowest = end("asc");
-      return highest && lowest && highest.value !== lowest.value ? [[field.path, { highest, lowest }]] : [];
+      return highest && lowest ? [[field.path, { highest, lowest }]] : [];
     }));
     return Object.keys(extremes).length
-      ? { extremes, extremesNote: "extremes names the rows with the highest and the lowest value of each numeric field over all matching rows. Use it for the most, the fewest, the largest or the smallest; never pick them from listed rows." }
+      ? { extremes, extremesNote: `extremes names the rows with the highest and the lowest value of each numeric field over all matching rows, at most ${EXTREME_ROWS} per end; moreTied means more rows share that value. Use it for the most, the fewest, the largest or the smallest; never pick them from listed rows or from group sizes.` }
       : {};
+  } catch {
+    return {};
+  }
+}
+
+const EXTREME_ROWS = 3;
+
+const GRANT_POLICY_CAP = 200;
+
+/**
+ * A Conditional Access policy whose grant operator is OR is satisfied by
+ * any one of its controls. A filter on one control ("mfa" in
+ * builtInControls) therefore also matches policies that only offer it as
+ * an option, and "requires MFA" stated from that count would be wrong for
+ * them. The result says how many of the matching policies are of that kind
+ * and names them. Policies it cannot read in full are said, not guessed.
+ */
+function grantAlternatives(ctx: IntuneChatToolContext, resource: GraphCacheResourceKind, filters: readonly GraphCacheQueryPredicate[] | undefined, total: number): { grantAlternatives?: { rows?: number; names?: string[]; note: string } } {
+  if (resource !== "conditionalAccessPolicies" || total === 0 || !filters?.some(filter => filter.field === "grantControls.builtInControls" && filter.op !== "neq")) return {};
+  try {
+    const rows = ctx.store.countGraphCache({ tenantId: ctx.tenantId, resource, filters: [...filters], groupBy: [], listLimit: GRANT_POLICY_CAP }).rows ?? [];
+    if (rows.length < total) return { grantAlternatives: { note: "Whether the control is required or only one option (grant operator OR with other controls) was not checked for every matching policy." } };
+    const optional = rows.filter(row => {
+      const grant = (row as { grantControls?: { operator?: unknown; builtInControls?: unknown; customAuthenticationFactors?: unknown; termsOfUse?: unknown; authenticationStrength?: unknown } }).grantControls;
+      const size = (value: unknown) => (Array.isArray(value) ? value.length : 0);
+      const controls = size(grant?.builtInControls) + size(grant?.customAuthenticationFactors) + size(grant?.termsOfUse) + (grant?.authenticationStrength ? 1 : 0);
+      return String(grant?.operator ?? "").toUpperCase() === "OR" && controls > 1;
+    });
+    if (!optional.length) return {};
+    const names = optional.map(row => String((row as { displayName?: unknown }).displayName ?? "")).filter(Boolean).slice(0, 20);
+    return { grantAlternatives: { rows: optional.length, ...(names.length ? { names } : {}), note: `In ${optional.length} of the matching ${optional.length === 1 ? "policy" : "policies"} the grant operator is OR with other controls, so this control is one option there and not a requirement. Say so; do not call it required in those.` } };
   } catch {
     return {};
   }
@@ -2000,8 +2051,11 @@ const MANY_VALUED_DIMENSIONS = new Set(["appDisplayName", "resourceDisplayName",
  */
 function missingComparisonValues(ctx: IntuneChatToolContext, resource: GraphCacheResourceKind, filters: GraphCacheQueryPredicate[] | undefined): Array<{ field: string; rows: number; names?: string[] }> {
   if (!filters?.length) return [];
-  // Only upper bounds: "not since a date" should include rows with no date; "since a date" rightly excludes them.
-  const upperBounds = filters.filter(filter => filter.op === "lt" || filter.op === "lte");
+  // Only upper bounds: "not since a date" should include rows with no date; "since a date" rightly excludes them,
+  // and the end of a "within the last N days" window is not such a bound.
+  // "Not this value" leaves rows with no value out as well: SQL compares nothing to them. They are reported the same way.
+  const upperBounds = filters.filter(filter => ((filter.op === "lt" || filter.op === "lte") && !RECENT_WINDOW_ENDS.has(filter))
+    || (filter.op === "neq" && filter.value !== null && filter.value !== ""));
   return [...new Map(upperBounds.map(filter => [filter.field, filter])).values()].flatMap(filter => {
     // Other bounds on the same field would contradict IS NULL and always count zero.
     const others = filters.filter(other => other.field !== filter.field);
@@ -2664,6 +2718,8 @@ function filtersParam(params: unknown): GraphCacheQueryPredicate[] | undefined {
       : undefined;
   if (!record) return undefined;
   const predicates: GraphCacheQueryPredicate[] = [];
+  // One clock reading per call: both ends of a day window come from it.
+  const now = Date.now();
 
   // A where value can also be an operator object such as
   // { lastSyncDateTime: { lt: "2026-05-20" } }, the shape models reach
@@ -2687,7 +2743,13 @@ function filtersParam(params: unknown): GraphCacheQueryPredicate[] | undefined {
         // the model never computes a cutoff date itself.
         if (RELATIVE_DAY_OPERATORS.has(rawOp)) {
           if (typeof opValue !== "number" || !Number.isFinite(opValue) || opValue < 0) throw new Error(`${rawOp} needs a number of days, for example {"${rawOp}":30}.`);
-          predicates.push({ field, op: rawOp === "withinLastDays" ? "gte" : "lt", value: new Date(Date.now() - opValue * 86_400_000).toISOString() });
+          predicates.push({ field, op: rawOp === "withinLastDays" ? "gte" : "lt", value: new Date(now - opValue * 86_400_000).toISOString() });
+          // "Within the last N days" ends now: a timestamp in the future (a scheduled expiry, a skewed clock) is not recent.
+          if (rawOp === "withinLastDays") {
+            const end: GraphCacheQueryPredicate = { field, op: "lte", value: new Date(now).toISOString() };
+            RECENT_WINDOW_ENDS.add(end);
+            predicates.push(end);
+          }
           continue;
         }
         const op = rawOp.replace(/^\$/, "");
@@ -2763,6 +2825,9 @@ function filtersParam(params: unknown): GraphCacheQueryPredicate[] | undefined {
   }
   return predicates.length > 0 ? predicates : undefined;
 }
+
+/** The "until now" end of a recent day window: a bound the host added, not one the question asked for. */
+const RECENT_WINDOW_ENDS = new WeakSet<GraphCacheQueryPredicate>();
 
 /** Day windows relative to now: {"lastSyncDateTime":{"olderThanDays":30}}. */
 const RELATIVE_DAY_OPERATORS = new Set(["withinLastDays", "olderThanDays"]);

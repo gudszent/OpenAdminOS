@@ -1676,7 +1676,7 @@ describe("term links", () => {
     assert.equal(dateEvent("How many configuration policies were modified in the last 30 days?"), "modified");
     // The answer to these is the top of a sort, so the reply schema offers only that read.
     assert.deepEqual(questionShape("What is our current Secure Score?").sortedReads, { secureScores: { field: "createdDateTime", direction: "desc", limit: 1 } });
-    assert.deepEqual(questionShape("Which Secure Score action would raise the score most?").sortedReads, { secureScoreControlProfiles: { field: "maxScore", direction: "desc", limit: 5 } });
+    assert.deepEqual(questionShape("Which Secure Score action would raise the score most?").sortedReads, { secureScoreControlProfiles: { field: "maxScore", direction: "desc", limit: 5, filter: true } });
     // "client app" is clientAppUsed, another field.
     assert.equal(termLinks("How many sign-ins were there for each client app?"), "");
     assert.match(termLinks("Which guests have not signed in for 90 days?"), /olderThanDays":90/);

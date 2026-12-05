@@ -297,8 +297,11 @@ describe("Intune Chat read-only tools", () => {
       assert.match(await error({ where: { riskLevelAggregated: "high" } }), /No cached signIns row has a value for riskLevelAggregated/);
       // A tool parameter written inside where is an error that says where it goes, never a silent rewrite.
       assert.match(await error({ where: { riskState: "none", groupBy: ["riskState"] } }), /groupBy is a tool parameter, not a signIns field\. Put it next to where/);
-      // Text equality ignores a trailing period.
-      assert.equal(((await executeIntuneChatTool(ctx, "count_cached", { resource: "signIns", where: { "status.failureReason": "Invalid username or password" } })).result as { totalCount: number }).totalCount, 1);
+      // Text equality is exact apart from case: a value that misses by its trailing period matches nothing, and the
+      // result carries the count for the text as part of the cached value.
+      const period = (await executeIntuneChatTool(ctx, "count_cached", { resource: "signIns", where: { "status.failureReason": "Invalid username or password" } })).result as { totalCount: number; correctedCount?: number };
+      assert.equal(period.totalCount, 0);
+      assert.equal(period.correctedCount, 1);
       // Text equality ignores case.
       assert.equal(((await executeIntuneChatTool(ctx, "count_cached", { resource: "signIns", where: { riskState: "ATRISK" } })).result as { totalCount: number }).totalCount, 1);
       // A field both filtered to one value and grouped gives one group: the count over every value of it comes along.

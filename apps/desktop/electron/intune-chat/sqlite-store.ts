@@ -2605,10 +2605,15 @@ export class IntelligenceSqliteStore {
       args.push(...built.args);
     }
 
-    const sortField = input.sort?.field
-      ? graphCacheFieldSql(input.sort.field)
-      : "COALESCE(last_seen_at, refreshed_at)";
     const sortDirection = input.sort?.direction === "asc" ? "ASC" : "DESC";
+    // A timestamp field sorts by its instant ("12:00:00Z" is earlier than "12:00:00.500Z" and later as text);
+    // rows without a readable time (no value, or text that is no time) come last in either direction.
+    const sortSql = input.sort?.field ? graphCacheFieldSql(input.sort.field) : undefined;
+    const sortsTime = Boolean(input.sort?.field) && Boolean(this.graphCacheSchema(input.tenantId, input.resource)?.fields
+      .some((field) => field.path === input.sort!.field && field.types.includes("datetime")));
+    const sortField = sortSql
+      ? (sortsTime ? `julianday(${sortSql}) IS NULL, julianday(${sortSql}) ${sortDirection}, ${sortSql}` : sortSql)
+      : "COALESCE(last_seen_at, refreshed_at)";
     const sql = `
       SELECT raw_json, refreshed_at, COUNT(*) OVER () AS total_count
       FROM graph_resources
@@ -2650,7 +2655,7 @@ export class IntelligenceSqliteStore {
     groupBy?: string[];
     ids?: string[];
     listLimit?: number;
-  }): { total: number; groups: Record<string, Record<string, number>>; rows?: unknown[] } {
+  }): { total: number; groups: Record<string, Record<string, number>>; missing?: Record<string, number>; rows?: unknown[] } {
     const where: string[] = ["tenant_id = ?", "resource = ?"];
     const args: Array<string | number> = [input.tenantId, input.resource];
     for (const predicate of input.filters ?? []) {
@@ -2667,6 +2672,7 @@ export class IntelligenceSqliteStore {
       .prepare(`SELECT COUNT(*) AS total FROM graph_resources WHERE ${clause}`)
       .get(...args) as unknown as { total: number } | undefined)?.total ?? 0;
     const groups: Record<string, Record<string, number>> = {};
+    const missing: Record<string, number> = {};
     for (const field of input.groupBy ?? []) {
       const expression = graphCacheFieldSql(field);
       // JSON booleans read back as 1 and 0; the bucket keeps true and false.
@@ -2677,12 +2683,16 @@ export class IntelligenceSqliteStore {
         .prepare(`SELECT COALESCE(${bucketSql}, 'not reported') AS bucket, COUNT(*) AS count FROM graph_resources WHERE ${clause} GROUP BY bucket ORDER BY count DESC, bucket ASC`)
         .all(...args) as unknown as Array<{ bucket: string; count: number }>;
       groups[field] = Object.fromEntries(buckets.map((entry) => [entry.bucket, entry.count]));
+      // Rows with no value share the "not reported" bucket with a real value of that text; their own count tells them apart.
+      const none = (this.db.prepare(`SELECT COUNT(*) AS count FROM graph_resources WHERE ${clause} AND (${bucketSql}) IS NULL`).get(...args) as unknown as { count: number } | undefined)?.count ?? 0;
+      if (none > 0) missing[field] = none;
     }
-    if (input.listLimit === undefined) return { total, groups };
+    const noValue = Object.keys(missing).length ? { missing } : {};
+    if (input.listLimit === undefined) return { total, groups, ...noValue };
     const rows = this.db
       .prepare(`SELECT raw_json FROM graph_resources WHERE ${clause} ORDER BY lower(COALESCE(display_name, graph_id)) ASC, graph_id ASC LIMIT ?`)
       .all(...args, Math.max(0, Math.floor(input.listLimit))) as unknown as ResourceRow[];
-    return { total, groups, rows: rows.map((row) => readJson<unknown>(row.raw_json, {})) };
+    return { total, groups, ...noValue, rows: rows.map((row) => readJson<unknown>(row.raw_json, {})) };
   }
 
   /**
@@ -4902,11 +4912,6 @@ function isChatInvestigationMode(value: unknown): value is ChatInvestigationMode
   return value === "auto" || value === "always-agentic" || value === "always-deterministic";
 }
 
-/** A text value compared without trailing periods, spaces or line breaks. */
-function textKey(expression: string): string {
-  return `rtrim(${expression}, '. ' || char(10) || char(13))`;
-}
-
 function buildGraphCachePredicateSql(predicate: GraphCacheQueryPredicate): {
   sql: string;
   args: Array<string | number>;
@@ -4919,13 +4924,14 @@ function buildGraphCachePredicateSql(predicate: GraphCacheQueryPredicate): {
     return { sql: `julianday(${field}) ${op} julianday(?)`, args: [value] };
   }
   switch (predicate.op) {
-    // Text equality ignores case and trailing punctuation or spaces: an
-    // admin's "Personal" means Graph's "personal", and "The account is
-    // locked" means "The account is locked.".
+    // Text equality ignores case only: an admin's "Personal" means Graph's
+    // "personal". Punctuation and spaces count, so "Agent" and "Agent." stay
+    // two values; a value that misses by a trailing period is diagnosed by
+    // the count tool, not folded here.
     case "eq":
-      return value === null ? { sql: `${field} IS NULL`, args: [] } : typeof value === "string" ? { sql: `${textKey(field)} = ${textKey("?")} COLLATE NOCASE`, args: [value] } : { sql: `${field} = ?`, args: [sqlScalar(value)] };
+      return value === null ? { sql: `${field} IS NULL`, args: [] } : typeof value === "string" ? { sql: `${field} = ? COLLATE NOCASE`, args: [value] } : { sql: `${field} = ?`, args: [sqlScalar(value)] };
     case "neq":
-      return value === null ? { sql: `${field} IS NOT NULL`, args: [] } : typeof value === "string" ? { sql: `${textKey(field)} != ${textKey("?")} COLLATE NOCASE`, args: [value] } : { sql: `${field} != ?`, args: [sqlScalar(value)] };
+      return value === null ? { sql: `${field} IS NOT NULL`, args: [] } : typeof value === "string" ? { sql: `${field} != ? COLLATE NOCASE`, args: [value] } : { sql: `${field} != ?`, args: [sqlScalar(value)] };
     case "contains":
       return {
         sql: `CAST(${field} AS TEXT) LIKE ? ESCAPE '\\'`,
@@ -4954,7 +4960,7 @@ function buildGraphCachePredicateSql(predicate: GraphCacheQueryPredicate): {
       if (values.length === 0) return { sql: "1 = 0", args: [] };
       return {
         sql: value.every(item => typeof item === "string")
-          ? `${textKey(field)} COLLATE NOCASE IN (${values.map(() => textKey("?")).join(", ")})`
+          ? `${field} COLLATE NOCASE IN (${values.map(() => "?").join(", ")})`
           : `${field} IN (${values.map(() => "?").join(", ")})`,
         args: values,
       };

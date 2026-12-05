@@ -1,0 +1,216 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import { knownTerms, questionWindow } from "./agentic-loop.js";
+import type { CacheSchema } from "./cache-schema.js";
+import { questionCoverage } from "./question-coverage.js";
+
+type Params = { where?: Record<string, unknown>; groupBy?: string[] };
+
+const SCHEMAS: Record<string, CacheSchema> = {
+  signIns: { rows: 40, fields: [
+    { path: "appDisplayName", types: ["text"], filled: 40, values: ["Azure Portal", "Microsoft Teams", "Office 365 Exchange Online"] },
+    { path: "resourceDisplayName", types: ["text"], filled: 40, values: ["Microsoft Graph", "Office 365 Exchange Online"] },
+    { path: "location.city", types: ["text"], filled: 40, values: ["Budapest", "Vienna"] },
+    { path: "status.errorCode", types: ["number"], filled: 40, values: [0, 50126] },
+  ] },
+  detectedApps: { rows: 18, fields: [{ path: "displayName", types: ["text"], filled: 18 }, { path: "deviceCount", types: ["number"], filled: 18 }, { path: "publisher", types: ["text"], filled: 18 }] },
+  configurationPolicies: { rows: 9, fields: [{ path: "name", types: ["text"], filled: 9 }, { path: "settingCount", types: ["number"], filled: 9, values: [4, 12, 30] }, { path: "platforms", types: ["text"], filled: 9, values: ["macOS", "windows10"] }] },
+};
+
+/** The check as the loop runs it: the question's known terms and day window, and the call the model wrote. */
+function cover(question: string, resource: string, params: Params = {}) {
+  const window = questionWindow(question, resource as never);
+  return questionCoverage({ question, resource, where: params.where, groupBy: params.groupBy ?? [], terms: knownTerms(question), ...(SCHEMAS[resource] ? { schema: SCHEMAS[resource] } : {}), ...(window ? { window } : {}) });
+}
+
+describe("whether a count covers the question", () => {
+  it("accepts a call whose filters are the question's conditions", () => {
+    const covered: Array<[string, string, Params]> = [
+      ["How many managed devices do we have?", "managedDevices", {}],
+      ["How many Windows devices are noncompliant?", "managedDevices", { where: { operatingSystem: "Windows", complianceState: "noncompliant" } }],
+      ["How many non-compliant devices are there?", "managedDevices", { where: { complianceState: "noncompliant" } }],
+      ["How many devices are not encrypted?", "managedDevices", { where: { isEncrypted: false } }],
+      ["How many of our Windows devices are unencrypted?", "managedDevices", { where: { operatingSystem: "Windows", isEncrypted: false } }],
+      ["How many user accounts are disabled?", "users", { where: { accountEnabled: false } }],
+      ["How many guest users are in the tenant?", "users", { where: { userType: "Guest" } }],
+      ["How many Entra devices are hybrid joined?", "entraDevices", { where: { trustType: "ServerAd" } }],
+      ["How many managed identities are there?", "servicePrincipals", { where: { servicePrincipalType: "ManagedIdentity" } }],
+      ["How many sign-ins failed?", "signIns", { where: { "status.errorCode": { neq: 0 } } }],
+      ["How many sign-ins succeeded?", "signIns", { where: { "status.errorCode": 0 } }],
+      ["How many sign-ins did not come from Budapest?", "signIns", { where: { "location.city": { neq: "Budapest" } } }],
+      ["How many sign-ins were there to Microsoft Teams?", "signIns", { where: { appDisplayName: "Microsoft Teams" } }],
+      ["How many sign-ins came from unmanaged devices?", "signIns", { where: { "deviceDetail.isManaged": false } }],
+      ["How many devices have not synced in the last 30 days?", "managedDevices", { where: { lastSyncDateTime: { olderThanDays: 30 } } }],
+      ["How many devices have not synced for at least 30 days?", "managedDevices", { where: { lastSyncDateTime: { olderThanDays: 30 } } }],
+      ["How many devices were enrolled in the last 90 days?", "managedDevices", { where: { enrolledDateTime: { withinLastDays: 90 } } }],
+      ["How many Conditional Access policies are enabled?", "conditionalAccessPolicies", { where: { state: "enabled" } }],
+      ["How many high severity alerts do we have?", "securityAlerts", { where: { severity: "high" } }],
+      ["How many detected apps are published by Microsoft?", "detectedApps", { where: { publisher: { contains: "Microsoft" } } }],
+      ["Break down our managed devices by operating system.", "managedDevices", { groupBy: ["operatingSystem"] }],
+      ["Show the number of sign-ins per city.", "signIns", { groupBy: ["location.city"] }],
+    ];
+    for (const [question, resource, params] of covered) assert.deepEqual(cover(question, resource, params), { covered: true }, question);
+  });
+
+  it("reads the ranking from the wording, for the field the question ranks", () => {
+    assert.deepEqual(cover("Which city saw the most failed sign-ins?", "signIns", { where: { "status.errorCode": { neq: 0 } }, groupBy: ["location.city"] }), { covered: true, rank: "most" });
+    assert.deepEqual(cover("Which application had the most sign-ins?", "signIns", { groupBy: ["appDisplayName"] }), { covered: true, rank: "most" });
+    assert.deepEqual(cover("Which ownership type has the fewest devices?", "managedDevices", { groupBy: ["managedDeviceOwnerType"] }), { covered: true, rank: "fewest" });
+    // "At least" compares a number: it ranks nothing.
+    assert.deepEqual(cover("How many devices have not synced for at least 30 days?", "managedDevices", { where: { lastSyncDateTime: { olderThanDays: 30 } } }), { covered: true });
+  });
+
+  it("declines a call that leaves a condition of the question out", () => {
+    const declined: Array<[string, string, Params]> = [
+      // The reproduced failure: an exact count of all sign-ins is not the count of the successful ones.
+      ["How many sign-ins succeeded?", "signIns", {}],
+      ["How many Entra devices are hybrid joined?", "entraDevices", {}],
+      ["How many Windows devices are noncompliant?", "managedDevices", { where: { operatingSystem: "Windows" } }],
+      ["How many guests signed in during the last 7 days?", "users", { where: { userType: "Guest" } }],
+      ["How many users do we have? How many groups?", "users", {}],
+      ["How many users and groups do we have?", "users", {}],
+      ["How many distinct users signed in?", "signIns", {}],
+      // A later, unfiltered retry is checked like the first call.
+      ["How many security alerts are still unresolved?", "securityAlerts", {}],
+    ];
+    for (const [question, resource, params] of declined) assert.equal(cover(question, resource, params).covered, false, question);
+  });
+
+  it("declines a filter that is not the one the wording means", () => {
+    const declined: Array<[string, string, Params]> = [
+      ["How many Entra devices are hybrid joined?", "entraDevices", { where: { trustType: "AzureAd" } }],
+      ["How many sign-ins failed?", "signIns", { where: { "status.errorCode": 0 } }],
+      ["How many sign-ins failed because of a wrong password?", "signIns", { where: { "status.errorCode": { neq: 0 } } }],
+      ["How many devices are not encrypted?", "managedDevices", { where: { isEncrypted: true } }],
+      ["How many devices are encrypted?", "managedDevices", { where: { isEncrypted: false } }],
+      ["How many Windows devices are noncompliant?", "managedDevices", { where: { operatingSystem: "Windows", complianceState: "compliant" } }],
+      ["How many sign-ins came from Budapest?", "signIns", { where: { "location.city": { neq: "Budapest" } } }],
+      ["How many sign-ins did not come from Budapest?", "signIns", { where: { "location.city": "Budapest" } }],
+      ["How many detected apps are installed on at least 10 devices?", "detectedApps", { where: { deviceCount: { gt: 10 } } }],
+      ["How many devices have not synced for at least 30 days?", "managedDevices", { where: { lastSyncDateTime: { olderThanDays: 60 } } }],
+      ["How many devices have not synced in the last 30 days?", "managedDevices", { where: { lastSyncDateTime: { withinLastDays: 30 } } }],
+      ["How many devices have not synced in the last 30 days?", "managedDevices", { where: { enrolledDateTime: { olderThanDays: 30 } } }],
+      // The same value in two fields: the app signed in to, or the API it called.
+      ["How many sign-ins were there to Office 365 Exchange Online?", "signIns", { where: { resourceDisplayName: "Office 365 Exchange Online" } }],
+    ];
+    for (const [question, resource, params] of declined) assert.equal(cover(question, resource, params).covered, false, `${question} ${JSON.stringify(params)}`);
+  });
+
+  it("declines a filter or grouping the question does not ask for", () => {
+    const declined: Array<[string, string, Params]> = [
+      ["How many Android phones are owned by the company?", "managedDevices", { where: { operatingSystem: "Android", managedDeviceOwnerType: "company" }, groupBy: ["operatingSystem"] }],
+      ["Show the number of sign-ins per city.", "signIns", { groupBy: ["location.city", "appDisplayName"] }],
+      ["Show the number of sign-ins per city.", "signIns", { groupBy: ["appDisplayName"] }],
+    ];
+    for (const [question, resource, params] of declined) assert.equal(cover(question, resource, params).covered, false, `${question} ${JSON.stringify(params)}`);
+  });
+
+  it("takes the total of a plain count whose call groups by a field nobody asked about", () => {
+    // The 4B adds groupBy to plain counts; the total is the same count, and the groups are left out of the answer.
+    assert.deepEqual(cover("How many managed devices do we have?", "managedDevices", { groupBy: ["operatingSystem"] }), { covered: true, plain: true });
+    assert.deepEqual(cover("How many devices have not synced for at least 30 days?", "managedDevices", { where: { lastSyncDateTime: { olderThanDays: 30 } }, groupBy: ["deviceName"] }), { covered: true, plain: true });
+    assert.deepEqual(cover("How many Android devices are compliant?", "managedDevices", { where: { operatingSystem: "Android", complianceState: "compliant" }, groupBy: ["operatingSystem"] }), { covered: true, plain: true });
+    // A question that does ask for a split is not a plain count.
+    assert.equal(cover("Show the number of sign-ins per city.", "signIns", { groupBy: ["appDisplayName"] }).covered, false);
+  });
+
+  it("names the filters the question has no words for, when it is covered without them", () => {
+    // Seen in the app on the real tenant: the sign-ins outside Budapest, counted among the failed ones with a name only.
+    assert.deepEqual(cover("How many sign-ins did not come from Budapest?", "signIns", { where: { "location.city": { neq: "Budapest" }, "status.errorCode": { neq: 0 }, userPrincipalName: { neq: "" } } }), { covered: true, drop: ["status.errorCode", "userPrincipalName"] });
+    assert.deepEqual(cover("How many managed devices do we have?", "managedDevices", { where: { operatingSystem: "Windows" } }), { covered: true, drop: ["operatingSystem"] });
+    assert.deepEqual(cover("How many guest users are in the tenant?", "users", { where: { userType: "Guest", accountEnabled: true } }), { covered: true, drop: ["accountEnabled"] });
+    // Words of the question that only the extra filter could mean are not accounted for: the model keeps the answer.
+    assert.equal(cover("How many personally owned devices are enrolled?", "managedDevices", { where: { managedDeviceOwnerType: "personal" } }).covered, false);
+    assert.equal(cover("How many of the Conditional Access policies are turned off?", "conditionalAccessPolicies", { where: { state: "disabled" } }).covered, false);
+    assert.equal(cover("How many directory audit events failed?", "directoryAudits", { where: { result: "failure" } }).covered, false);
+    // A filter the wording contradicts is not an addition: it is a wrong filter.
+    assert.equal(cover("How many devices are not encrypted?", "managedDevices", { where: { isEncrypted: true } }).covered, false);
+    assert.equal(cover("How many sign-ins failed?", "signIns", { where: { "status.errorCode": 0 } }).covered, false);
+  });
+
+  it("takes a general word for the field to group by only when one field ends in it", () => {
+    const users = { rows: 20, fields: [{ path: "userType", types: ["text" as const], filled: 20, values: ["Guest", "Member"] }, { path: "accountEnabled", types: ["boolean" as const], filled: 20, values: [false, true] }] };
+    const ask = (schema: typeof users, resource: string, groupBy: string, where?: Record<string, unknown>) => questionCoverage({ question: `How many ${resource === "users" ? "users" : "devices"} of each type do we have?`, resource, where, groupBy: [groupBy], schema, terms: [] });
+    assert.deepEqual(ask(users, "users", "userType"), { covered: true });
+    // Seen on the fresh questions: the same split with an "active" filter nobody asked for.
+    assert.deepEqual(ask(users, "users", "userType", { accountEnabled: { neq: false } }), { covered: true, drop: ["accountEnabled"] });
+    // Two fields end in "type": which one the question means is not decided here.
+    const devices = { rows: 30, fields: [{ path: "managedDeviceOwnerType", types: ["text" as const], filled: 30, values: ["company", "personal"] }, { path: "deviceEnrollmentType", types: ["text" as const], filled: 30, values: ["userEnrollment"] }] };
+    assert.equal(ask(devices, "managedDevices", "deviceEnrollmentType").covered, false);
+  });
+
+  it("takes a place name in a city filter when the state of that name gives the same count", () => {
+    const schema = { rows: 40, fields: [{ path: "location.city", types: ["text" as const], filled: 40, values: ["Budapest", "Fot"] }, { path: "location.state", types: ["text" as const], filled: 40, values: ["Budapest", "Pest"] }] };
+    assert.deepEqual(questionCoverage({ question: "How many sign-ins came from Budapest?", resource: "signIns", where: { "location.city": "Budapest" }, groupBy: [], schema, terms: [] }), { covered: true, sameAs: [{ field: "location.city", other: "location.state" }] });
+  });
+
+  it("leaves a negated term to the model, and says nothing about it", () => {
+    // "Non-guest" is not the guest filter; a note naming that filter talked the 4B out of the right count of members.
+    const members = cover("How many non-guest user accounts exist?", "users", { where: { userType: "Member" } });
+    assert.equal(members.covered, false);
+    assert.equal((members as { note?: string }).note, undefined);
+    // A term that is one value of one field has a complement the host knows: every other value.
+    assert.deepEqual(cover("How many Entra devices are not hybrid joined?", "entraDevices", { where: { trustType: { neq: "ServerAd" } } }), { covered: true });
+    assert.deepEqual(cover("How many non-guest user accounts exist?", "users", { where: { userType: { neq: "Guest" } } }), { covered: true });
+    // Seen on the fresh questions: "not hybrid joined" counted as one of the other join types.
+    assert.equal(cover("How many Entra devices are not hybrid joined?", "entraDevices", { where: { trustType: "AzureAd" } }).covered, false);
+    assert.equal(cover("How many Entra devices are not hybrid joined?", "entraDevices", { where: { trustType: "ServerAd" } }).covered, false);
+    // A term that is a comparison already has no single complement.
+    assert.deepEqual(cover("How many alerts are not unresolved?", "securityAlerts", { where: { status: "resolved" } }), { covered: false, reason: '"not unresolved" is negated' });
+    // A different filter on the term's field gets no note either: only a missing one does.
+    assert.equal((cover("How many Entra devices are hybrid joined?", "entraDevices", { where: { trustType: "AzureAd" } }) as { note?: string }).note, undefined);
+  });
+
+  it("declines a ranking that is about a measure, not about group sizes", () => {
+    assert.equal(cover("Which detected app is installed on the most devices?", "detectedApps", { groupBy: ["displayName"] }).covered, false);
+    assert.equal(cover("Which configuration policy has the most settings?", "configurationPolicies", { groupBy: ["name"] }).covered, false);
+    assert.equal(cover("Which configuration policy has the most settings?", "configurationPolicies", { groupBy: ["settingCount"] }).covered, false);
+    assert.equal(cover("Which platform has the most settings?", "configurationPolicies", { groupBy: ["platforms"] }).covered, false);
+    assert.equal(cover("Which device synced most recently?", "managedDevices", { groupBy: ["deviceName"] }).covered, false);
+  });
+
+  it("declines the cases the second review reproduced", () => {
+    // "My" is a person, and "US" a country: neither is frame, so a filter for them is not an addition to drop.
+    assert.equal(cover("How many of my sign-ins succeeded?", "signIns", { where: { "status.errorCode": 0, userPrincipalName: "admin@contoso.example" } }).covered, false);
+    assert.equal(cover("How many sign-ins came from the US?", "signIns", {}).covered, false);
+    assert.equal(cover("How many of them are Windows?", "managedDevices", { where: { operatingSystem: "Windows" } }).covered, false);
+    // Two lockouts of one account are two events, not two accounts: a term for a property of rows does not name the rows.
+    assert.equal(cover("How many locked accounts were there?", "signIns", { where: { "status.errorCode": 50053 } }).covered, false);
+    // "Password" in an activity name is a search hint, not what a reset is.
+    assert.equal(cover("How many password resets were there?", "directoryAudits", { where: { activityDisplayName: { contains: "password" } } }).covered, false);
+    // A negated term accounts for its own words only: "high severity" still needs its filter.
+    assert.equal(cover("How many incidents are high severity but not open?", "securityIncidents", { where: { status: { neq: "active" } } }).covered, false);
+    assert.deepEqual(cover("How many incidents are not open?", "securityIncidents", { where: { status: { neq: "active" } } }), { covered: true });
+    // "From York" is the value York; a part-of-text match also counts New York.
+    assert.equal(cover("How many sign-ins came from York?", "signIns", { where: { "location.city": { contains: "York" } } }).covered, false);
+    assert.deepEqual(cover("How many sign-ins came from York?", "signIns", { where: { "location.city": "York" } }), { covered: true });
+    // A comparison written as a symbol is not read.
+    assert.equal(cover("How many detected apps have device count > 10?", "detectedApps", { where: { deviceCount: 10 } }).covered, false);
+    // "County" is not "country".
+    assert.equal(cover("Which county has the most sign-ins?", "signIns", { groupBy: ["location.countryOrRegion"] }).covered, false);
+  });
+
+  it("asks for both counts when a value with no field name sits in a sibling field too", () => {
+    const schema = { rows: 40, fields: [{ path: "location.state", types: ["text" as const], filled: 40, values: ["Georgia", "Texas"] }, { path: "location.countryOrRegion", types: ["text" as const], filled: 40, values: ["Georgia", "US"] }] };
+    assert.deepEqual(questionCoverage({ question: "How many sign-ins came from Georgia?", resource: "signIns", where: { "location.state": "Georgia" }, groupBy: [], schema, terms: [] }), { covered: true, sameAs: [{ field: "location.state", other: "location.countryOrRegion" }] });
+    // Named in the question, the field is decided.
+    assert.deepEqual(questionCoverage({ question: "How many sign-ins came from the state of Georgia?", resource: "signIns", where: { "location.state": "Georgia" }, groupBy: [], schema, terms: [] }), { covered: true });
+  });
+
+  it("declines wording it does not know, whatever the call", () => {
+    // Another language, a qualifier with no filter, a bare noun that could be another resource.
+    assert.equal(cover("Hány eszköz nincs titkosítva?", "managedDevices", { where: { isEncrypted: false } }).covered, false);
+    assert.equal(cover("How many devices are quarantined?", "managedDevices", {}).covered, false);
+    assert.equal(cover("How many devices are disabled?", "entraDevices", { where: { accountEnabled: false } }).covered, false);
+    assert.equal(cover("How many compliance policies do we have?", "mobileApps", {}).covered, false);
+  });
+
+  it("names the filter the host knows when the call left it out", () => {
+    const succeeded = cover("How many sign-ins succeeded?", "signIns", {});
+    assert.equal(succeeded.covered, false);
+    assert.match((succeeded as { note?: string }).note ?? "", /The question says "sign-ins succeeded"\. successful sign-in: signIns where \{"status\.errorCode":0\}\. This count has no filter for it\./);
+    const hybrid = cover("How many Entra devices are hybrid joined?", "entraDevices", {});
+    assert.match((hybrid as { note?: string }).note ?? "", /hybrid joined: entraDevices where \{"trustType":"ServerAd"\}\. This count has no filter for it\./);
+  });
+});

@@ -168,9 +168,14 @@ const FIELD_MEANINGS: Record<string, string> = {
   resourceDisplayName: "The API that was accessed, not the app signed in to",
 };
 
+/** What a value of a field means in admin words ("ServerAd": Microsoft Entra hybrid joined), when the schema says. */
+export function valueMeaning(path: string, value: string | number | boolean): string | undefined {
+  return VALUE_MEANINGS[path]?.[String(value)];
+}
+
 export function withValueMeaning(path: string, value: string | number | boolean): string {
   const text = typeof value === "string" ? JSON.stringify(value) : String(value);
-  const meaning = VALUE_MEANINGS[path]?.[String(value)];
+  const meaning = valueMeaning(path, value);
   return meaning ? `${text} (${meaning})` : text;
 }
 

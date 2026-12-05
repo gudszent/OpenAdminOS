@@ -43,10 +43,18 @@ export interface ReplySchemaInput {
   /**
    * Resources whose answer is the top of a sort (the newest Secure Score,
    * the action worth the most): the only cache query offered on them is
-   * that sorted read, without a filter. A small model otherwise invented a
-   * tenant id filter or read one row unsorted.
+   * that sorted read. A small model otherwise invented a tenant id filter
+   * or read one row unsorted. With `filter`, the read may still narrow by
+   * a field with listed values ("the Identity action worth the most" is a
+   * category filter under the same sort); identifiers stay out.
    */
-  sortedReads?: Readonly<Record<string, { field: string; direction: "asc" | "desc"; limit: number }>>;
+  sortedReads?: Readonly<Record<string, { field: string; direction: "asc" | "desc"; limit: number; filter?: boolean }>>;
+  /**
+   * No final answer in this reply: a tenant question with nothing read yet.
+   * The loop rejects an answer without evidence, so offering it only costs
+   * the call a small model spends stating a number it has not looked up.
+   */
+  noFinal?: boolean;
 }
 
 type Schema = Record<string, unknown>;
@@ -229,6 +237,8 @@ export function buildReplySchema(input: ReplySchemaInput): Schema {
   for (const { resource, schema } of input.resources) {
     const sorted = input.sortedReads?.[resource];
     if (sorted && schema.fields.some(field => field.path === sorted.field)) {
+      // Categories only: text fields whose values the schema lists.
+      const categories = sorted.filter ? filterableSchemaPaths(schema).filter(path => { const field = schema.fields.find(entry => entry.path === path)!; return Boolean(field.values?.length) && field.types.every(type => type === "text"); }) : [];
       envelopes.push({
         type: "object",
         properties: {
@@ -238,6 +248,7 @@ export function buildReplySchema(input: ReplySchemaInput): Schema {
             type: "object",
             properties: {
               resource: { const: resource },
+              ...(categories.length ? { where: whereSchema(categories, new Map(schema.fields.map(field => [field.path, field])), [], resource) } : {}),
               sort: { type: "object", properties: { field: { const: sorted.field }, direction: { const: sorted.direction } }, required: ["field", "direction"], additionalProperties: false },
               limit: { const: sorted.limit },
             },
@@ -263,7 +274,7 @@ export function buildReplySchema(input: ReplySchemaInput): Schema {
       additionalProperties: false,
     });
   }
-  envelopes.push({
+  if (!input.noFinal) envelopes.push({
     type: "object",
     properties: {
       ...kindProperties,
