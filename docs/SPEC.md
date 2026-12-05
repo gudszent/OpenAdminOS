@@ -5251,6 +5251,62 @@ and enum values (`status:"success"` on the signInStatus object, `riskState:
     the rest the schema cards of the five to seven planned resources. Not
     changed here. Open question for Ugur: whether a local model should get
     schema cards for fewer planned resources.
+- Entra ID, Intune and Defender on a small model (2026-12-05, Qwen3.5-4B). The
+  eval covered devices, users, groups and sign-ins only, so it grew by 13
+  resources shaped like the cached Graph rows (Entra devices, Conditional
+  Access policies, app registrations, service principals, directory roles,
+  directory audits; compliance policies, settings catalog policies, detected
+  apps; security alerts, incidents, Secure Score and its control profiles) and
+  42 questions (ids e, i, s; odd dev, even holdout). Baseline with the set
+  above: 33 and 32 of 42.
+  - Words to fields. Value meanings in the schema card (`trustType` "ServerAd"
+    is hybrid joined, state "enabledForReportingButNotEnforced" is report-only,
+    the Defender service names, compliance policy types as platforms, grant
+    controls) and term links with a required filter: hybrid joined, managed
+    identity, enterprise application (a service principal, not an app
+    registration), report-only, policy state, MFA / block / compliant device
+    in `grantControls.builtInControls`, unresolved alert (status not
+    resolved), open incident, deleted user and password reset in the audit
+    log (`activityDisplayName`; `operationType` "Delete" also covers devices
+    and groups), compliance policy platform, publisher.
+  - Planner. "Defender" next to alerts or incidents no longer plans the six
+    policy resources: they came first and pushed the alert caches past the six
+    schema cards a prompt carries. "Managed identity" plans service principals.
+  - Closed value lists in the reply schema. Fields that are a closed Graph
+    enumeration (severity, status, trustType, complianceState, userType, CA
+    state, classification, signInAudience, servicePrincipalType and others, on
+    11 resources) take only the enumeration's members, plus any other value the
+    cache holds. All members, not only the observed ones: with none cached,
+    "high severity alerts" must stay an honest zero. Open fields (names,
+    platforms, publishers) stay free. Measured next to the same code without
+    it: 41 and 42 against 40 and 40, old questions 59 of 59.
+  - Results carry more of the answer. `extremes`: the rows with the highest
+    and the lowest value of each numeric measure (deviceCount, settingCount,
+    maxScore) over all matching rows; the 4B picked "the most" from a grouped
+    list read by eye, and a real tenant has more rows than a result lists.
+    `widerMatches`: when an exact text filter matches fewer rows than contain
+    the text ("published by Microsoft" matched 2 of 103 on the real tenant,
+    whose publisher values read "Microsoft Corporation" and a certificate
+    subject), both counts are given. A zero whose text is only part of the
+    values gets the count for `contains` and one repair turn.
+  - "Modified in the last N days" is a day window on the policy's own
+    modification date, and `query_drift` is not offered to a count question
+    whose terms already name a cache filter. The "most" rule does not fire for
+    a term whose answer is the top of a sort (the Secure Score action worth the
+    most).
+  - Result (llama.cpp, Q4_K_M, thinking off): Qwen3.5-4B 42, 42, 42 of the 42
+    new questions in two consecutive rounds of three runs, and 59 of 59 on the
+    earlier questions. openadmin-8b, one run on all 101: 91 (53 of the earlier
+    59, 38 of the new 42); it was not tuned for.
+  - In the app on the real tenant (4B): 20 questions asked three times, 54 of
+    57 model answers right (one question was answered in code); the three
+    misses were the publisher question, right three times out of three after
+    `widerMatches`. Of 13 questions on new wording 12 were right; the miss
+    ("enterprise applications" counted as app registrations) was right three
+    times after its term link. The current Secure Score was once read without
+    a sort and was right only because the newest row came first.
+  - Not covered: mobile apps (the test tenant has none cached, and the shape
+    was not guessed), app protection, Autopilot, scripts and update rings.
 - Inkling 2 Mini speed on llama.cpp (2026-12-04; Apple Silicon, 64 GB, build
   12774, ggml-org/Inkling-2-Mini-GGUF NVFP4; two independent models reviewed
   the plan before it was applied). The "3x faster from simple config" claim is
