@@ -4,6 +4,7 @@ import { guardModelFitLlm } from "./intune-chat/model-fit.js";
 import { isOllamaKeptContextFailure } from "../src/shared/ollama-failure.js";
 import { classifyModelFitFailure, isListedHostedModel, isOnDeviceModel, isPlaceholderModel, SELF_HOSTED_PROVIDER_IDS } from "../src/shared/model-fit.js";
 import { TENANT_CLOSED_COPY } from "./tenant-lifecycle.js";
+import { withOfficeDirective } from "./office-task.js";
 import { createHash, randomUUID } from "node:crypto";
 
 import {
@@ -721,7 +722,7 @@ export class RunService {
         if (agent.mode !== 'read') throw new Error("Retry write assignments from Agent Team so their assignment approval is reviewed again.");
         if (options.tenantId && options.tenantId !== original.tenantId) throw new Error("A Team retry cannot move evidence to another tenant.");
         if (options.office || options.officeContext) throw new Error("A retry must use the original host-owned task context.");
-        options = { ...options, tenantId: original.tenantId, providerId: options.providerId ?? original.providerId, model: options.model ?? original.model, officeContext: structuredClone(original.officeContext) };
+        options = { ...options, tenantId: original.tenantId, providerId: options.providerId ?? original.providerId, model: options.model ?? original.model, officeContext: withOfficeDirective(structuredClone(original.officeContext)) };
       }
 
       const providers = await this.host.listProviders();

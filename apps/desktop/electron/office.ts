@@ -4,6 +4,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { OfficeMemory } from "./office-memory.js";
+import { OFFICE_HANDOFF_DIRECTIVE, OFFICE_REVIEW_DIRECTIVE } from "./office-task.js";
+
+export { OFFICE_HANDOFF_DIRECTIVE, OFFICE_REVIEW_DIRECTIVE };
 import {
   nextOfficeRun,
   officeQuiet,
@@ -71,11 +74,6 @@ const active = (run: RunRecord) =>
 
 /** Host-owned persistence and bounded coordination. No model or tenant credentials
  * enter the Office renderer; every task uses the existing run service. */
-
-/** What a teammate is asked to do with a handed-off finding. Fixed text: prompts follow it unfenced. */
-export const OFFICE_HANDOFF_DIRECTIVE = "Investigate the finding named as the subject. Explain the change and recommend the next step using the supplied evidence.";
-/** What a teammate is asked to do on a run of its own work order. */
-export const OFFICE_REVIEW_DIRECTIVE = "Review the supplied evidence under the saved standing instructions.";
 
 /**
  * The request of one teammate model call. A planning call also carries the
