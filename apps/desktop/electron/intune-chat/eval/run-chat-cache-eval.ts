@@ -104,8 +104,11 @@ export function score(answer: string, expected: EvalExpectation): string[] {
     .replace(/\b(microsoft|office|m)\s*365\b/gi, ""));
   const statesNone = /\b(no|none)\b/i.test(answer) && [...counts].every(value => value === 0);
   for (const value of expected.numbers ?? []) if (!numbers.has(value) && !(value === 0 && statesNone)) misses.push(`number ${value}`);
-  for (const text of expected.texts ?? []) if (!text.split("|").some(form => answer.toLowerCase().includes(form.toLowerCase()))) misses.push(`text ${text}`);
-  for (const text of expected.absent ?? []) if (answer.toLowerCase().includes(text.toLowerCase())) misses.push(`extra ${text}`);
+  // Names are compared without diacritics: the fixture's names are unaccented Hungarian ones, and a model that
+  // writes "Horváth" for the principal name eva.horvath has named the right user.
+  const plain = (text: string) => text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  for (const text of expected.texts ?? []) if (!text.split("|").some(form => plain(answer).includes(plain(form)))) misses.push(`text ${text}`);
+  for (const text of expected.absent ?? []) if (plain(answer).includes(plain(text))) misses.push(`extra ${text}`);
   return misses;
 }
 

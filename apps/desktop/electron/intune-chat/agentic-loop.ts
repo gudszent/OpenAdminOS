@@ -1136,6 +1136,8 @@ const TERM_LINKS: ReadonlyArray<{ term: RegExp; filter: string; resource: GraphC
   { term: /\b(requires?|requiring) (a )?compliant devices?\b/i, filter: 'requires a compliant device: conditionalAccessPolicies where {"grantControls.builtInControls":{"contains":"compliantDevice"}}', resource: "conditionalAccessPolicies", fields: ["grantControls.builtInControls"] },
   // A compliance policy's platform is its Graph type: "Windows compliance policies" was answered with all of them.
   { term: /\bcompliance polic(y|ies)\b[^.?]*\b(windows|ios|ipados|android|macos)\b|\b(windows|ios|ipados|android|macos)\b[^.?]*\bcompliance polic(y|ies)\b/i, filter: 'compliance policy platform: deviceCompliancePolicies where {"@odata.type":{"contains":"windows"}} (or "ios", "android", "macOS")', resource: "deviceCompliancePolicies", fields: ["@odata.type"] },
+  // A publisher is written in several ways ("Microsoft", "Microsoft Corporation"): match the name as part of the value.
+  { term: /\b(published|made|developed|released) by\b|\bpublishers?\b|\bvendors?\b/i, filter: 'publisher: detectedApps where {"publisher":{"contains":"<name>"}}; contains, because one publisher has several spellings', resource: "detectedApps", fields: ["publisher"] },
   // Directory audit operations are named in activityDisplayName; operationType "Delete" also covers devices and groups.
   { term: /\b(deleted|removed) users?\b|\busers? (was |were |got )?(deleted|removed)\b|\buser deletions?\b/i, filter: 'deleted user in the audit log: directoryAudits where {"activityDisplayName":"Delete user"}', resource: "directoryAudits", fields: ["activityDisplayName"] },
   { term: /\bpassword resets?\b|\breset (a |the |their |user )?passwords?\b|\bpasswords? (was |were )?reset\b/i, filter: 'password reset in the audit log: directoryAudits where {"activityDisplayName":{"contains":"password"}}', resource: "directoryAudits", fields: ["activityDisplayName"] },
@@ -1177,11 +1179,20 @@ const DATE_FIELDS: Partial<Record<GraphCacheResourceKind, Partial<Record<DateEve
   signIns: { event: "createdDateTime" },
   directoryAudits: { event: "activityDateTime" },
   intuneAuditEvents: { event: "activityDateTime" },
+  // "Modified in the last 30 days" is the policy's own modification date; drift history starts when the app began tracking.
+  configurationPolicies: { created: "createdDateTime", modified: "lastModifiedDateTime" },
+  deviceConfigurations: { created: "createdDateTime", modified: "lastModifiedDateTime" },
+  deviceCompliancePolicies: { created: "createdDateTime", modified: "lastModifiedDateTime" },
+  conditionalAccessPolicies: { created: "createdDateTime", modified: "modifiedDateTime" },
+  applications: { created: "createdDateTime" },
+  securityAlerts: { created: "createdDateTime", event: "createdDateTime", modified: "lastUpdateDateTime" },
+  securityIncidents: { created: "createdDateTime", event: "createdDateTime", modified: "lastUpdateDateTime" },
 };
-type DateEvent = "created" | "signIn" | "sync" | "event";
+type DateEvent = "created" | "signIn" | "sync" | "event" | "modified";
 
 /** The kind of date a question's period is about, from its verbs; undefined when it is unclear. */
 export function dateEvent(question: string): DateEvent | undefined {
+  if (/\b(modified|updated|edited)\b/i.test(question)) return "modified";
   if (/\b(sign-?ins|log-?ins|logons|events|audit|changes?|changed)\b/i.test(question) && !/\b(signed|logged)\s+(in|on)\b/i.test(question)) return "event";
   if (/\b(signed in|logged in|logged on|sign in|log in|inactive|active)\b/i.test(question)) return "signIn";
   if (/\b(synced|sync|checked in|check-in)\b/i.test(question)) return "sync";

@@ -307,7 +307,7 @@ function buildDomainRows(now: number, users: Row[]): Omit<EvalTenant, "now" | "m
     ["Microsoft Edge", "Microsoft Corporation", "131.0.2903.86", 14], ["Microsoft Teams", "Microsoft Corporation", "24295.605.3225.8804", 13],
     ["Microsoft 365 Apps for enterprise", "Microsoft Corporation", "16.0.18129.20158", 12], ["Google Chrome", "Google LLC", "131.0.6778.86", 11],
     ["7-Zip 24.08", "Igor Pavlov", "24.08", 9], ["Adobe Acrobat Reader", "Adobe Inc.", "24.004.20272", 8], ["Zoom Workplace", "Zoom Video Communications, Inc.", "6.2.7", 7],
-    ["Notepad++", "Notepad++ Team", "8.7.1", 5], ["Visual Studio Code", "Microsoft Corporation", "1.95.3", 4], ["Mozilla Firefox", "Mozilla", "132.0.2", 4],
+    ["Notepad++", "Notepad++ Team", "8.7.1", 5], ["Visual Studio Code", "Microsoft", "1.95.3", 4], ["Mozilla Firefox", "Mozilla", "132.0.2", 4],
     ["TeamViewer", "TeamViewer", "15.59.3", 3], ["VLC media player", "VideoLAN", "3.0.21", 3], ["Git", "The Git Development Community", "2.47.0", 2],
     ["PuTTY", "Simon Tatham", "0.81", 2], ["WinSCP", "Martin Prikryl", "6.3.5", 1], ["Microsoft OneDrive", "Microsoft Corporation", "24.211.1020.0001", 14 - 1],
     ["Slack", "Slack Technologies, LLC", "4.41.97", 6], ["Dell Command Update", "Dell Inc.", "5.4.0", 10],

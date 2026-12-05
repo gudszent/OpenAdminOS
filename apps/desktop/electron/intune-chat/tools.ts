@@ -1512,6 +1512,7 @@ function queryCache(ctx: IntuneChatToolContext, params: unknown): unknown {
     // An unfiltered read that pages through more rows than it returns gets an overview of the main dimensions.
     ...(result.totalCount > 0 ? valueCountsFor(ctx, resource, filters, selectedFields, !filters?.length && !selectedFields?.length && result.hasMore) : {}),
     ...numericExtremes(ctx, resource, filters, result.totalCount),
+    ...widerTextMatches(ctx, resource, filters, result.totalCount),
     rows: result.rows.map((entry) => ({
       refreshedAt: entry.refreshedAt,
       row: compactValue(selectedFields && entry.row && typeof entry.row === 'object' ? Object.fromEntries(selectedFields.filter(field => Object.hasOwn(entry.row as object, field)).map(field => [field, (entry.row as Record<string, unknown>)[field]])) : entry.row),
@@ -1838,6 +1839,7 @@ function countCached(ctx: IntuneChatToolContext, params: unknown): unknown {
     ...(missingValues.length ? { missingValues } : {}),
     ...(!groupBy.length && counted.total > 0 ? valueCountsFor(ctx, resource, filters, undefined) : {}),
     ...numericExtremes(ctx, resource, filters, counted.total),
+    ...widerTextMatches(ctx, resource, filters, counted.total),
     note: note ?? [valueHint?.text, missingValuesNote(missingValues), "Counts cover every cached row of this resource. State these numbers; do not count rows yourself. If they answer the admin's question, return the final answer now."].filter(Boolean).join(" "),
     ...(listed ? { returnedRows: listed.length, rows: listed } : { returnedRows: 0 }),
   };
@@ -1912,6 +1914,32 @@ function valueCountsFor(ctx: IntuneChatToolContext, resource: GraphCacheResource
   } catch {
     // Said, not dropped: the model then counts with count_cached instead of guessing from rows.
     return { valueCountsNote: `Per-value counts for ${fields.join(", ")} could not be computed for this read. Use count_cached with groupBy for them; never count listed rows yourself.` };
+  }
+}
+
+/**
+ * An exact text filter that matched some rows while more rows contain the
+ * text: "published by Microsoft" as publisher "Microsoft" counted 2 of the
+ * 103 apps whose publisher reads "Microsoft Corporation" and the like. A
+ * zero would have been diagnosed; a small nonzero count was simply stated.
+ * Only open text fields (no listed values), and never identifiers.
+ */
+function widerTextMatches(ctx: IntuneChatToolContext, resource: GraphCacheResourceKind, filters: readonly GraphCacheQueryPredicate[] | undefined, total: number): { widerMatches?: Array<{ field: string; equal: number; containing: number }>; widerMatchesNote?: string } {
+  if (total === 0 || !filters?.length) return {};
+  const schema = ctx.store.graphCacheSchema(ctx.tenantId, resource);
+  try {
+    const widerMatches = filters.flatMap(filter => {
+      if (filter.op !== "eq" || typeof filter.value !== "string" || filter.value.trim().length < 3) return [];
+      const field = schema?.fields.find(entry => entry.path === filter.field);
+      if (!field || field.values?.length || !field.types.includes("text") || tenantValueKindForKey(filter.field.slice(filter.field.lastIndexOf(".") + 1)) === "identifier") return [];
+      const containing = ctx.store.countGraphCache({ tenantId: ctx.tenantId, resource, filters: filters.map(entry => (entry === filter ? { ...entry, op: "contains" as const } : entry)), groupBy: [] }).total;
+      return containing > total ? [{ field: filter.field, equal: total, containing }] : [];
+    });
+    return widerMatches.length
+      ? { widerMatches, widerMatchesNote: `${widerMatches.map(match => `${match.containing} rows contain that text in ${match.field}, ${match.equal} equal it exactly`).join("; ")}. A name the admin gave usually means every value that contains it: state the containing count and say that it includes longer names, unless the admin asked for the exact value.` }
+      : {};
+  } catch {
+    return {};
   }
 }
 

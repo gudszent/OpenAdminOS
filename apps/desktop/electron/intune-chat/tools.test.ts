@@ -326,6 +326,21 @@ describe("Intune Chat read-only tools", () => {
       const partOf = await executeIntuneChatTool(ctx, "count_cached", { resource: "signIns", where: { "deviceDetail.operatingSystem": "ios" } });
       assert.match((partOf.result as { note: string }).note, /Some contain that text: with \{"contains":"ios"\} instead, 1 cached row matches\./);
 
+      // An exact text that matches some rows while more rows contain it: both counts come with the result.
+      const exact = await executeIntuneChatTool(ctx, "count_cached", { resource: "signIns", where: { "status.failureReason": "Other" } });
+      assert.equal((exact.result as { widerMatches?: unknown }).widerMatches, undefined);
+      store.replaceGraphResources({
+        tenantId: "tenant-1", resource: "detectedApps", label: "Detected apps", scopeSet: ["DeviceManagementManagedDevices.Read.All"], refreshedAt: new Date().toISOString(),
+        rows: Array.from({ length: 14 }, (_, index) => ({ id: `a${index}`, displayName: `App ${index}`, deviceCount: index, publisher: index === 0 ? "Microsoft" : index < 4 ? "Microsoft Corporation" : `Vendor ${index}` })),
+      });
+      const wider = (await executeIntuneChatTool(ctx, "count_cached", { resource: "detectedApps", where: { publisher: "Microsoft" } })).result as { totalCount: number; widerMatches?: unknown; widerMatchesNote?: string; extremes?: Record<string, { highest: { value: number; rows: string[] } }> };
+      assert.equal(wider.totalCount, 1);
+      assert.deepEqual(wider.widerMatches, [{ field: "publisher", equal: 1, containing: 4 }]);
+      assert.match(wider.widerMatchesNote ?? "", /4 rows contain that text in publisher, 1 equal it exactly/);
+      // The rows with the highest and the lowest value of a numeric field, over all matching rows.
+      const all = (await executeIntuneChatTool(ctx, "count_cached", { resource: "detectedApps" })).result as { extremes?: Record<string, { highest: { value: number; rows: string[] }; lowest: { value: number; rows: string[] } }> };
+      assert.deepEqual(all.extremes?.deviceCount, { highest: { value: 13, rows: ["App 13"] }, lowest: { value: 0, rows: ["App 0"] } });
+
       // A miss caused by another filter gives no value advice for a field that does match.
       const otherMiss = await executeIntuneChatTool(ctx, "count_cached", { resource: "signIns", where: { riskState: "none", userPrincipalName: "nobody@contoso.example" } });
       assert.deepEqual((otherMiss.result as { cachedValues?: Array<{ field: string }> }).cachedValues?.map(entry => entry.field), ["userPrincipalName"]);
