@@ -4505,6 +4505,7 @@ export interface LlmStep {
    * checks for one before a run starts, and the step fails when it is gone.
    */
   when?: "ctx.llm.available";
+  /** Accepted and not read. A prompt references earlier steps directly, as `{{ step.output }}`. */
   inputs?: Record<string, string>;
   settings: {
     system?: string;

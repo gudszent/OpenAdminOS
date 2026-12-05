@@ -132,6 +132,24 @@ test("agent draft prompt includes current builder patterns", () => {
   assert.match(prompt, /0\.1\.0/);
 });
 
+test("agent draft prompt teaches only what the runtime does", () => {
+  const prompt = __agentDraftTestUtils.buildNl2AgentSystemPrompt([], [], []);
+  // The runtime renders an LLM prompt from the pipeline; it has no inputs binding.
+  assert.doesNotMatch(prompt, /inputs: \{/);
+  assert.match(prompt, /has no inputs field/);
+  assert.match(prompt, /at most one write step/);
+  assert.match(prompt, /only LLM step sits inside a map is rejected/);
+  assert.match(prompt, /does not start runs/);
+
+  // The write example is a valid manifest whose confirmation shows the LLM's explanation.
+  const start = prompt.indexOf("# yaml-language-server", prompt.indexOf("Reference example: write agent"));
+  const example = prompt.slice(start, prompt.indexOf("\n\nWhen the user's description is vague"));
+  const draft = __agentDraftTestUtils.validateAgentDraftSource(example, []);
+  assert.deepEqual(draft.validationErrors, []);
+  const write = draft.manifest!.skills.find((skill) => skill.format === "write")!;
+  assert.match(String((write.settings as { summary?: string }).summary), /explain_plan\.output\.text/);
+});
+
 test("community submission QA blocks missing metadata and license", () => {
   const draft = __agentDraftTestUtils.validateAgentDraftSource(validReadAgent, []);
   const review = __agentDraftTestUtils.buildAgentCommunitySubmissionReview(
