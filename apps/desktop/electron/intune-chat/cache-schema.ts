@@ -138,6 +138,15 @@ const VALUE_MEANINGS: Record<string, Record<string, string>> = {
   "grantControls.builtInControls": { mfa: "require multifactor authentication", block: "block access", compliantDevice: "require a compliant device", domainJoinedDevice: "require a hybrid joined device" },
   signInAudience: { AzureADMyOrg: "single tenant", AzureADMultipleOrgs: "multi-tenant", AzureADandPersonalMicrosoftAccount: "multi-tenant and personal accounts" },
   servicePrincipalType: { ManagedIdentity: "managed identity", Application: "enterprise application" },
+  // Intune
+  "@odata.type": {
+    "#microsoft.graph.windows10CompliancePolicy": "Windows 10 and later",
+    "#microsoft.graph.iosCompliancePolicy": "iOS and iPadOS",
+    "#microsoft.graph.macOSCompliancePolicy": "macOS",
+    "#microsoft.graph.androidCompliancePolicy": "Android device administrator",
+    "#microsoft.graph.androidWorkProfileCompliancePolicy": "Android Enterprise work profile",
+    "#microsoft.graph.androidDeviceOwnerCompliancePolicy": "Android Enterprise fully managed",
+  },
   // Defender
   status: { new: "open, not triaged", inProgress: "open", active: "open" },
   serviceSource: DEFENDER_SERVICES,
