@@ -5352,9 +5352,11 @@ and enum values (`status:"success"` on the signInStatus object, `riskState:
   proposed a fix and agreed on the rule: code finalizes only a call verified
   against the whole question, and everything else stays with the model. The
   check verifies the model's call against the question's words; it does not
-  parse the question into a query first. Astra reviewed the fix again and
-  reproduced seven more wrong answers in the first version of the check, which
-  are fixed and are tests now (see below).
+  parse the question into a query first. Astra reviewed the fix twice more and
+  reproduced seven and then six more wrong answers in the check, which are
+  fixed and are tests now (see below). Each round found new ones, so the check
+  is not proven complete: it is a list of rules that each fail towards the
+  model, with the cases found so far covered.
   - Coverage check (`question-coverage.ts`). Code writes the answer only when
     the call covers the whole question, checked in both directions on every
     count. Every word of the question is accounted for: by the frame of a count
@@ -5372,18 +5374,28 @@ and enum values (`status:"success"` on the signInStatus object, `riskState:
     "password") never decides. A text value has to be matched whole: a
     part-of-text filter is accepted only for a field a known term names. Words
     count as the same word only in another form of one root ("encrypted",
-    "encryption"), not when they look alike ("county", "country"). A value with
-    no field name that a sibling field holds too ("Budapest" as city and state)
-    is counted both ways, and code answers only when the counts agree.
+    "encryption"), not when they look alike ("county", "country"). A value the
+    schema lists for its field is a category and may be worded the question's
+    way ("non-compliant", "at risk"); any other text is a literal and has to
+    stand in the question as written, since the store compares it exactly
+    ("Agent." is not "Agent"). A value given with no field name ("from
+    Budapest", "to Microsoft Teams") may sit in another text field too, and the
+    schema lists values only for fields with few of them: the loop counts with
+    every other text field and answers only when none holds the value, or, for
+    a plain total, the count is the same either way. A split is never answered
+    while two fields hold the value.
   - Anything the check does not recognise is a decline, and the model writes the
     answer as before: another language, an unknown qualifier, a term negated
     with no single complement, a resource with no noun entry, a question in
-    several parts, a comparison written as a symbol ("> 10"), a ranking of a
-    number field or of one-row groups. Words that point at a person or an
+    several parts, a comparison or a sign written as a symbol ("> 10", "-1"), a
+    ranking of a number field or of one-row groups. A word in capitals is a code
+    ("IN", "US"), never a frame word, and "by" is a split unless it follows a
+    participle ("owned by"). Words that point at a person or an
     earlier answer ("my", "them") are not frame words, so a filter for them is
     never taken for an addition. The word lists decide how often code answers in
-    one call; a word wrongly listed as frame is the way a wrong count could
-    still be stated, which is why the list holds function words only.
+    one call. A wrong count can still be stated where a rule takes a word for
+    something it is not: the reviews found frame words, loose word matching,
+    dropped symbols and unlisted field values, and each is closed now.
   - Filters the question has no words for. When the question is covered without
     some filters of the call, the host counts again without them and answers
     from that count; both counts are in the trace. In the app on the real tenant
@@ -5443,10 +5455,16 @@ and enum values (`status:"success"` on the signInStatus object, `riskState:
     round on the first version of the check had 63 of 66: "sign-ins that did
     not come from Budapest" was wrong three times of three through the model,
     which is what the recount without unasked filters is for.
+  - Both measurements were repeated after the third review's fixes with the
+    same result (141 of 141 three times, 197 to 198 model calls; 75 of 75 in
+    the app, 66 written by code).
   - Not measured: the 9B and hosted providers on this code (the store and tool
-    changes apply to them; the unit tests cover those), and the second review's
+    changes apply to them; the unit tests cover those), and the third review's
     fixes were not reviewed again.
-  - Not done. A field whose cached values are all empty still cannot be filtered
+  - Not done. Two timestamps within one millisecond that are written with
+    different UTC offsets sort by their text, not by their instant (SQLite's
+    `julianday` is the key). The eval scorer binds a count to a label by
+    position in a clause and can still be fooled by unusual sentences. A field whose cached values are all empty still cannot be filtered
     for "has no value" by a local model, and `mobileApps.appPlatform` is named in
     the prompt but not in the reply schema: both widen the grammar for every
     question, which was not measured. Several groupBy fields are still counted
