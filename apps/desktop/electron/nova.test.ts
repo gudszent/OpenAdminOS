@@ -3,7 +3,7 @@ import { novaSettingsHost } from "./nova-test-settings.js";
 import { it } from "node:test";
 import { NOVA_DOCUMENTATION_SETTINGS, NOVA_SESSION_CONTEXT_CHANGED } from "../src/shared/nova-session.js";
 import { NOVA_SETTINGS_UNREADABLE, NOVA_VOICE_CONSENT_NOT_KEPT } from "./nova-actions.js";
-import { NOVA_COMMAND_MODEL_TOO_SMALL, NovaCommandBudgetError } from "../src/shared/nova-command.js";
+import { NOVA_COMMAND_MODEL_TOO_SMALL, NOVA_NO_PENDING_PREVIEW, NovaCommandBudgetError } from "../src/shared/nova-command.js";
 import {
   NovaService,
   buildNovaInstructions,
@@ -699,6 +699,9 @@ it('interprets unfamiliar delivery wording, resolves corrections and keeps appro
   });
   const { sessionId } = await nova.handle({ action: 'start', mode: 'local', tenantId: 'tenant-a', consent: false });
   const ask = (text: string) => nova.handle({ action: 'answer', sessionId: sessionId!, text });
+  // An approval with nothing prepared is told so, without asking the model and without pointing to a button that is not there.
+  const nothingWaiting = await ask('Ok, send it');
+  assert.equal(nothingWaiting.text, NOVA_NO_PENDING_PREVIEW); assert.equal(nothingWaiting.pendingAction, undefined); assert.equal(contexts.length, 0);
   const clarification = await ask('Could you get the non-compliant device report over to me?');
   assert.match(clarification.text!, /specify the destination/); assert.equal(questions.length, 0);
   reply = { kind: 'send', connectorId: 'outlook', self: false, question: 'List non-compliant devices' };
@@ -709,7 +712,7 @@ it('interprets unfamiliar delivery wording, resolves corrections and keeps appro
   assert.equal(spokenApproval.pendingAction?.id, draft.pendingAction?.id);
   assert.equal(sends.length, 0); assert.equal(contexts.length, 2);
   // A longer spoken approval keeps the same preview up too, and still sends nothing.
-  const longerApproval = await ask('Yes, go ahead');
+  const longerApproval = await ask('Ok, send it');
   assert.equal(longerApproval.pendingAction?.id, draft.pendingAction?.id);
   assert.match(longerApproval.text!, /confirmation button/);
   assert.equal(sends.length, 0); assert.equal(contexts.length, 2);

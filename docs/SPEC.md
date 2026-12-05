@@ -876,7 +876,10 @@ cannot authorize it. A spoken approval keeps the pending preview on screen and
 repeats that the click confirms. Only fixed wordings count ("yes", "go ahead",
 "yes, do it", "approve it", "ok, send it"); the classifier's reading of other
 wording never keeps a preview, because a misread request would leave a replaced
-preview up for confirmation (2026-12-05). Agent launches retain ordinary runtime preflight, write-plan
+preview up for confirmation (2026-12-05). The wording is read as spoken: a leading
+"ok" is the affirmation here although the request parser drops it as filler, and
+a full stop inside the phrase counts as a pause. With no preview waiting, Nova
+says that nothing waits for approval. Agent launches retain ordinary runtime preflight, write-plan
 review and previously configured result delivery. Drafts expire after five minutes,
 are consumed once, and are invalidated by interruption, replacement or scope changes.
 Connector configuration is checked again before sending. Sends use the runtime

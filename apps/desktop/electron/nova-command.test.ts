@@ -124,10 +124,13 @@ it('accepts only exact classifier shapes for settings and attention', () => {
 
 it('reads a spoken approval in its common wordings and nothing that names more', () => {
   for (const text of ['yes', 'Yes please.', 'confirm', 'approve', 'do it', 'go ahead', 'send it now', 'run it now',
-    'Yes, go ahead', 'yes do it', 'Approve it', 'ok go ahead', 'Okay, confirm that', 'please confirm', 'sure, send it', 'go ahead please', 'do it now', 'Yeah, run it'])
+    'Yes, go ahead', 'yes do it', 'Approve it', 'ok go ahead', 'Okay, confirm that', 'please confirm', 'sure, send it', 'go ahead please', 'do it now', 'Yeah, run it',
+    // "ok" is filler to the request parser and the affirmation here; speech-to-text puts full stops inside a phrase.
+    'ok, send it', 'Okay send it.', 'OK run it', 'Yes. Go ahead.', 'yes go ahead, thanks', 'Yes please do', 'yes, confirmed', 'Hey Nova, ok, send it'])
     assert.deepEqual(novaCommand(text), { kind: 'clarify', reason: 'approval' }, text);
   // Anything that names a destination, a time, a subject or another action is a request of its own.
-  for (const text of ['send it', 'run it', 'sure', 'ok', 'do it tomorrow', 'yes send it to Teams', 'approve the report', 'go ahead and delete it', 'yes but use Outlook', "don't do it", 'confirm the device count'])
+  for (const text of ['send it', 'run it', 'sure', 'ok', 'do it tomorrow', 'yes send it to Teams', 'approve the report', 'go ahead and delete it', 'yes but use Outlook', "don't do it", 'confirm the device count',
+    'ok, send it to Teams', 'ok. Send the report', 'yes. Use Outlook instead', 'ok, how many devices are confirmed', 'thanks'])
     assert.notDeepEqual(novaCommand(text), { kind: 'clarify', reason: 'approval' }, text);
 });
 

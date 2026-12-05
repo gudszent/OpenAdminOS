@@ -7,7 +7,7 @@ import { formatChatDateTime, type ChatDateTimeLocale } from "../src/shared/chat-
 import { activeModelProvider, hostedOllamaDestination, type HostedOllamaDestination } from "@openadminos/agent-sdk";
 import { isNovaIntroduction, novaAudienceReply, NOVA_INTRODUCTION, NOVA_PUBLIC_INTRODUCTION } from "../src/shared/nova-conversation.js";
 import { novaStopCommand } from "../src/shared/nova-transcript.js";
-import { novaScreenQuestion, novaContextualCommand, novaConnectorReply, novaDeliveryRequest, novaPages, novaClarifications, NovaCommandBudgetError, parseNovaCommand, type NovaCommand } from "../src/shared/nova-command.js";
+import { novaScreenQuestion, novaContextualCommand, novaConnectorReply, novaDeliveryRequest, novaPages, novaClarifications, NOVA_NO_PENDING_PREVIEW, NovaCommandBudgetError, parseNovaCommand, type NovaCommand } from "../src/shared/nova-command.js";
 import { NOVA_SETTINGS_UNREADABLE, NOVA_VOICE_CONSENT_NOT_KEPT, novaConnectorSetupIssue, prepareNovaAction, prepareNovaFollowUp, prepareNovaNote, prepareNovaProfileChange, readNovaSettings, requireNovaCapability, type NovaActionHost, type NovaSettings, type PreparedNovaAction } from "./nova-actions.js";
 import { novaAttention } from "./nova-attention.js";
 import { hasStrongTenantReference } from "./intune-chat/planner.js";
@@ -668,7 +668,9 @@ export class NovaService {
           session.commandContext = previous;
           return { text: novaClarifications.approval, pendingAction: priorAction.preview, displayText: priorAction.preview.body };
         }
-        if (command.reason !== "approval") session.commandContext = { request: (followUp ? previous.request : input.text).slice(0, 1200), at: Date.now() };
+        // Nothing waits: the confirmation button the approval text points to is not on screen.
+        if (command.reason === "approval") return { text: NOVA_NO_PENDING_PREVIEW };
+        session.commandContext = { request: (followUp ? previous.request : input.text).slice(0, 1200), at: Date.now() };
         return { text: novaClarifications[command.reason] };
       }
       if (command.kind === "navigate") {
