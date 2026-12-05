@@ -242,8 +242,9 @@ describe("question wording and the reply schema", () => {
     assert.doesNotMatch(termLinks("How many Entra devices are not hybrid joined?"), /where \{"trustType":"ServerAd"\}/);
     assert.match(termLinks("How many non-guest user accounts exist?"), /not guest: users where \{"userType":\{"neq":"Guest"\}\}/);
     assert.match(termLinks("How many groups are not security-enabled?"), /not security enabled: groups where \{"securityEnabled":false\}/);
-    // A comparison has no single complement: no line, rather than the opposite of the question.
-    assert.equal(termLinks("How many alerts are not unresolved?"), "");
+    // The complement of "unresolved" (status not resolved) is "resolved", and of "failed" (errorCode not 0) errorCode 0.
+    assert.match(termLinks("How many alerts are not unresolved?"), /where \{"status":"resolved"\}/);
+    assert.match(termLinks("How many sign-ins were not failed sign-ins?"), /where \{"status\.errorCode":0\}/);
   });
 
   it("forces the newest Secure Score snapshot only for a current-score question", () => {
@@ -266,6 +267,32 @@ describe("question wording and the reply schema", () => {
     assert.doesNotMatch(sorted(true), /azureTenantId/);
     assert.match(sorted(true), /"sort":\{"type":"object","properties":\{"field":\{"const":"maxScore"\},"direction":\{"const":"desc"\}\}/);
     assert.doesNotMatch(sorted(false), /"where"/);
+  });
+
+  it("offers no groupBy for a question that asks for no split", () => {
+    assert.equal(questionShape("How many detected apps are installed on more than 10 devices?").splits, false);
+    assert.equal(questionShape("How many devices are not Windows?").splits, false);
+    assert.equal(questionShape("How many devices are owned by the company?").splits, false);
+    // Only a comparison or a negation takes groupBy away; a plain two-condition count keeps it.
+    assert.deepEqual([questionShape("How many devices are not Windows?").negates, questionShape("How many detected apps are installed on more than 10 devices?").compares], [true, true]);
+    const plain = questionShape("How many sign-ins from Budapest came from managed devices?");
+    assert.deepEqual([plain.compares, plain.negates], [false, false]);
+    for (const question of ["Show the number of sign-ins per city.", "How many sign-ins by tenant?", "Break down the alerts by severity.", "Which app had the most sign-ins?"]) assert.equal(questionShape(question).splits, true, question);
+    const schema = { rows: 3, fields: [{ path: "deviceCount", types: ["number" as const], filled: 3 }, { path: "displayName", types: ["text" as const], filled: 3 }] };
+    const reply = (allowGroupBy: boolean) => JSON.stringify(buildReplySchema({ resources: [{ resource: "detectedApps", schema }], otherResources: [], otherTools: [], countOnly: true, allowGroupBy }));
+    assert.doesNotMatch(reply(false), /"groupBy"/);
+    assert.match(reply(true), /"groupBy"/);
+  });
+
+  it("requires a filter when the question compares a number", () => {
+    assert.equal(questionShape("How many detected apps are installed on at least 10 devices?").compares, true);
+    assert.equal(questionShape("How many policies have 20 or more settings?").compares, true);
+    assert.equal(questionShape("How many Windows 11 devices are there?").compares, false);
+    const schema = { rows: 3, fields: [{ path: "deviceCount", types: ["number" as const], filled: 3 }] };
+    const reply = JSON.parse(JSON.stringify(buildReplySchema({ resources: [{ resource: "detectedApps", schema }], otherResources: [], otherTools: [], countOnly: true, requireFilter: true }))) as { anyOf: Array<{ properties: { params?: { required?: string[]; properties?: { where?: { minProperties?: number } } } } }> };
+    const params = reply.anyOf.find(envelope => envelope.properties.params?.properties?.where)!.properties.params!;
+    assert.deepEqual(params.required, ["resource", "where"]);
+    assert.equal(params.properties!.where!.minProperties, 1);
   });
 
   it("offers no final answer where the loop would reject it", () => {

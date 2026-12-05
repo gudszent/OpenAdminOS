@@ -1348,7 +1348,7 @@ function plannedDateFields(input: RunAgenticChatInput): string[] {
  * terms and its day window name must be filtered on. Field names only, from
  * the fixed lists above; never a tenant value.
  */
-export function questionShape(question: string, dateFields: readonly string[] = []): { countOnly: boolean; grouped: boolean; listRows: boolean; requiredFilters: Record<string, string[]>; sortedReads: Record<string, { field: string; direction: "asc" | "desc"; limit: number; filter?: boolean }> } {
+export function questionShape(question: string, dateFields: readonly string[] = []): { countOnly: boolean; grouped: boolean; splits: boolean; compares: boolean; negates: boolean; listRows: boolean; requiredFilters: Record<string, string[]>; sortedReads: Record<string, { field: string; direction: "asc" | "desc"; limit: number; filter?: boolean }> } {
   const requiredFilters: Record<string, string[]> = {};
   const require = (resource: string, field: string) => {
     const fields = (requiredFilters[resource] ??= []);
@@ -1367,7 +1367,12 @@ export function questionShape(question: string, dateFields: readonly string[] = 
   // "At least 30 days" and "at most 10" compare a number; they ask for no largest or smallest group.
   const grouped = !sorted && ((/\b(?<!at )(most|least)\b|\b(fewest|per|break ?down|broken down|each)\b/i.test(question) && !/\b(most|least) recent/i.test(question))
     || TERM_LINKS.some(link => link.grouped && link.term.test(question)));
-  return { countOnly: grouped || (asksCount && !/\b(which|who|list|name them)\b/i.test(question)), grouped, listRows: asksRows && !grouped, requiredFilters, sortedReads };
+  // Whether the question asks for a split at all: a ranking or "per", or "by" a field ("by city"; not "owned by").
+  const splits = grouped || /(?<!\b\w+ed\s+)\bby\b|\b(split|breakdown|distribution|grouped)\b/i.test(question);
+  // A number compared in words ("more than 10", "at least 5", "10 or more") is a condition the count has to filter on.
+  const compares = /\b(more than|over|above|greater than|at least|no fewer than|no less than|fewer than|less than|under|below|at most|no more than|exactly)\s+\d+|\b\d+\s+or\s+(more|fewer|less|above|below)\b/i.test(question);
+  const negates = /\b(not|non|no|never|without|except|excluding|other than)\b|n't\b/i.test(question);
+  return { countOnly: grouped || (asksCount && !/\b(which|who|list|name them)\b/i.test(question)), grouped, splits, compares, negates, listRows: asksRows && !grouped, requiredFilters, sortedReads };
 }
 
 /**
@@ -1431,9 +1436,13 @@ function negatedTerm(link: TermLink, question: string, match: RegExpExecArray): 
   if (!before) return undefined;
   const entries = Object.entries(link.where ?? {});
   const [field, value] = entries[0] ?? [];
+  // "Not failed" is the complement of "errorCode is not 0": errorCode 0.
+  const negatedValue = value !== null && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 1 && "neq" in value
+    ? (value as { neq: unknown }).neq : undefined;
   const where = entries.length !== 1 || field === undefined ? undefined
     : typeof value === "boolean" ? { [field]: !value }
-      : typeof value === "string" || typeof value === "number" ? { [field]: { neq: value } } : undefined;
+      : typeof value === "string" || typeof value === "number" ? { [field]: { neq: value } }
+        : typeof negatedValue === "string" || typeof negatedValue === "number" ? { [field]: negatedValue } : undefined;
   return { start: before.index, ...(where ? { where } : {}) };
 }
 
@@ -1991,7 +2000,13 @@ function localReplySchema(input: RunAgenticChatInput, questionKind: IntuneChatQu
   return buildReplySchema({
     countOnly: shape.countOnly,
     // Only until a read has answered: a follow-up may need the same resource without the term's filter.
-    ...(firstRead ? { requiredFilters: shape.requiredFilters, requireGroupBy: shape.grouped, sortedReads: shape.sortedReads } : {}),
+    ...(firstRead ? { requiredFilters: shape.requiredFilters, requireGroupBy: shape.grouped, sortedReads: shape.sortedReads, requireFilter: shape.compares } : {}),
+    // A question that compares a number or negates, and asks for no split, gets no groupBy: Qwen4 grouped "apps on
+    // more than 10 devices" by deviceCount and "devices that are not Windows" by operatingSystem, then worked the
+    // condition out from the groups (twice stating a wrong number). With none offered, the condition has to be a
+    // filter. Other questions keep it: without it the 4B counted "sign-ins from Budapest from managed devices"
+    // from listed rows (4 for 6), where it had read a split by isManaged before.
+    allowGroupBy: shape.splits || !(shape.compares || shape.negates),
     // The classifying reply must carry the kind and its sources.
     requireKind: questionKind === undefined,
     // A tenant question cannot be answered before a read: the loop rejects that answer (the no-evidence check,

@@ -153,8 +153,9 @@ describe("whether a count covers the question", () => {
     // Seen on the fresh questions: "not hybrid joined" counted as one of the other join types.
     assert.equal(cover("How many Entra devices are not hybrid joined?", "entraDevices", { where: { trustType: "AzureAd" } }).covered, false);
     assert.equal(cover("How many Entra devices are not hybrid joined?", "entraDevices", { where: { trustType: "ServerAd" } }).covered, false);
-    // A term that is a comparison already has no single complement.
-    assert.deepEqual(cover("How many alerts are not unresolved?", "securityAlerts", { where: { status: "resolved" } }), { covered: false, reason: '"not unresolved" is negated' });
+    // A term that is a "not equal" filter has its complement too: "not unresolved" is status resolved.
+    assert.deepEqual(cover("How many alerts are not unresolved?", "securityAlerts", { where: { status: "resolved" } }), { covered: true });
+    assert.equal(cover("How many alerts are not unresolved?", "securityAlerts", { where: { status: { neq: "resolved" } } }).covered, false);
     // A different filter on the term's field gets no note either: only a missing one does.
     assert.equal((cover("How many Entra devices are hybrid joined?", "entraDevices", { where: { trustType: "AzureAd" } }) as { note?: string }).note, undefined);
   });

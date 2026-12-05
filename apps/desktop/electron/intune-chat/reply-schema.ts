@@ -34,6 +34,17 @@ export interface ReplySchemaInput {
    */
   requireGroupBy?: boolean;
   /**
+   * Whether count_cached may group at all. False for a question that asks for
+   * no split, so its condition has to be written as a filter. Defaults to true.
+   */
+  allowGroupBy?: boolean;
+  /**
+   * The question compares a number ("on more than 10 devices"): a cache query
+   * must carry a filter. Qwen4 listed every row unfiltered and counted 8 apps
+   * "on at least 10 devices" where 6 were.
+   */
+  requireFilter?: boolean;
+  /**
    * Filter fields the question's terms name, per resource ("locked out" is
    * signIns status.errorCode). A cache query on that resource must filter
    * on them; the value stays the model's. A small model read the note that
@@ -141,12 +152,13 @@ function valueSchema(field: CacheSchemaField, resource: string): Schema {
  * tried: it let the model put a number on a text field and tool parameters
  * inside where, and the eval got worse.)
  */
-function whereSchema(paths: readonly string[], fields: ReadonlyMap<string, CacheSchemaField>, mustFilter: readonly string[], resource: string): Schema {
+function whereSchema(paths: readonly string[], fields: ReadonlyMap<string, CacheSchemaField>, mustFilter: readonly string[], resource: string, atLeastOne = false): Schema {
   const typed = (order: readonly string[]): Schema => ({
     type: "object",
     properties: Object.fromEntries(order.map(path => [path, valueSchema(fields.get(path)!, resource)])),
     additionalProperties: false,
     ...(mustFilter.length ? { required: [...mustFilter] } : {}),
+    ...(atLeastOne ? { minProperties: 1 } : {}),
   });
   const ordered = naturalFilterOrder(paths, fields);
   return ordered.length > 1 ? { anyOf: [typed(ordered), typed([...ordered].reverse())] } : typed(ordered);
@@ -181,19 +193,20 @@ const kindProperties: Schema = {
   sources: { type: "array", items: { type: "string" } },
 };
 
-function cacheQuery(tool: "query_cache" | "count_cached", resource: string, schema: CacheSchema | undefined, required: readonly string[], requiredFilters: readonly string[] = [], requireGroupBy = false): Schema {
+function cacheQuery(tool: "query_cache" | "count_cached", resource: string, schema: CacheSchema | undefined, required: readonly string[], requiredFilters: readonly string[] = [], requireGroupBy = false, allowGroupBy = true, requireFilter = false): Schema {
   const paths = schema ? filterableSchemaPaths(schema) : [];
   // A resource cached with no rows has no fields to name; an empty enum is not a valid schema.
-  if (schema && paths.length === 0) return cacheQuery(tool, resource, undefined, required, [], requireGroupBy);
+  if (schema && paths.length === 0) return cacheQuery(tool, resource, undefined, required, [], requireGroupBy, allowGroupBy, false);
   const fields = new Map(schema?.fields.map(field => [field.path, field]) ?? []);
   // Only fields this cache holds can be required.
   const mustFilter = requiredFilters.filter(path => paths.includes(path));
-  const where: Schema = schema ? whereSchema(paths, fields, mustFilter, resource) : { type: "object" };
-  const requiredParams = mustFilter.length ? ["resource", "where"] : ["resource"];
+  const needsFilter = Boolean(schema) && requireFilter;
+  const where: Schema = schema ? whereSchema(paths, fields, mustFilter, resource, needsFilter) : { type: "object" };
+  const requiredParams = mustFilter.length || needsFilter ? ["resource", "where"] : ["resource"];
   const fieldName: Schema = schema ? { enum: paths } : { type: "string" };
   // Grouping by a timestamp counts each instant on its own; a period is a day-window filter instead.
   const groupable = paths.filter(path => !fields.get(path)?.types.includes("datetime"));
-  const groupField: Schema | undefined = schema ? (groupable.length ? { enum: groupable } : undefined) : { type: "string" };
+  const groupField: Schema | undefined = !allowGroupBy ? undefined : schema ? (groupable.length ? { enum: groupable } : undefined) : { type: "string" };
   // Projection names top-level properties; nested objects come back whole.
   const projectable: Schema = schema ? { enum: [...new Set(paths.map(path => path.split(".")[0]!))] } : { type: "string" };
   const params: Schema = tool === "count_cached"
@@ -261,10 +274,10 @@ export function buildReplySchema(input: ReplySchemaInput): Schema {
       });
       continue;
     }
-    for (const tool of tools) envelopes.push(cacheQuery(tool, resource, schema, required, input.requiredFilters?.[resource], input.requireGroupBy));
+    for (const tool of tools) envelopes.push(cacheQuery(tool, resource, schema, required, input.requiredFilters?.[resource], input.requireGroupBy, input.allowGroupBy ?? true, input.requireFilter ?? false));
   }
   for (const resource of input.otherResources) {
-    for (const tool of tools) envelopes.push(cacheQuery(tool, resource, undefined, required, [], input.requireGroupBy));
+    for (const tool of tools) envelopes.push(cacheQuery(tool, resource, undefined, required, [], input.requireGroupBy, input.allowGroupBy ?? true));
   }
   if (input.otherTools.length) {
     envelopes.push({

@@ -1688,11 +1688,11 @@ describe("term links", () => {
   });
 
   it("reads the query shape a question's wording fixes", () => {
-    assert.deepEqual(questionShape("How many sign-ins came from unmanaged devices?"), { countOnly: true, grouped: false, listRows: false, requiredFilters: {}, sortedReads: {} });
-    assert.deepEqual(questionShape("Which accounts got locked out?"), { countOnly: true, grouped: true, listRows: false, requiredFilters: { signIns: ["status.errorCode"] }, sortedReads: {} });
-    assert.deepEqual(questionShape("List the disabled user accounts."), { countOnly: false, grouped: false, listRows: true, requiredFilters: {}, sortedReads: {} });
+    assert.deepEqual(questionShape("How many sign-ins came from unmanaged devices?"), { countOnly: true, grouped: false, splits: false, compares: false, negates: false, listRows: false, requiredFilters: {}, sortedReads: {} });
+    assert.deepEqual(questionShape("Which accounts got locked out?"), { countOnly: true, grouped: true, splits: true, compares: false, negates: false, listRows: false, requiredFilters: { signIns: ["status.errorCode"] }, sortedReads: {} });
+    assert.deepEqual(questionShape("List the disabled user accounts."), { countOnly: false, grouped: false, splits: false, compares: false, negates: false, listRows: true, requiredFilters: {}, sortedReads: {} });
     // The largest group and a split are one grouped count, not a list of rows; "most recent" is neither.
-    assert.deepEqual(questionShape("Which application had the most sign-ins, and how many?"), { countOnly: true, grouped: true, listRows: false, requiredFilters: {}, sortedReads: {} });
+    assert.deepEqual(questionShape("Which application had the most sign-ins, and how many?"), { countOnly: true, grouped: true, splits: true, compares: false, negates: false, listRows: false, requiredFilters: {}, sortedReads: {} });
     assert.equal(questionShape("Show the number of sign-ins per city.").grouped, true);
     assert.equal(questionShape("Which device synced most recently?").grouped, false);
     assert.deepEqual(questionShape("How many security groups do we have?").requiredFilters, { groups: ["securityEnabled", "isMicrosoft365Group"] });
