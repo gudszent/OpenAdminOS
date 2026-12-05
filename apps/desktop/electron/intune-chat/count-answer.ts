@@ -118,7 +118,8 @@ function extreme(rank: "most" | "fewest", field: string, entries: ReadonlyArray<
 }
 
 function meaning(field: string, value: string): string {
-  const number = /^-?\d+(\.\d+)?$/.test(value) ? Number(value) : undefined;
+  // Only a label that reads back the same: "01" is not the number 1.
+  const number = /^-?\d+(\.\d+)?$/.test(value) && String(Number(value)) === value ? Number(value) : undefined;
   const text = withValueMeaning(field, value === "true" ? true : value === "false" ? false : number ?? value);
   return text.replace(/^"(.*)"( \(.*\))?$/, "$1$2");
 }

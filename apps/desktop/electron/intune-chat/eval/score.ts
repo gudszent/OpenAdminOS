@@ -86,7 +86,9 @@ export function score(answer: string, expected: EvalExpectation): string[] {
   const dated = statedNumbers(answer
     .replace(/\b\d+\s*days?\b/gi, "")
     .replace(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(,\s*\d{4})?/gi, "")
-    .replace(/\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}:\d{2}\b|\b20\d{2}\b/g, ""));
+    .replace(/\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}:\d{2}\b|\b20\d{2}\b/g, "")
+    // Nor is the size of the cache: "3 users matched. The cache holds 40 rows." does not state 40.
+    .replace(/\b(contains|covers|holds)\s+\d+\s+((cached|total)\s+)?(rows|entries|records)\b/gi, ""));
   for (const value of expected.numbers ?? []) if (!dated.has(value) && !(value === 0 && statesNone)) misses.push(`number ${value}`);
   for (const [label, count] of Object.entries(expected.breakdown ?? {})) if (!statesPair(answer, label, count)) misses.push(`pair ${label} ${count}`);
   // Names are compared without diacritics: the fixture's names are unaccented Hungarian ones, and a model that

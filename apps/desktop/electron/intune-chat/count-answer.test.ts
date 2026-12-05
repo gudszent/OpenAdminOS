@@ -68,6 +68,11 @@ describe("code-written count answers", () => {
     assert.equal(countAnswer({ label: "Intune managed devices", params, result }), undefined);
   });
 
+  it("keeps a label that only looks like a number as it is written", () => {
+    const answer = countAnswer({ label: "Users", params: { resource: "users", groupBy: ["department"] }, result: { totalCount: 3, exact: true, snapshot: { rows: 3 }, groups: { department: { "1": 2, "01": 1 } } } });
+    assert.match(answer ?? "", /By department: 1 2, 01 1\./);
+  });
+
   it("says where a counted grant control is only one option", () => {
     const answer = countAnswer({ label: "Conditional Access policies", params: { resource: "conditionalAccessPolicies", where: { "grantControls.builtInControls": { contains: "mfa" } } }, result: { totalCount: 4, exact: true, snapshot: { rows: 8 }, grantAlternatives: { rows: 1, names: ["Require MFA or compliant device"], note: "host note" } } });
     assert.match(answer ?? "", /^4 of 8 Conditional Access policies match grantControls\.builtInControls contains "mfa" \(require multifactor authentication\)\.\n\nIn 1 of them the grant operator is OR with other controls, so that control is one option there, not a requirement: Require MFA or compliant device\.$/);

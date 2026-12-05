@@ -176,6 +176,8 @@ export function questionCoverage(input: CoverageInput): Coverage {
   if (input.groupBy.length > 1) return decline("several groupBy fields are counted one by one, not in combination");
 
   const shouted = question === question.toUpperCase();
+  // All in capitals, a code ("IN") cannot be told from a word ("in").
+  if (shouted && /\p{L}/u.test(question)) return decline("the question is all in capitals");
   const tokens: Token[] = [...question.matchAll(/[\p{L}\p{N}]+(?:['’]\p{L}+)?/gu)].map(match => ({
     text: match[0].toLowerCase().replace("’", "'"), start: match.index, end: match.index + match[0].length, used: false,
     code: !shouted && match[0].length >= 2 && match[0] === match[0].toUpperCase() && /\p{L}/u.test(match[0]),
@@ -187,7 +189,10 @@ export function questionCoverage(input: CoverageInput): Coverage {
 
   // What is counted: a noun for the call's resource has to be in the question.
   let named = false;
-  for (const match of question.matchAll(nouns.noun)) { named = true; useSpan(match.index, match.index + match[0].length); }
+  let mentions = 0;
+  for (const match of question.matchAll(nouns.noun)) { named = true; mentions += 1; useSpan(match.index, match.index + match[0].length); }
+  // The noun twice is two roles ("groups that have groups"): the second one is a condition, not the rows counted.
+  if (mentions > 1) return decline(`the question names ${resource} twice`);
   // A term can name the rows too, when it stands for rows: "managed identities" are service principals.
   named ||= input.terms.some(term => term.resource === resource && term.rows === true && !term.undecided);
   if (!named) return decline(`the question does not name ${resource}`);
@@ -242,7 +247,10 @@ export function questionCoverage(input: CoverageInput): Coverage {
     if (!window.fields.includes(condition.field)) return decline(`${condition.field} is not the date the question's period is about`);
     condition.anchored = true;
     useSpan(window.start, window.end);
-    for (const token of tokens) if (window.words.includes(token.text)) token.used = true;
+    // The verb of the period only, next to it ("signed in within the last 7 days"): the same word elsewhere is a
+    // condition of its own ("inactive users signed in ...").
+    const first = tokens.findIndex(token => token.start >= window.start);
+    tokens.forEach((token, index) => { if (window.words.includes(token.text) && index >= first - 3 && token.end <= window.end) token.used = true; });
     usePathWords(condition.field);
   }
 
@@ -280,6 +288,8 @@ export function questionCoverage(input: CoverageInput): Coverage {
         ? findValue(tokens, operand) ?? findValue(tokens, valueMeaning(field, operand) ?? "")
         : findLiteral(question, tokens, operand);
       if (!span) { unasked.add(field); continue; }
+      // The store folds the case of ASCII letters only: another letter has to be written as the question writes it.
+      if (/[^\x00-\x7f]/.test(operand) && !question.includes(operand)) return decline(`${JSON.stringify(operand)} differs in case from the question outside ASCII`);
       // "From York" is the value York: a part-of-text match also counts New York. Only a known term may ask for one
       // (a publisher has several spellings).
       const termField = input.terms.some(term => term.resource === resource && term.fields.includes(field));
@@ -354,6 +364,11 @@ export function questionCoverage(input: CoverageInput): Coverage {
     const most = tokens.filter(token => !token.used && MOST.has(token.text));
     const fewest = tokens.filter(token => !token.used && FEWEST.has(token.text));
     const cues = tokens.filter(token => GROUP_CUES.has(token.text));
+    // Two splits ("per app per tenant") are combinations, which one grouped field does not give.
+    if (cues.filter(token => !token.used && ["per", "each", "every", "by", "across"].includes(token.text)).length > 1) return decline("the question asks for more than one split");
+    // "How many apps had sign-ins?" counts the groups, not the rows in them.
+    const counted = tokens.find(token => token.code || !FRAME.has(token.text));
+    if (counted && groupAnchor !== undefined && counted.start >= groupAnchor && counted.start < groupAnchor + 1 + counted.text.length && /^\s*(how many|count|what is the (number|count) of|number of)\b/i.test(question)) return decline("the question counts the groups themselves");
     const split = cues.some(token => !token.used || token.text !== "by");
     if (!most.length && !fewest.length && !split && !groupTerm) return decline("the question asks for no split");
     if (most.length && fewest.length) return decline("the question asks for both ends");
@@ -454,7 +469,8 @@ function findLiteral(question: string, tokens: readonly Token[], value: string):
     const end = at + wanted.length;
     if (/[\p{L}\p{N}]/u.test(text[at - 1] ?? "") || /[\p{L}\p{N}]/u.test(text[end] ?? "")) continue;
     const inside = tokens.map((token, index) => ({ token, index })).filter(({ token }) => token.start >= at && token.end <= end);
-    if (inside.length && inside.every(({ token }) => !token.used)) return [inside[0]!.index, inside.at(-1)!.index];
+    // (A frame word is not a value: "are there" does not say the department "There".)
+    if (inside.length && inside.every(({ token }) => !token.used) && inside.some(({ token }) => token.code || !FRAME.has(token.text))) return [inside[0]!.index, inside.at(-1)!.index];
   }
   return undefined;
 }
@@ -471,11 +487,12 @@ function findValue(tokens: readonly Token[], value: string): [number, number] | 
   const joined = words.join("");
   for (let start = 0; start < tokens.length; start += 1) {
     if (tokens[start]!.used) continue;
-    if (words.every((word, offset) => { const token = tokens[start + offset]; return token && !token.used && stem(token.text) === stem(word); })) return [start, start + words.length - 1];
+    if (words.every((word, offset) => { const token = tokens[start + offset]; return token && !token.used && stem(token.text) === stem(word); })
+      && words.some((_, offset) => { const token = tokens[start + offset]!; return token.code || !FRAME.has(token.text); })) return [start, start + words.length - 1];
     let text = "";
     for (let end = start; end < tokens.length && !tokens[end]!.used && text.length < joined.length; end += 1) {
       text += tokens[end]!.text;
-      if (text === joined || stem(text) === stem(joined)) return [start, end];
+      if ((text === joined || stem(text) === stem(joined)) && tokens.slice(start, end + 1).some(token => token.code || !FRAME.has(token.text))) return [start, end];
     }
   }
   return undefined;

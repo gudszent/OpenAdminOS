@@ -209,7 +209,7 @@ describe("whether a count covers the question", () => {
   it("declines the cases the third review reproduced", () => {
     // A country code in capitals is not the preposition.
     assert.equal(cover("How many sign-ins came from IN?", "signIns", {}).covered, false);
-    assert.equal(cover("HOW MANY SIGN-INS DO WE HAVE?", "signIns", {}).covered, true);
+    assert.equal(cover("HOW MANY USERS ARE IN IN?", "users", {}).covered, false);
     // A literal has to stand in the question as the store will compare it.
     const apps = { rows: 3, fields: [{ path: "displayName", types: ["text" as const], filled: 3 }] };
     const named = (question: string, value: string) => questionCoverage({ question, resource: "applications", where: { displayName: value }, groupBy: [], schema: apps, terms: [] }).covered;
@@ -223,6 +223,24 @@ describe("whether a count covers the question", () => {
     assert.deepEqual(cover("How many devices are owned by the company?", "managedDevices", { where: { managedDeviceOwnerType: "company" } }), { covered: true });
     // A sign is not dropped.
     assert.equal(cover("How many detected apps have device count -1?", "detectedApps", { where: { deviceCount: 1 } }).covered, false);
+  });
+
+  it("declines the cases the fourth review reproduced", () => {
+    const users = { rows: 3, fields: [{ path: "department", types: ["text" as const], filled: 3, values: ["Sales", "There"] }, { path: "signInActivity.lastSuccessfulSignInDateTime", types: ["datetime" as const], filled: 3 }] };
+    const sign = { rows: 3, fields: [{ path: "location.city", types: ["text" as const], filled: 3 }] };
+    // The store folds ASCII case only: "évry" does not match the rows written "Évry".
+    assert.equal(questionCoverage({ question: "How many sign-ins came from Évry?", resource: "signIns", where: { "location.city": "évry" }, groupBy: [], schema: sign, terms: [] }).covered, false);
+    // The verb of the period is accounted for, not the same word as a condition elsewhere.
+    assert.equal(cover("How many inactive users signed in within the last 7 days?", "users", { where: { "signInActivity.lastSuccessfulSignInDateTime": { withinLastDays: 7 } } }).covered, false);
+    // Two splits, one grouped field.
+    assert.equal(cover("How many sign-ins per app per tenant?", "signIns", { groupBy: ["appDisplayName"] }).covered, false);
+    // The groups are what is counted, not the rows in them.
+    assert.equal(cover("How many apps had sign-ins?", "signIns", { groupBy: ["appDisplayName"] }).covered, false);
+    assert.equal(cover("How many cities had sign-ins?", "signIns", { groupBy: ["location.city"] }).covered, false);
+    // The noun twice is two roles.
+    assert.equal(cover("How many groups have groups?", "groups", {}).covered, false);
+    // A frame word is not a value.
+    assert.deepEqual(questionCoverage({ question: "How many users are there?", resource: "users", where: { department: "There" }, groupBy: [], schema: users, terms: [] }), { covered: true, drop: ["department"] });
   });
 
   it("declines wording it does not know, whatever the call", () => {

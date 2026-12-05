@@ -41,6 +41,8 @@ describe("chat eval scorer", () => {
     // 40 sign-ins, 25 of them successful.
     assert.deepEqual(score("40 Sign-in logs are cached.", { numbers: [25] }), ["number 25"]);
     assert.deepEqual(score("25 of 40 Sign-in logs match status.errorCode is 0 (success).", { numbers: [25] }), []);
+    // The size of the cache is not the count.
+    assert.deepEqual(score("3 users matched. The cache holds 40 rows.", { numbers: [40] }), ["number 40"]);
     // A day window is not the count.
     assert.deepEqual(score("There are 2 failures in the last 7 days.", { numbers: [7] }), ["number 7"]);
     assert.deepEqual(score("7 failures in the last 7 days.", { numbers: [7] }), []);
