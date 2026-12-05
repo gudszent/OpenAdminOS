@@ -1837,7 +1837,15 @@ function isToolName(value: string, mcp: McpChatContext | undefined, splashtop?: 
   );
 }
 
-function trimObservation(value: string, limit: number,
+/**
+ * Shortens one tool result to a size limit. Lists and long text shrink
+ * first, and an object keeps all of its keys for as long as anything else
+ * can give: a cache result ends with its rows, and cutting keys at the rate
+ * of list entries used to drop them while the counts beside them still said
+ * rows had been returned. Each list that was cut is named with how many of
+ * its entries are shown, so the model can tell an excerpt from the whole.
+ */
+export function trimObservation(value: string, limit: number,
   notice = "observation truncated by host; omitted records are not absent, do not infer totals from excerpts",
   bytes = false): string {
   const size = (text: string) => bytes ? Buffer.byteLength(text) : text.length;
@@ -1845,21 +1853,42 @@ function trimObservation(value: string, limit: number,
   let parsed: unknown;
   try { parsed = JSON.parse(value); }
   catch { parsed = value; }
+  // Tried in order: fewer list entries with shorter text, then one entry with very short text, and
+  // only then fewer keys per object.
   let entries = 20;
   let stringLimit = Math.min(2000, Math.max(0, limit));
-  const compact = (item: unknown): unknown => {
+  let keys = Number.POSITIVE_INFINITY;
+  let listsCut: Record<string, string> = {};
+  const compact = (item: unknown, path: string, inList: boolean): unknown => {
     if (typeof item === "string") return item.length > stringLimit ? `${item.slice(0, stringLimit)} [truncated]` : item;
-    if (Array.isArray(item)) return item.slice(0, entries).map(compact);
+    if (Array.isArray(item)) {
+      // A list inside a list entry is cut too, but only the outer one is reported: its count is the one that answers.
+      if (item.length > entries && !inList) listsCut[path || "list"] = `${entries} of ${item.length} shown`;
+      return item.slice(0, entries).map((child) => compact(child, path, true));
+    }
     if (item && typeof item === "object") return Object.fromEntries(Object.entries(item)
-      .filter(([key]) => key.length <= stringLimit).slice(0, entries).map(([key, child]) => [key, compact(child)]));
+      .filter(([key]) => keys === Number.POSITIVE_INFINITY || key.length <= stringLimit).slice(0, keys)
+      .map(([key, child]) => [key, compact(child, path ? `${path}.${key}` : key, inList)]));
     return item;
   };
   for (;;) {
-    const result = JSON.stringify({ _hostNotice: notice, observation: compact(parsed) });
+    listsCut = {};
+    const observation = compact(parsed, "", false);
+    const result = JSON.stringify({ _hostNotice: notice, ...(Object.keys(listsCut).length ? { listsCut } : {}), observation });
     if (size(result) <= limit) return result;
-    if (entries === 1 && stringLimit === 0) return JSON.stringify({ _hostNotice: notice });
-    entries = Math.max(1, Math.floor(entries / 2));
-    stringLimit = Math.floor(stringLimit / 2);
+    if (entries > 1) {
+      entries = Math.max(1, Math.floor(entries / 2));
+      stringLimit = Math.max(Math.min(256, stringLimit), Math.floor(stringLimit / 2));
+    } else if (keys === Number.POSITIVE_INFINITY && stringLimit > 16) {
+      stringLimit = Math.max(16, Math.floor(stringLimit / 2));
+    } else if (keys === Number.POSITIVE_INFINITY) {
+      keys = 20;
+    } else if (keys === 1 && stringLimit === 0) {
+      return JSON.stringify({ _hostNotice: notice });
+    } else {
+      keys = Math.max(1, Math.floor(keys / 2));
+      stringLimit = Math.floor(stringLimit / 2);
+    }
   }
 }
 

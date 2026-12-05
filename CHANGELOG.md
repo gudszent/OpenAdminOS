@@ -30,6 +30,7 @@ All notable changes to OpenAdminOS are recorded here. Format follows [Keep a Cha
 
 ### Fixed
 
+- Chat keeps the rows of a tool result that is over the observation limit. Trimming cut object keys at the same rate as list entries, and a cache result ends with its rows, so a page of wide records (25 sign-ins) reached the model as counts with no rows. Lists and long text now shrink first, every field of a kept row stays, and the result names each list that was cut with how many entries are shown.
 - `sign-in-failure-explainer` reads the sign-in failures of a real time window: a `windowHours` setting (24 by default) goes into the Graph query through the new `hoursAgo` template filter. The query had no time filter, so the agent read the whole retained log while its prompt said 24 hours. The agent needs app version 0.8.2.
 - The Agent Team agents `team-evidence-review` and `team-script-draft` receive their task as a directive and a subject. The directive is fixed host text the model follows; the subject, a finding's title, stays fenced as tenant data. The whole task used to sit inside a fence, where the model is told not to follow instructions. Both agents need app version 0.8.2.
 - Nova keeps as much of the standing instructions as a model's profile room allows. The cut was twice the overage, so a small on-device model received none of a 900-character text where about 440 characters fit. An answer without an organization now also says when it gets a shortened profile.
