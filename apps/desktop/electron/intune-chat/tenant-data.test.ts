@@ -60,6 +60,11 @@ test("Chat fences answer packs, workspace evidence and history and filters every
     const pack = /<tenant_data source="chat:answer-pack" nonce="[a-f0-9]+">\n([\s\S]*?)\n<\/tenant_data/.exec(f.prompts[0]!.prompt)!;
     const parsed = JSON.parse(pack[1]!);
     assert.equal(parsed.tenant.displayName, hostile);
+    // The host's rules are outside the fence, where the model may follow them.
+    assert.equal(parsed.instruction, undefined);
+    assert.equal(parsed.timestampInstruction, undefined);
+    const afterFence = f.prompts[0]!.prompt.slice(f.prompts[0]!.prompt.indexOf(pack[0]) + pack[0].length);
+    assert.match(afterFence, /Answer only from these resources\.[\s\S]*Never show an ISO timestamp to the user\./);
     assert.equal(parsed.resources.find((r: { resource: string }) => r.resource === "users").sampleRows[0].displayName, hostile);
     const events: string[] = [];
     const second = await f.store.streamIntuneChatMessage({ content: "Explain those users.", conversationId: first.conversation.id }, event => {

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -52,4 +53,13 @@ test('risky-sign-in-triage gives the roll-up the user each triage line is about'
   const rollUp = requests.at(-1)!;
   assert.match(rollUp.prompt, /Highest-priority users/);
   assert.match(rollUp.prompt, /user: anna@contoso\.example/);
+});
+
+test('intune-device-posture-auditor keeps its report format out of the fenced prompt', async () => {
+  const source = await readFile(resolve(registryPath('intune-device-posture-auditor'), 'agent.mjs'), 'utf8');
+  const promptBuilder = source.slice(source.indexOf('function buildPrompt'), source.indexOf('function fallbackSummary'));
+  // The broker fences the whole prompt as tenant data; instructions there are ones the model is told not to follow.
+  assert.doesNotMatch(promptBuilder, /Write a compact report|Do not invent|Mention that/);
+  const call = source.slice(source.indexOf('brokerRequest("llm.complete"'), source.indexOf('const llmText'));
+  assert.match(call, /system: \[[\s\S]*Write a compact report with these sections:[\s\S]*\]\.join/);
 });

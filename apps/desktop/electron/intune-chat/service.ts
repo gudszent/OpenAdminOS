@@ -4774,12 +4774,13 @@ function buildAnswerPrompt(
   documentation: ReadonlyArray<{ file: string; title?: string; text: string }>,
 ): string {
   const pack = answerPack ? JSON.parse(answerPack) as Record<string, unknown> : {};
-  const { question, instruction, ...evidence } = pack;
+  // The host's own rules follow the fence. Inside it they would be tenant data, which the model is told not to follow.
+  const { question, instruction, timestampInstruction, ...evidence } = pack;
   const context = [
     `Admin question:\n${typeof question === "string" ? question : ""}`,
     "Retrieved tenant context:",
     fenceTenantData(evidence, "chat:answer-pack"),
-    typeof instruction === "string" ? instruction : "",
+    [instruction, timestampInstruction].filter((rule): rule is string => typeof rule === "string" && rule.length > 0).join(" "),
   ].join("\n\n");
   if (documentation.length === 0) {
     return `Use this retrieved tenant context to answer the admin.\n\n${context}`;
