@@ -7,7 +7,7 @@ descriptor:
   id: intune-device-posture-auditor
   name: Intune Device Posture Auditor
   description: Runs a read-only MXC-sandboxed audit of Intune managed-device posture, stale sync, compliance, ownership, enrollment, and duplicate-name signals.
-  version: 0.1.0
+  version: 0.1.1
   minAppVersion: 0.2.3
   author:
     name: OpenAdminOS

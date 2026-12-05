@@ -10,7 +10,7 @@ descriptor:
   id: conditional-access-explainer
   name: Conditional Access explainer
   description: Reviews Conditional Access policies for coverage, exclusions, report-only controls, overlaps, and common Zero Trust gaps.
-  version: 1.2.0
+  version: 1.2.1
   # The first published nightly that contains the compact-conditional-access
   # transform and the prompt-size check (PR #214). Later nightlies and the
   # 0.7.3 release accept this manifest; 0.7.2 and earlier nightlies do not.

@@ -7,7 +7,7 @@ descriptor:
   id: dormant-app-registrations
   name: Dormant app registrations
   description: Reviews app registrations for stale experiments, risky exposure, credentials, and cleanup candidates with evidence-backed recommendations.
-  version: 1.2.0
+  version: 1.2.1
   minAppVersion: 0.6.3
   author:
     name: OpenAdminOS

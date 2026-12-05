@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "revision": 20,
+  "revision": 21,
   "agents": [
     {
       "id": "compliance-overview",
@@ -32,7 +32,7 @@
       "slug": "conditional-access-explainer",
       "name": "Conditional Access explainer",
       "description": "Reviews Conditional Access policies for coverage, exclusions, report-only controls, overlaps, and common Zero Trust gaps.",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "mode": "read",
       "category": "policies",
       "tier": "agent",
@@ -50,14 +50,14 @@
       ],
       "minAppVersion": "0.7.3-nightly.20261123094040",
       "manifestUrl": "https://raw.githubusercontent.com/OpenAdminOS/OpenAdminOS/main/agents/conditional-access-explainer/manifest.yaml",
-      "manifestSha256": "b5f9c13598d4096da27e742d3e97c56e0b57500920b5a38fe7eab5c1ef75842b"
+      "manifestSha256": "8da731cd40de21826808b9bebb444ff8502ee15d61c1c9ca663b610a6b07882e"
     },
     {
       "id": "dormant-app-registrations",
       "slug": "dormant-app-registrations",
       "name": "Dormant app registrations",
       "description": "Reviews app registrations for stale experiments, risky exposure, credentials, and cleanup candidates with evidence-backed recommendations.",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "mode": "read",
       "category": "apps",
       "tier": "agent",
@@ -75,14 +75,14 @@
       ],
       "minAppVersion": "0.6.3",
       "manifestUrl": "https://raw.githubusercontent.com/OpenAdminOS/OpenAdminOS/main/agents/dormant-app-registrations/manifest.yaml",
-      "manifestSha256": "ad5e7736c7378c0c0e64dfc94db8f0fbca50a99b4d118449c2b42fc9c741725f"
+      "manifestSha256": "5dd497e0d1d729bf42ecc4930792e5a4c6300b4f9466bedc833177599d652c0e"
     },
     {
       "id": "find-inactive-devices",
       "slug": "find-inactive-devices",
       "name": "Find inactive devices",
       "description": "Reviews Intune-managed device inactivity by sync age, compliance, OS, ownership, and enrollment signals with review-first cleanup guidance.",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "mode": "read",
       "category": "devices",
       "tier": "agent",
@@ -100,14 +100,14 @@
       ],
       "minAppVersion": "0.1.0",
       "manifestUrl": "https://raw.githubusercontent.com/OpenAdminOS/OpenAdminOS/main/agents/find-inactive-devices/manifest.yaml",
-      "manifestSha256": "5f9d492f86ba323c0ed2b6bb3f7c0ebdac24cd911dbfba8b550f5fb4a9c659d4"
+      "manifestSha256": "1afffc2bcefd08fee597157010d4388d3eb1c3bfed1cee2dc862ace7cd199d8b"
     },
     {
       "id": "intune-device-posture-auditor",
       "slug": "intune-device-posture-auditor",
       "name": "Intune Device Posture Auditor",
       "description": "Runs a read-only MXC-sandboxed audit of Intune managed-device posture, stale sync, compliance, ownership, enrollment, and duplicate-name signals.",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "mode": "read",
       "category": "devices",
       "tier": "agent",
@@ -132,7 +132,7 @@
         "timeoutMs": 45000
       },
       "manifestUrl": "https://raw.githubusercontent.com/OpenAdminOS/OpenAdminOS/main/agents/intune-device-posture-auditor/manifest.yaml",
-      "manifestSha256": "620c88c0e0d6ed279c22fdba45f7ea7317fe7a75b8311167003723190ab6c712"
+      "manifestSha256": "90dd547b3eb9b587700b6be5770b2790f66c331cd8aacb29d178ac79ccd51658"
     },
     {
       "id": "intune-rbac-auditor",
@@ -273,7 +273,7 @@
       "slug": "risky-sign-in-triage",
       "name": "Risky user triage",
       "description": "Classifies recent Entra risky users by risk level, state, detail, and processing status with conservative next-step guidance.",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "mode": "read",
       "category": "policies",
       "tier": "agent",
@@ -291,7 +291,7 @@
       ],
       "minAppVersion": "0.1.0",
       "manifestUrl": "https://raw.githubusercontent.com/OpenAdminOS/OpenAdminOS/main/agents/risky-sign-in-triage/manifest.yaml",
-      "manifestSha256": "ca77576c63f68f150f7187afdb398d3d2bb3ba638429e09ed93ae5eb39faedd1"
+      "manifestSha256": "26878b859748276c4e0283fec3395ffb261b8ca6a14eeab156357ef76451749a"
     },
     {
       "id": "secure-score-prioritizer",
