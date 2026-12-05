@@ -32,6 +32,7 @@ All notable changes to OpenAdminOS are recorded here. Format follows [Keep a Cha
 
 ### Fixed
 
+- A local model's reply schema offers only what `query_cache` accepts: `select` names a property with a dot in its own name whole (`@odata.type`, which was offered as `@odata` and then refused), and `limit` stops at the 50 rows the tool returns (it allowed 200).
 - Chat's repair after a malformed tool reply shows only calls that turn can make: no cache read on a documentation question, and `count_cached` where a local model's reply schema offers only counts. It always showed a `query_cache` call on `managedDevices`.
 - Chat keeps the rows of a tool result that is over the observation limit. Trimming cut object keys at the same rate as list entries, and a cache result ends with its rows, so a page of wide records (25 sign-ins) reached the model as counts with no rows. Lists and long text now shrink first, every field of a kept row stays, and the result names each list that was cut with how many entries are shown.
 - `sign-in-failure-explainer` reads the sign-in failures of a real time window: a `windowHours` setting (24 by default) goes into the Graph query through the new `hoursAgo` template filter. The query had no time filter, so the agent read the whole retained log while its prompt said 24 hours. The agent needs app version 0.8.2.
