@@ -46,7 +46,6 @@ describe("whether a count covers the question", () => {
       ["How many devices were enrolled in the last 90 days?", "managedDevices", { where: { enrolledDateTime: { withinLastDays: 90 } } }],
       ["How many Conditional Access policies are enabled?", "conditionalAccessPolicies", { where: { state: "enabled" } }],
       ["How many high severity alerts do we have?", "securityAlerts", { where: { severity: "high" } }],
-      ["How many detected apps are published by Microsoft?", "detectedApps", { where: { publisher: { contains: "Microsoft" } } }],
       ["Break down our managed devices by operating system.", "managedDevices", { groupBy: ["operatingSystem"] }],
       ["Show the number of sign-ins per city.", "signIns", { groupBy: ["location.city"] }],
     ];
@@ -256,6 +255,24 @@ describe("whether a count covers the question", () => {
     assert.equal(ask({ accountEnabled: true, department: { neq: "Sales" } }), true);
     // What the counted rows have is not the rows.
     assert.equal(cover("How many users have guests?", "users", { where: { userType: "Guest" } }).covered, false);
+  });
+
+  it("declines the cases the sixth review reproduced", () => {
+    // A publisher's name as part of the text also matches "NotAcme"; 50053 is also a blocked IP address; a grant
+    // control says nothing about the policy being enabled. These terms guide the model and never decide.
+    assert.equal(cover("How many detected apps are published by Microsoft?", "detectedApps", { where: { publisher: { contains: "Microsoft" } } }).covered, false);
+    assert.equal(cover("How many sign-ins had locked accounts?", "signIns", { where: { "status.errorCode": 50053 } }).covered, false);
+    assert.equal(cover("How many Conditional Access policies block?", "conditionalAccessPolicies", { where: { "grantControls.builtInControls": { contains: "block" } } }).covered, false);
+    assert.equal(cover("How many Conditional Access policies require MFA?", "conditionalAccessPolicies", { where: { "grantControls.builtInControls": { contains: "mfa" } } }).covered, false);
+    // "From our tenant" is a condition; "in the tenant" is where everything is.
+    assert.equal(cover("How many sign-ins came from our tenant?", "signIns", {}).covered, false);
+    assert.deepEqual(cover("How many guest users are in the tenant?", "users", { where: { userType: "Guest" } }), { covered: true });
+    // An ordinary word is a category only next to its field's name.
+    const alerts = { rows: 2, fields: [{ path: "classification", types: ["text" as const], filled: 2, values: ["other", "unknown"] }] };
+    assert.equal(questionCoverage({ question: "How many other alerts are there?", resource: "securityAlerts", where: { classification: "other" }, groupBy: [], schema: alerts, terms: [] }).covered, false);
+    // What the rows belong to is not the rows.
+    const users = { rows: 2, fields: [{ path: "department", types: ["text" as const], filled: 2, values: ["Groups", "Sales"] }] };
+    assert.equal(questionCoverage({ question: "How many groups of users are there?", resource: "users", where: { department: "Groups" }, groupBy: [], schema: users, terms: [] }).covered, false);
   });
 
   it("declines wording it does not know, whatever the call", () => {

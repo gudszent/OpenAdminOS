@@ -1238,7 +1238,12 @@ interface TermLink {
   words?: RegExp;
   /** The term stands for the rows of its resource ("managed identities"), so a question needs no other noun for them. */
   rows?: boolean;
-  /** The filter is a search hint, not a definition of the term: code never answers from it. */
+  /**
+   * The filter is a search hint, not a definition of the term: code never
+   * answers from it. A publisher's name as part of the text also matches
+   * other publishers, error code 50053 is also a blocked IP address, and a
+   * grant control of a policy says nothing about the policy being enabled.
+   */
   hint?: boolean;
   grouped?: boolean;
   sort?: { field: string; direction: "asc" | "desc"; limit: number; filter?: boolean };
@@ -1254,13 +1259,13 @@ const TERM_LINKS: ReadonlyArray<TermLink> = [
   { term: /\bmanaged identit(y|ies)\b/i, filter: 'managed identity: servicePrincipals where {"servicePrincipalType":"ManagedIdentity"}', resource: "servicePrincipals", fields: ["servicePrincipalType"], where: { servicePrincipalType: "ManagedIdentity" }, rows: true },
   { term: /\bconditional access polic(y|ies)\b[^.?]*\b(enabled|disabled|turned on|turned off|active|inactive)\b|\b(enabled|disabled|active|inactive)\b[^.?]*\bconditional access polic(y|ies)\b/i, filter: 'Conditional Access policy state: conditionalAccessPolicies where {"state":"enabled"} or {"state":"disabled"}', resource: "conditionalAccessPolicies", fields: ["state"], words: /$^/g },
   // What a Conditional Access policy grants or requires is in grantControls.builtInControls: the 4B guessed it from policy names.
-  { term: /\b(requires?|requiring|enforces?|with) (mfa|multi-?factor( authentication)?)\b/i, filter: 'MFA as a grant control: conditionalAccessPolicies where {"grantControls.builtInControls":{"contains":"mfa"}}; with grantControls.operator OR and other controls it is one option, not a requirement', resource: "conditionalAccessPolicies", fields: ["grantControls.builtInControls"], where: { "grantControls.builtInControls": { contains: "mfa" } } },
-  { term: /\bconditional access polic(y|ies)\b[^.?]*\bblock/i, filter: 'blocks access: conditionalAccessPolicies where {"grantControls.builtInControls":{"contains":"block"}}', resource: "conditionalAccessPolicies", fields: ["grantControls.builtInControls"], where: { "grantControls.builtInControls": { contains: "block" } }, words: /\bblock\w*/gi },
-  { term: /\b(requires?|requiring) (a )?compliant devices?\b/i, filter: 'compliant device as a grant control: conditionalAccessPolicies where {"grantControls.builtInControls":{"contains":"compliantDevice"}}; with grantControls.operator OR and other controls it is one option, not a requirement', resource: "conditionalAccessPolicies", fields: ["grantControls.builtInControls"], where: { "grantControls.builtInControls": { contains: "compliantDevice" } } },
+  { term: /\b(requires?|requiring|enforces?|with) (mfa|multi-?factor( authentication)?)\b/i, filter: 'MFA as a grant control: conditionalAccessPolicies where {"grantControls.builtInControls":{"contains":"mfa"}}; with grantControls.operator OR and other controls it is one option, not a requirement', resource: "conditionalAccessPolicies", fields: ["grantControls.builtInControls"], where: { "grantControls.builtInControls": { contains: "mfa" } }, hint: true },
+  { term: /\bconditional access polic(y|ies)\b[^.?]*\bblock/i, filter: 'blocks access: conditionalAccessPolicies where {"grantControls.builtInControls":{"contains":"block"}}', resource: "conditionalAccessPolicies", fields: ["grantControls.builtInControls"], where: { "grantControls.builtInControls": { contains: "block" } }, words: /\bblock\w*/gi, hint: true },
+  { term: /\b(requires?|requiring) (a )?compliant devices?\b/i, filter: 'compliant device as a grant control: conditionalAccessPolicies where {"grantControls.builtInControls":{"contains":"compliantDevice"}}; with grantControls.operator OR and other controls it is one option, not a requirement', resource: "conditionalAccessPolicies", fields: ["grantControls.builtInControls"], where: { "grantControls.builtInControls": { contains: "compliantDevice" } }, hint: true },
   // A compliance policy's platform is its Graph type: "Windows compliance policies" was answered with all of them.
   { term: /\bcompliance polic(y|ies)\b[^.?]*\b(windows|ios|ipados|android|macos)\b|\b(windows|ios|ipados|android|macos)\b[^.?]*\bcompliance polic(y|ies)\b/i, filter: 'compliance policy platform: deviceCompliancePolicies where {"@odata.type":{"contains":"windows"}} (or "ios", "android", "macOS")', resource: "deviceCompliancePolicies", fields: ["@odata.type"], words: /$^/g },
   // A publisher is written in several ways ("Microsoft", "Microsoft Corporation"): match the name as part of the value.
-  { term: /\b(published|made|developed|released) by\b|\bpublishers?\b|\bvendors?\b/i, filter: 'publisher: detectedApps where {"publisher":{"contains":"<name>"}}; contains, because one publisher has several spellings', resource: "detectedApps", fields: ["publisher"] },
+  { term: /\b(published|made|developed|released) by\b|\bpublishers?\b|\bvendors?\b/i, filter: 'publisher: detectedApps where {"publisher":{"contains":"<name>"}}; contains, because one publisher has several spellings', resource: "detectedApps", fields: ["publisher"], hint: true },
   // Directory audit operations are named in activityDisplayName; operationType "Delete" also covers devices and groups.
   { term: /\b(deleted|removed) users?\b|\busers? (was |were |got )?(deleted|removed)\b|\buser deletions?\b/i, filter: 'deleted user in the audit log: directoryAudits where {"activityDisplayName":"Delete user"}', resource: "directoryAudits", fields: ["activityDisplayName"], where: { activityDisplayName: "Delete user" } },
   { term: /\bpassword resets?\b|\breset (a |the |their |user )?passwords?\b|\bpasswords? (was |were )?reset\b/i, filter: 'password reset in the audit log: directoryAudits where {"activityDisplayName":{"contains":"password"}}', resource: "directoryAudits", fields: ["activityDisplayName"], hint: true },
@@ -1283,7 +1288,7 @@ const TERM_LINKS: ReadonlyArray<TermLink> = [
   // "How many sign-ins succeeded?" was counted with no filter on the real 4B, four runs out of four.
   { term: /\b(successful|succeeded)\s+(sign[- ]?ins?|log[- ]?ins?|log[- ]?ons?)\b|\b(sign[- ]?ins?|log[- ]?ins?|log[- ]?ons?)\s+(that\s+)?(succeeded|were successful|was successful)\b|\bsuccessfully (signed|logged) (in|on)\b/i, filter: 'successful sign-in: signIns where {"status.errorCode":0}', resource: "signIns", fields: ["status.errorCode"], where: { "status.errorCode": 0 } },
   { term: /\b(wrong|bad|invalid|incorrect) (password|credentials)\b/i, filter: 'wrong password: signIns where {"status.errorCode":50126}', resource: "signIns", fields: ["status.errorCode"], where: { "status.errorCode": 50126 } },
-  { term: /\blocked(-| )out\b|\blocked accounts?\b|\baccounts? (is |was |were )?locked\b|\block-?outs?\b/i, filter: 'locked account: signIns where {"status.errorCode":50053}', resource: "signIns", fields: ["status.errorCode"], where: { "status.errorCode": 50053 } },
+  { term: /\blocked(-| )out\b|\blocked accounts?\b|\baccounts? (is |was |were )?locked\b|\block-?outs?\b/i, filter: 'locked account: signIns where {"status.errorCode":50053}', resource: "signIns", fields: ["status.errorCode"], where: { "status.errorCode": 50053 }, hint: true },
   { term: /\b(blocked|denied) by conditional access\b|\bconditional access (blocked|block|denied)/i, filter: 'blocked by Conditional Access: signIns where {"conditionalAccessStatus":"failure"}', resource: "signIns", fields: ["conditionalAccessStatus"], where: { conditionalAccessStatus: "failure" } },
 ];
 

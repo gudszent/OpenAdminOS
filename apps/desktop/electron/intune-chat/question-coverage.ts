@@ -145,6 +145,7 @@ const FEWEST = new Set(["fewest", "least", "lowest", "smallest"]);
 const GROUP_CUES = new Set(["per", "each", "every", "breakdown", "break", "broken", "down", "split", "across", "by"]);
 /** How many other fields a value with no field name is looked up in before the check gives up. */
 const SAME_VALUE_FIELDS = 30;
+const VAGUE_VALUES = new Set(["other", "others", "none", "unknown", "default", "all", "any", "general", "normal", "standard"]);
 const ANTONYMS: Readonly<Record<string, string>> = { disabled: "enabled", inactive: "active" };
 /** Words of a field path that name no property of their own. */
 const GENERIC_PATH_WORDS = new Set(["is", "has", "display", "name", "type", "date", "time", "detail", "details", "used", "id"]);
@@ -190,7 +191,8 @@ export function questionCoverage(input: CoverageInput): Coverage {
   // What is counted: a noun for the call's resource has to be in the question.
   let named = false;
   let mentions = 0;
-  for (const match of question.matchAll(nouns.noun)) { named = true; mentions += 1; useSpan(match.index, match.index + match[0].length); }
+  const nounSpans: Array<[number, number]> = [];
+  for (const match of question.matchAll(nouns.noun)) { named = true; mentions += 1; nounSpans.push([match.index, match.index + match[0].length]); useSpan(match.index, match.index + match[0].length); }
   // The noun twice is two roles ("groups that have groups"): the second one is a condition, not the rows counted.
   if (mentions > 1) return decline(`the question names ${resource} twice`);
   // A term can name the rows too, when it stands for rows: "managed identities" are service principals.
@@ -299,6 +301,8 @@ export function questionCoverage(input: CoverageInput): Coverage {
         ? findValue(tokens, operand) ?? findValue(tokens, valueMeaning(field, operand) ?? "")
         : findLiteral(question, tokens, operand);
       if (!span) { unasked.add(field); continue; }
+      // A value that is a word of ordinary speech ("other alerts", "no devices") is that value only next to its field's name.
+      if (VAGUE_VALUES.has(operand.toLowerCase()) && !tokens.some(token => pathWords(field, false).some(word => alike(token.text, word)))) return decline(`${JSON.stringify(operand)} is an ordinary word and the question does not name ${field}`);
       // The store folds the case of ASCII letters only: another letter has to be written as the question writes it.
       if (/[^\x00-\x7f]/.test(operand) && !question.includes(operand)) return decline(`${JSON.stringify(operand)} differs in case from the question outside ASCII`);
       // "From York" is the value York: a part-of-text match also counts New York. Only a known term may ask for one
@@ -394,6 +398,13 @@ export function questionCoverage(input: CoverageInput): Coverage {
     for (const token of [...most, ...fewest, ...cues]) token.used = true;
   }
 
+  // "In the tenant" is where everything is; "from our tenant" or "by tenant" is a condition or a split.
+  tokens.forEach((token, index) => {
+    if (["tenant", "organization", "organisation"].includes(token.text) && !(tokens[index - 2]?.text === "in" && ["the", "our", "this"].includes(tokens[index - 1]?.text ?? ""))) token.code = true;
+  });
+  // "How many groups of users" counts something the rows are part of, whatever the first word was taken for.
+  const head = tokens.find(token => token.code || !FRAME.has(token.text));
+  if (head && !nounSpans.some(([start, end]) => head.start >= start && head.end <= end) && /^\s+of\b/i.test(question.slice(head.end))) return decline("the question counts what the rows belong to");
   const unexplained = tokens.filter(token => !token.used && (token.code || !FRAME.has(token.text))).map(token => token.text);
   if (unexplained.length) return { covered: false, reason: unasked.size ? `not accounted for: ${unexplained.join(", ")}; no words for the filter on ${[...unasked].join(", ")}` : `not accounted for: ${unexplained.join(", ")}`, ...(unasked.size ? { unasked: [...unasked] } : {}) };
   return { covered: true, ...(rank ? { rank } : {}), ...(plain ? { plain: true as const } : {}), ...(unasked.size ? { drop: [...unasked] } : {}), ...(sameAs.length ? { sameAs } : {}) };
