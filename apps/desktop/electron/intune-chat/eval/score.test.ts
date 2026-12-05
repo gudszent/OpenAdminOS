@@ -15,6 +15,8 @@ describe("chat eval scorer", () => {
     assert.deepEqual(score("Windows 14, iOS 6, Android 5.", { breakdown }), ["pair macOS 5"]);
     // One pair per line, two of them swapped: a count at the end of a line is not the next line's.
     assert.deepEqual(score("Windows 14\nAndroid 5\nmacOS 6\niOS 5", { breakdown }), ["pair iOS 6", "pair macOS 5"]);
+    // A count is not carried over a linking word to a label named again later.
+    assert.deepEqual(score("Windows 3 and Linux 14 across Windows devices.", { breakdown: { Windows: 14, Linux: 3 } }), ["pair Windows 14", "pair Linux 3"]);
     // Equal counts are each bound to their own label.
     assert.deepEqual(score("Android 5, macOS 5, Windows 14, iOS 6", { breakdown }), []);
     // A share is not the count.
@@ -39,6 +41,9 @@ describe("chat eval scorer", () => {
     // 40 sign-ins, 25 of them successful.
     assert.deepEqual(score("40 Sign-in logs are cached.", { numbers: [25] }), ["number 25"]);
     assert.deepEqual(score("25 of 40 Sign-in logs match status.errorCode is 0 (success).", { numbers: [25] }), []);
+    // A day window is not the count.
+    assert.deepEqual(score("There are 2 failures in the last 7 days.", { numbers: [7] }), ["number 7"]);
+    assert.deepEqual(score("7 failures in the last 7 days.", { numbers: [7] }), []);
   });
 
   it("keeps the existing rules for zero, names and field names", () => {

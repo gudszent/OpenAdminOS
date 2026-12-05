@@ -62,14 +62,14 @@ function statesPair(answer: string, label: string, count: number): boolean {
     const after = new RegExp(`${name}[^\\d.;,\\n]{0,60}?(?<![\\d.])${count}(?!\\d|\\.\\d|\\s*%)`, "i");
     // Before the label: the count, then at most a few words.
     // (on the label's own line: a count at the end of the line above belongs to that line's label)
-    const before = new RegExp(`(?<![\\d.])${count}[ \\t]+(?:[A-Za-z-]+[ \\t]+){0,3}?${name}`, "i");
+    // and with no linking word in between: in "3 and Linux" or "14 across Windows" the count is not that label's.
+    const before = new RegExp(`(?<![\\d.])${count}[ \\t]+(?:(?!(?:and|or|across|in|on|of|for|from|with|to|by|are|were|is|than)\\b)[A-Za-z-]+[ \\t]+){0,3}?${name}`, "i");
     return after.test(text) || before.test(text);
   });
 }
 
 export function score(answer: string, expected: EvalExpectation): string[] {
   const misses: string[] = [];
-  const numbers = statedNumbers(answer);
   // "No failed sign-ins came from Vienna" states zero without the digit, but only when no other count is stated.
   // Dates, times, the "last 7 days" window, the cache size ("40 rows") and error codes are not the count asked for.
   const counts = statedNumbers(answer
@@ -82,7 +82,12 @@ export function score(answer: string, expected: EvalExpectation): string[] {
     // A product name, not a count.
     .replace(/\b(microsoft|office|m)\s*365\b/gi, ""));
   const statesNone = /\b(no|none)\b/i.test(answer) && [...counts].every(value => value === 0);
-  for (const value of expected.numbers ?? []) if (!numbers.has(value) && !(value === 0 && statesNone)) misses.push(`number ${value}`);
+  // A day window or a date is not the count asked for: "2 failures in the last 7 days" does not state 7.
+  const dated = statedNumbers(answer
+    .replace(/\b\d+\s*days?\b/gi, "")
+    .replace(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(,\s*\d{4})?/gi, "")
+    .replace(/\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}:\d{2}\b|\b20\d{2}\b/g, ""));
+  for (const value of expected.numbers ?? []) if (!dated.has(value) && !(value === 0 && statesNone)) misses.push(`number ${value}`);
   for (const [label, count] of Object.entries(expected.breakdown ?? {})) if (!statesPair(answer, label, count)) misses.push(`pair ${label} ${count}`);
   // Names are compared without diacritics: the fixture's names are unaccented Hungarian ones, and a model that
   // writes "Horváth" for the principal name eva.horvath has named the right user.
