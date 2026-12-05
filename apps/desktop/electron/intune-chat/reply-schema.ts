@@ -46,13 +46,59 @@ type Schema = Record<string, unknown>;
 
 const OPERATORS = ["eq", "neq", "contains", "startsWith", "in", "gt", "gte", "lt", "lte"] as const;
 
+/**
+ * Fields whose values are a closed Graph enumeration, with every member,
+ * so a filter on them can only name a value Graph can return. Members with
+ * no cached row stay allowed: "high severity alerts" when none is cached
+ * is an honest zero, which a list of observed values alone would turn into
+ * the count of some other severity. Open fields (names, platforms,
+ * publishers) are never closed.
+ */
+const CLOSED_VALUES: Readonly<Record<string, Readonly<Record<string, readonly string[]>>>> = {
+  securityAlerts: {
+    status: ["new", "inProgress", "resolved"],
+    severity: ["informational", "low", "medium", "high"],
+    serviceSource: ["microsoftDefenderForEndpoint", "microsoftDefenderForIdentity", "microsoftDefenderForCloudApps", "microsoftDefenderForOffice365", "microsoft365Defender", "azureAdIdentityProtection", "microsoftAppGovernance", "dataLossPrevention", "microsoftDefenderForCloud", "microsoftSentinel", "microsoftInsiderRiskManagement"],
+  },
+  securityIncidents: {
+    status: ["active", "resolved", "redirected", "inProgress", "awaitingAction"],
+    severity: ["informational", "low", "medium", "high"],
+    classification: ["unknown", "falsePositive", "truePositive", "informationalExpectedActivity"],
+  },
+  entraDevices: { trustType: ["AzureAd", "ServerAd", "Workplace"] },
+  managedDevices: {
+    complianceState: ["unknown", "compliant", "noncompliant", "conflict", "error", "inGracePeriod", "configManager"],
+    managedDeviceOwnerType: ["unknown", "company", "personal"],
+  },
+  users: { userType: ["Member", "Guest"] },
+  conditionalAccessPolicies: { state: ["enabled", "disabled", "enabledForReportingButNotEnforced"] },
+  signIns: {
+    conditionalAccessStatus: ["success", "failure", "notApplied"],
+    riskState: ["none", "confirmedSafe", "remediated", "dismissed", "atRisk", "confirmedCompromised"],
+    riskLevelDuringSignIn: ["none", "low", "medium", "high", "hidden"],
+    riskLevelAggregated: ["none", "low", "medium", "high", "hidden"],
+  },
+  directoryAudits: { result: ["success", "failure", "timeout"] },
+  applications: { signInAudience: ["AzureADMyOrg", "AzureADMultipleOrgs", "AzureADandPersonalMicrosoftAccount", "PersonalMicrosoftAccount"] },
+  servicePrincipals: { servicePrincipalType: ["Application", "ManagedIdentity", "Legacy", "SocialIdp", "ServiceIdentity"] },
+  secureScoreControlProfiles: { controlCategory: ["Identity", "Data", "Device", "Apps", "Infrastructure"] },
+};
+
+/** The enumeration's members and any other value the cache holds for the field (a member Graph added since). */
+function closedValues(resource: string, field: CacheSchemaField): string[] | undefined {
+  const members = CLOSED_VALUES[resource]?.[field.path];
+  if (!members || !field.types.every(type => type === "text")) return undefined;
+  return [...new Set([...members, ...(field.values ?? []).filter((value): value is string => typeof value === "string")])];
+}
+
 function scalarSchema(field: CacheSchemaField): Schema {
   const types = new Set(field.types.map(type => (type === "number" ? "number" : type === "boolean" ? "boolean" : "string")));
   return types.size === 1 ? { type: [...types][0] } : { type: [...types] };
 }
 
-function valueSchema(field: CacheSchemaField): Schema {
-  const scalar = scalarSchema(field);
+function valueSchema(field: CacheSchemaField, resource: string): Schema {
+  const closed = closedValues(resource, field);
+  const scalar = closed ? { enum: closed } : scalarSchema(field);
   // Lower bounds come before upper bounds, the order a range is usually written in.
   const operators: Schema = {
     type: "object",
@@ -80,10 +126,10 @@ function valueSchema(field: CacheSchemaField): Schema {
  * tried: it let the model put a number on a text field and tool parameters
  * inside where, and the eval got worse.)
  */
-function whereSchema(paths: readonly string[], fields: ReadonlyMap<string, CacheSchemaField>, mustFilter: readonly string[]): Schema {
+function whereSchema(paths: readonly string[], fields: ReadonlyMap<string, CacheSchemaField>, mustFilter: readonly string[], resource: string): Schema {
   const typed = (order: readonly string[]): Schema => ({
     type: "object",
-    properties: Object.fromEntries(order.map(path => [path, valueSchema(fields.get(path)!)])),
+    properties: Object.fromEntries(order.map(path => [path, valueSchema(fields.get(path)!, resource)])),
     additionalProperties: false,
     ...(mustFilter.length ? { required: [...mustFilter] } : {}),
   });
@@ -127,7 +173,7 @@ function cacheQuery(tool: "query_cache" | "count_cached", resource: string, sche
   const fields = new Map(schema?.fields.map(field => [field.path, field]) ?? []);
   // Only fields this cache holds can be required.
   const mustFilter = requiredFilters.filter(path => paths.includes(path));
-  const where: Schema = schema ? whereSchema(paths, fields, mustFilter) : { type: "object" };
+  const where: Schema = schema ? whereSchema(paths, fields, mustFilter, resource) : { type: "object" };
   const requiredParams = mustFilter.length ? ["resource", "where"] : ["resource"];
   const fieldName: Schema = schema ? { enum: paths } : { type: "string" };
   // Grouping by a timestamp counts each instant on its own; a period is a day-window filter instead.
