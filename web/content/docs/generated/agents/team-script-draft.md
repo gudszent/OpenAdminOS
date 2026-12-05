@@ -19,9 +19,9 @@ Prepares a PowerShell script for review from an Agent Team task and its supplied
 | Category | `devices` |
 | Required Entra tier | `free` |
 | Preferred model | `not pinned` |
-| Minimum app version | `0.8.2` |
+| Minimum app version | `0.8.2-nightly.20261205165905` |
 | Author | OpenAdminOS · verified |
-| Last changed | 2026-11-20 · `8f154e35` |
+| Last changed | 2026-12-05 · `795e8386` |
 
 ## Execution
 

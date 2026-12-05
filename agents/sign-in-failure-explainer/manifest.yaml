@@ -11,7 +11,8 @@ descriptor:
   description: Clusters recent failed sign-ins by error, app, user, client app, Conditional Access status, and location signals.
   version: 1.3.0
   # 0.8.2 adds the hoursAgo filter the time window uses.
-  minAppVersion: 0.8.2
+  # A nightly minimum: plain 0.8.2 would also admit the 0.8.2 nightlies built before the feature.
+  minAppVersion: 0.8.2-nightly.20261205165905
   author:
     name: OpenAdminOS
     handle: openadminos

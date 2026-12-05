@@ -13,7 +13,7 @@ Runs a read-only MXC-sandboxed audit of Intune managed-device posture, stale syn
 | Field | Value |
 | --- | --- |
 | Agent ID | `intune-device-posture-auditor` |
-| Version | `0.1.0` |
+| Version | `0.1.1` |
 | Mode | `read` |
 | Tier | `agent` |
 | Category | `devices` |
@@ -21,7 +21,7 @@ Runs a read-only MXC-sandboxed audit of Intune managed-device posture, stale syn
 | Preferred model | `llama3.1:8b` |
 | Minimum app version | `0.2.3` |
 | Author | OpenAdminOS · verified |
-| Last changed | 2026-11-21 · `f6151b00` |
+| Last changed | 2026-12-05 · `1b864638` |
 
 ## Execution
 

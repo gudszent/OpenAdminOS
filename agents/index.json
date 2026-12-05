@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "revision": 21,
+  "revision": 22,
   "agents": [
     {
       "id": "compliance-overview",
@@ -339,9 +339,9 @@
       "services": [
         "entra"
       ],
-      "minAppVersion": "0.8.2",
+      "minAppVersion": "0.8.2-nightly.20261205165905",
       "manifestUrl": "https://raw.githubusercontent.com/OpenAdminOS/OpenAdminOS/main/agents/sign-in-failure-explainer/manifest.yaml",
-      "manifestSha256": "1990c89cedd0f8dc7a39b9d2ee01170d8046bb1b6b85928a1ea7084de4787fa8"
+      "manifestSha256": "9c0c3c38a8159a99f1ee9704b51cc68131c25584daca6c9ad74b107caf2ef501"
     },
     {
       "id": "stale-guest-cleanup",
@@ -387,9 +387,9 @@
       },
       "scopes": [],
       "services": [],
-      "minAppVersion": "0.8.2",
+      "minAppVersion": "0.8.2-nightly.20261205165905",
       "manifestUrl": "https://raw.githubusercontent.com/OpenAdminOS/OpenAdminOS/main/agents/team-evidence-review/manifest.yaml",
-      "manifestSha256": "b02ef95c6c542afb293bdcb1b14ca63ac25ea0ed7f76a3966683fd321503db94"
+      "manifestSha256": "c6d8fe4b647e62e653249496f39bf266122c7c878187ddb20a25e8063b9e9491"
     },
     {
       "id": "team-script-draft",
@@ -408,9 +408,9 @@
       },
       "scopes": [],
       "services": [],
-      "minAppVersion": "0.8.2",
+      "minAppVersion": "0.8.2-nightly.20261205165905",
       "manifestUrl": "https://raw.githubusercontent.com/OpenAdminOS/OpenAdminOS/main/agents/team-script-draft/manifest.yaml",
-      "manifestSha256": "9875a46393aab814d48caaaa8083e407635a5769c11dfdc3295393499b50b438"
+      "manifestSha256": "2296c56b0ce4773ba199cd75909530477591d1fe2a15636b1dcd74c18627ad9f"
     },
     {
       "id": "tenant-change-audit",

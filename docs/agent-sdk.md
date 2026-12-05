@@ -264,7 +264,8 @@ Templates use a small Liquid-style subset:
 Supported filters are `size`, `total`, `length`, `sample(n)`, `default(...)`,
 `join(...)`, `boundedJson(maxChars)`, `counts`, `top(n)`, `hoursAgo`, `upper`, `lower`, and
 `type`. `hoursAgo` turns a number of hours into the Graph datetime that long ago, so a log read can ask for a
-window: `createdDateTime ge {{ settings.windowHours | hoursAgo }}`. An agent that uses it needs `minAppVersion: 0.8.2`. In prompts, prefer counts and bounded samples to whole inventories:
+window: `createdDateTime ge {{ settings.windowHours | hoursAgo }}`. An agent that uses it needs a `minAppVersion` that names the first nightly with the filter, such as
+`0.8.2-nightly.20261205165905`: plain `0.8.2` also admits the 0.8.2 nightlies built before it. In prompts, prefer counts and bounded samples to whole inventories:
 Prefer step settings to filters in bundled agents: an app that predates a
 setting ignores it and still runs the agent, while an unknown filter stops the
 run. `counts` turns a `group-by-field` result into bucket counts, `top(n)` keeps the
@@ -287,8 +288,8 @@ instruction. `task.subject` is what that is about, such as a finding's title; it
 can come from tenant data, so a prompt gets it fenced. `task.instructions` holds
 the admin-approved standing instructions and `task.evidenceJson` the handed-over
 evidence. `task.question` is the directive and the subject in one sentence and
-is fenced as a whole; it remains for agents written before 0.8.2, which is the
-`minAppVersion` an agent needs to use `task.directive` and `task.subject`.
+is fenced as a whole; it remains for agents written before 0.8.2. An agent that
+uses `task.directive` and `task.subject` needs a nightly `minAppVersion` as above.
 
 ## Settings And Triggers
 

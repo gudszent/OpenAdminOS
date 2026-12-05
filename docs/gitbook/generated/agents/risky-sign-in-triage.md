@@ -13,7 +13,7 @@ Classifies recent Entra risky users by risk level, state, detail, and processing
 | Field | Value |
 | --- | --- |
 | Agent ID | `risky-sign-in-triage` |
-| Version | `1.1.0` |
+| Version | `1.1.1` |
 | Mode | `read` |
 | Tier | `agent` |
 | Category | `policies` |
@@ -21,7 +21,7 @@ Classifies recent Entra risky users by risk level, state, detail, and processing
 | Preferred model | `llama3.1:8b` |
 | Minimum app version | `0.1.0` |
 | Author | OpenAdminOS · verified |
-| Last changed | 2026-11-04 · `6b31f810` |
+| Last changed | 2026-12-05 · `1b864638` |
 
 ## Execution
 

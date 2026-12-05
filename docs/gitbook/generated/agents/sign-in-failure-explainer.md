@@ -19,9 +19,9 @@ Clusters recent failed sign-ins by error, app, user, client app, Conditional Acc
 | Category | `policies` |
 | Required Entra tier | `p1` |
 | Preferred model | `llama3.1:8b` |
-| Minimum app version | `0.8.2` |
+| Minimum app version | `0.8.2-nightly.20261205165905` |
 | Author | OpenAdminOS · verified |
-| Last changed | 2026-12-05 · `1a18d41c` |
+| Last changed | 2026-12-05 · `d9f5b536` |
 
 ## Execution
 

@@ -214,7 +214,7 @@ The `next` lines are read by no code on a tenant question, and the visibility se
 |---|---:|---:|
 | Answered | 30 of 30 | 30 of 30 |
 | Looked a Graph path up with `find_graph_endpoint` (two path questions) | 0 of 10, 3 of 10 | 10 of 10 |
-| Follow-ups on "report-only mode" and "retire and wipe" | 16 of 16 runs | 0 of 16 runs |
+| Follow-ups on "report-only mode" and "retire and wipe", repeated eight times each | in 16 of 16 runs | in 0 of 16 runs |
 | Model calls | 31 | 46 |
 
 The shortened prompt looked paths up and named the right one where the unchanged prompt answered `/devices` and a path under `policies/{policyId}` from memory. It also answered in prose where the JSON protocol is asked for, which the parser accepts as the answer and which loses the follow-ups and the title. A docs request has no reply schema, so nothing but the prompt holds the protocol. The change trades one behaviour for another, so it was not kept either.
