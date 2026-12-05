@@ -192,6 +192,8 @@ function buildDomainRows(now: number, users: Row[]): Omit<EvalTenant, "now" | "m
     ["Block sign-ins from outside Europe", "enabledForReportingButNotEnforced", ["block"]],
     ["Require MFA for Azure management", "disabled", ["mfa"]],
     ["Require compliant or hybrid joined device", "enabled", ["compliantDevice", "domainJoinedDevice"]],
+    // Operator OR with two controls: MFA is one way to satisfy it, not a requirement.
+    ["Allow with MFA or a compliant device", "enabled", ["mfa", "compliantDevice"]],
   ];
   const conditionalAccessPolicies = caDefs.map(([displayName, state, builtInControls], i) => ({
     id: id(7, i),
