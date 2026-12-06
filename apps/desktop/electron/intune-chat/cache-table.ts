@@ -112,9 +112,10 @@ export function addCacheTable(tables: ChatDataTable[], table: ChatDataTable): bo
 
 export function cacheTableAnswer(content: string, tableCount: number, notices: Set<string>, usedCacheList: boolean, collected = false): string {
   const attachmentClaim = /(?:^|(?<=[.!?\n]))[ \t]*(?:(?:I(?: have|'ve)? |we(?: have|'ve)? )(?:attached|exported)\b|attached (?:is|are)\b|(?:the )?attachment (?:follows|contains|includes)\b|(?:the |a )?(?:complete |full )?(?:cached )?(?:data|list|table|results|CSV|file)(?: of [^.!?\n]+?)? (?:is|are|has been|have been) attached\b|(?:you can )?download (?:the |a )?(?:complete |full )?(?:data|list|table|results|CSV|file)\b|(?:the )?CSV export (?:is ready|is available)\b|[^.!?\n]*?\b(?:the|an?) attached (?:table|list|file|CSV|spreadsheet|results|data)\b)[^.!?\n]*(?:[.!?]|$)/gi;
-  // A sentence that points at a table the host shows ("shown in the table below", "see the table") when no table is
+  // A sentence that points at a table the host shows ("shown in the table below", "the table below contains", "see the
+  // table") when no table is
   // attached. Not when the answer writes a table of its own, which is then the table below.
-  const tableClaim = /(?:^|(?<=[.!?\n]))[ \t]*[^.!?\n|]*?(?:\b(?:is|are|is being|are being)\s+(?:shown|listed|included|available|provided|displayed)\s+in\s+the\s+(?:table|list)\b|\b(?:see|refer to|check|open)\s+the\s+(?:table|list)(?:\s+below)?\b|\bin\s+the\s+table\s+below\b)[^.!?\n]*(?:[.!?]|$)/gi;
+  const tableClaim = /(?:^|(?<=[.!?\n]))[ \t]*[^.!?\n|]*?(?:\b(?:is|are|is being|are being)\s+(?:shown|listed|included|available|provided|displayed)\s+in\s+the\s+(?:table|list)\b|\b(?:see|refer to|check|open)\s+the\s+(?:table|list)(?:\s+below)?\b|\bin\s+the\s+table\s+below\b|\b(?:the|this)\s+(?:(?:full|complete)\s+)?table\s+below\b|\bthe\s+following\s+table\b|\bbelow\s+(?:is|are)\s+(?:a|the)\s+(?:\w+\s+)?table\b)[^.!?\n]*(?:[.!?]|$)/gi;
   const ownTable = /^[ \t]*\|.*\|[ \t]*$/m.test(content);
   const stripped = usedCacheList && !tableCount ? content.replace(attachmentClaim, "").replace(ownTable ? /$^/ : tableClaim, "").trim() : content;
   return [

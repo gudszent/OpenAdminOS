@@ -1469,7 +1469,6 @@ it("bounds cached table payloads and deduplicates them per answer", () => {
 it("only removes explicit attachment claims from cache list answers without tables", () => {
   const valid = [
     "The list below shows each one.",
-    "The table below summarizes compliance by OS.",
     "Several rows, e.g. the table rows below the header, are stale.",
   ].join("\n");
   const claims = ["I have attached the full data.", "Attachment follows with every app.", "Attached is the complete list."];
@@ -1485,6 +1484,14 @@ it("only removes explicit attachment claims from cache list answers without tabl
   assert.equal(cacheTableAnswer(`${live} They are shown in the table below.`, 0, new Set(), true), live);
   assert.equal(cacheTableAnswer(`${live} See the table below for each sign-in.`, 0, new Set(), true), live);
   assert.equal(cacheTableAnswer(`${live} The 209 sign-ins are listed in the table.`, 0, new Set(), true), live);
+  // Any "the table below …" phrasing (Astra D2).
+  for (const claim of [
+    "The table below contains all matching sign-ins.",
+    "The table below summarizes compliance by OS.",
+    "The full table below has every row.",
+    "Below is the complete table of sign-ins.",
+    "The following table lists each sign-in.",
+  ]) assert.equal(cacheTableAnswer(`${live} ${claim}`, 0, new Set(), true), live, claim);
   const own = `${live} They are shown in the table below.\n\n| App | Sign-ins |\n| --- | --- |\n| Teams | 209 |`;
   assert.equal(cacheTableAnswer(own, 0, new Set(), true), own);
   // With a table attached the sentence is true and stays.
