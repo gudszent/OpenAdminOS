@@ -413,14 +413,19 @@ const VALUE_OPERATORS: Readonly<Record<string, string>> = { gt: "over", gte: "at
 export function conditionPhrase(filters: readonly GraphCacheQueryPredicate[] = [], options: { one?: boolean } = {}): string {
   const have = options.one ? "has" : "have";
   const dont = options.one ? "does not have" : "do not have";
-  // Two bounds on one date ("on or after" and "on or before") are one range: "have a time from 29 Nov to 6 Dec".
+  // Two bounds on one date are one range: "have a time from 29 Nov to 6 Dec" when both ends count, else
+  // "have a time after 29 Nov and before 6 Dec".
   const isDate = (value: unknown) => typeof value === "string" && /^\d{4}-\d{2}-\d{2}T/.test(value);
   const ranges: string[] = [];
   const rest = filters.filter(({ field, op, value }) => {
     if (!isDate(value) || (op !== "gte" && op !== "gt")) return true;
     const upper = filters.find((other) => other.field === field && (other.op === "lte" || other.op === "lt") && isDate(other.value));
     if (!upper) return true;
-    ranges.push(`${have} ${article(fieldWords(field))} ${fieldWords(field)} from ${valueWords(field, value as string)} to ${valueWords(field, upper.value as string)}`);
+    // "from … to …" only when both endpoints count; an excluded endpoint keeps "after"/"before".
+    const bounds = op === "gte" && upper.op === "lte"
+      ? `from ${valueWords(field, value as string)} to ${valueWords(field, upper.value as string)}`
+      : `${DATE_OPERATORS[op]} ${valueWords(field, value as string)} and ${DATE_OPERATORS[upper.op]} ${valueWords(field, upper.value as string)}`;
+    ranges.push(`${have} ${article(fieldWords(field))} ${fieldWords(field)} ${bounds}`);
     return false;
   }).filter(({ field, op, value }) => !((op === "lte" || op === "lt") && isDate(value) && filters.some((other) => other.field === field && (other.op === "gte" || other.op === "gt") && isDate(other.value))));
   const parts = [...rest.map(({ field, op, value }) => {

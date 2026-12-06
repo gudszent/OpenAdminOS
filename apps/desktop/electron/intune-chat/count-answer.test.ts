@@ -107,6 +107,15 @@ describe("conditions in code-written copy (e2e D4)", () => {
       { field: "createdDateTime", op: "gte", value: "2026-11-29T16:32:00.000Z" },
       { field: "createdDateTime", op: "lte", value: "2026-12-06T16:32:00.000Z" },
     ]), "have a time from 29 Nov 2026 16:32 UTC to 6 Dec 2026 16:32 UTC");
+    // Excluded endpoints keep "after"/"before" (Astra D4).
+    assert.equal(conditionPhrase([
+      { field: "createdDateTime", op: "gt", value: "2026-11-29T00:00:00.000Z" },
+      { field: "createdDateTime", op: "lt", value: "2026-12-06T00:00:00.000Z" },
+    ]), "have a time after 29 Nov 2026 and before 6 Dec 2026");
+    assert.equal(conditionPhrase([
+      { field: "createdDateTime", op: "gte", value: "2026-11-29T00:00:00.000Z" },
+      { field: "createdDateTime", op: "lt", value: "2026-12-06T00:00:00.000Z" },
+    ]), "have a time on or after 29 Nov 2026 and before 6 Dec 2026");
     assert.equal(conditionPhrase([{ field: "deviceDetail.isManaged", op: "eq", value: false }]), "have managed device set to no");
     assert.equal(conditionPhrase([]), "");
     // The article follows the word as said (review D4).
