@@ -40,7 +40,7 @@ function signIns(count: number, days: number, now = NOW, sentinel?: (index: numb
  * a createdDateTime ge/le range, newest first, at most 1,000 rows a page,
  * @odata.nextLink to continue.
  */
-function fakeGraph(rows: Array<Record<string, unknown>>, hooks: { before?: (request: GraphRequestInput, call: number) => Promise<void> | void } = {}): RunGraphApi & { requests: GraphRequestInput[] } {
+function fakeGraph(rows: Array<Record<string, unknown>>, hooks: { before?: (request: GraphRequestInput, call: number) => Promise<void> | void; pageSize?: number; nextLinkBase?: string } = {}): RunGraphApi & { requests: GraphRequestInput[] } {
   const requests: GraphRequestInput[] = [];
   return {
     requests,
@@ -57,12 +57,13 @@ function fakeGraph(rows: Array<Record<string, unknown>>, hooks: { before?: (requ
         .filter((row) => (!ge || Date.parse(String(row.createdDateTime)) >= Date.parse(ge)) && (!le || Date.parse(String(row.createdDateTime)) <= Date.parse(le)))
         .sort((a, b) => Date.parse(String(b.createdDateTime)) - Date.parse(String(a.createdDateTime)));
       const offset = Number(request.query?.$skiptoken ?? 0);
-      const top = Number(request.query?.$top ?? 1000);
+      // Graph may return fewer rows than $top; pageSize models that.
+      const top = hooks.pageSize ?? Number(request.query?.$top ?? 1000);
       const page = matching.slice(offset, offset + top);
       const more = offset + top < matching.length;
       return {
         value: page,
-        ...(more ? { "@odata.nextLink": `https://graph.microsoft.com/beta/auditLogs/signIns?$filter=${encodeURIComponent(filter)}&$top=${top}&$orderby=createdDateTime%20desc&$skiptoken=${offset + top}` } : {}),
+        ...(more ? { "@odata.nextLink": `${hooks.nextLinkBase ?? "https://graph.microsoft.com/beta"}/auditLogs/signIns?$filter=${encodeURIComponent(filter)}&$top=${top}&$orderby=createdDateTime%20desc&$skiptoken=${offset + top}` } : {}),
       };
     },
   };
@@ -88,7 +89,7 @@ async function withStore(run: (store: IntelligenceSqliteStore, collect: (input: 
 const thirtyDays = { start: iso(NOW - 30 * DAY), end: iso(NOW) };
 
 describe("live sign-in collection", () => {
-  it("collects 15,000 rows in one-day slices, newest first and contiguous, exact and complete, without writing the cache", async () => {
+  it("collects 15,000 rows in one newest-first query paged through nextLink, contiguous, exact and complete, without writing the cache", async () => {
     await withStore(async (store, collect) => {
       // 1,500 a day over the last 10 days, so a day takes two pages.
       const graph = fakeGraph(signIns(15_000, 10));
@@ -98,19 +99,16 @@ describe("live sign-in collection", () => {
       assert.equal(collection.rowCount, 15_000);
       assert.deepEqual(collection.record.coveredInterval, { start: thirtyDays.start, end: thirtyDays.end });
       assert.equal(collection.record.interactiveOnly, true);
-      // Each slice is one day, its end the previous slice's start, from the newest backwards; every request is paged with $top 1000.
-      const slices = graph.requests.filter((request) => !request.query?.$skiptoken).map((request) => /ge (\S+) and createdDateTime le (\S+)/.exec(request.query!.$filter!)!.slice(1).map(Date.parse));
-      assert.equal(slices.length, 30);
-      slices.forEach(([start, end], index) => {
-        assert.equal(end! - start!, DAY);
-        assert.equal(end, index === 0 ? NOW : slices[index - 1]![0]);
-      });
+      // One query over the whole 30 days, then its nextLink pages: 15 pages of 1,000, every request with $top 1000.
+      const first = graph.requests.filter((request) => !request.query?.$skiptoken);
+      assert.equal(first.length, 1);
+      assert.deepEqual(/ge (\S+) and createdDateTime le (\S+)/.exec(first[0]!.query!.$filter!)!.slice(1).map(Date.parse), [NOW - 30 * DAY, NOW]);
+      assert.equal(graph.requests.length, 15);
       for (const request of graph.requests) {
         assert.equal(request.query?.$top, "1000");
         assert.equal(request.query?.$orderby, "createdDateTime desc");
         assert.equal(request.query?.$count, undefined);
       }
-      assert.ok(graph.requests.length > 30, "slices over 1,000 rows were paged");
       assert.match(progress.at(-1)!, /^Collecting sign-ins: 15,000 entries back to 26 Nov$/);
       const counted = store.countChatAnswerRows({ tenantId: "tenant-1", conversationId: "chat_1", messageId: "msg_1" });
       assert.equal(counted?.total, 15_000);
@@ -128,9 +126,9 @@ describe("live sign-in collection", () => {
       assert.equal(collection.record.stopReason, "row-budget");
       assert.equal(collection.rowCount, 2_500);
       assert.equal(store.countChatAnswerRows({ tenantId: "tenant-1", conversationId: "chat_1", messageId: "msg_1" })?.total, 2_500);
-      // Contiguous from the newest entry: five whole days were read; the sixth was cut at the budget before any of it was kept.
+      // Contiguous from the newest entry back to just after the oldest kept one, which the budget cut.
       assert.equal(collection.record.coveredInterval?.end, thirtyDays.end);
-      assert.equal(collection.record.coveredInterval?.start, iso(NOW - 5 * DAY));
+      assert.equal(collection.record.coveredInterval?.start, iso(Date.parse(collection.oldestEntry!) + 1));
       assert.ok(Date.parse(collection.oldestEntry!) >= NOW - 5 * DAY);
       const answer = liveCountAnswer({ collection, total: 2_500, span: collection.record.coveredInterval, exact: false });
       assert.match(answer, /^At least 2,500 interactive sign-ins from 1 Dec to 6 Dec 12:00 UTC\.\n\nInteractive sign-ins collected live from 1 Dec to 6 Dec\. Collection stopped at the 100,000-entry budget; earlier entries were not collected\./);
@@ -140,7 +138,7 @@ describe("live sign-in collection", () => {
   it("stops at the 5-minute limit, pacer waits included", async () => {
     await withStore(async (_store, collect) => {
       let clock = NOW;
-      const graph = fakeGraph(signIns(5_000, 30), { before: () => { clock += 70_000; } });
+      const graph = fakeGraph(signIns(10_000, 30), { before: () => { clock += 70_000; } });
       const collection = await collect({ graph, asked: thirtyDays, knownRetentionDays: 30, now: () => clock });
       assert.equal(collection.record.stopReason, "time-budget");
       assert.equal(graph.requests.length, 5);
@@ -155,7 +153,7 @@ describe("live sign-in collection", () => {
       const throttled: string[] = [];
       const pacing = new ReportPacer(pacerClock).pacing(({ retryAfterMs }) => throttled.push(liveCollectionThrottleText(retryAfterMs)));
       // The adapter's part: pace the attempt, report the 429 with its Retry-After, pace the retry.
-      const graph = fakeGraph(signIns(300, 30), {
+      const graph = fakeGraph(signIns(1_500, 30), {
         before: async (request, call) => {
           await request.pacing!.beforeAttempt(request.signal);
           if (call === 2) {
@@ -167,7 +165,7 @@ describe("live sign-in collection", () => {
       const collection = await collect({ graph, pacing, asked: thirtyDays, knownRetentionDays: 30, now: () => clock });
       assert.deepEqual(throttled, ["Microsoft is limiting requests; waiting 30 s"]);
       assert.equal(collection.record.stopReason, null);
-      assert.equal(collection.rowCount, 300);
+      assert.equal(collection.rowCount, 1_500);
     });
   });
 
@@ -175,10 +173,11 @@ describe("live sign-in collection", () => {
     await withStore(async (_store, collect) => {
       const user = new AbortController();
       const stop = new LiveCollectionStop(user.signal);
-      const graph = fakeGraph(signIns(3_000, 30), { before: (_request, call) => { if (call === 3) user.abort(); } });
+      const graph = fakeGraph(signIns(5_000, 30), { before: (_request, call) => { if (call === 3) user.abort(); } });
       const collection = await stop.during(() => collect({ graph, asked: thirtyDays, knownRetentionDays: 30, now: () => NOW, signal: stop.turnSignal, stop: stop.stopSignal }));
       assert.equal(collection.record.stopReason, "stopped");
       assert.equal(stop.turnSignal.aborted, false, "the turn goes on to show the partial answer");
+      assert.equal(graph.requests.length, 3, "no page after Stop");
       const answer = liveCountAnswer({ collection, total: collection.rowCount, span: collection.record.coveredInterval, exact: false });
       assert.match(answer, /^At least [\d,]+ interactive sign-ins from \d+ \w+ to 6 Dec 12:00 UTC\.\n\nInteractive sign-ins collected live from .+\. Collection was stopped; earlier entries were not collected\./);
       assert.doesNotMatch(answer, /abort|error/i);
@@ -235,7 +234,7 @@ describe("live sign-in collection", () => {
   it("a hard abort (the organization closing) leaves no record that reads as a full collection", async () => {
     await withStore(async (store, collect) => {
       const turn = new AbortController();
-      const graph = fakeGraph(signIns(3_000, 30), { before: (_request, call) => { if (call === 3) turn.abort(); } });
+      const graph = fakeGraph(signIns(5_000, 30), { before: (_request, call) => { if (call === 3) turn.abort(); } });
       await assert.rejects(collect({ graph, asked: thirtyDays, knownRetentionDays: 30, now: () => NOW, signal: turn.signal }));
       assert.equal(store.getChatAnswerCollection({ tenantId: "tenant-1", conversationId: "chat_1", messageId: "msg_1" }), undefined);
       assert.equal(store.getLocalDataSummary().chatAnswerRowCount, 0);
@@ -248,7 +247,8 @@ describe("live sign-in collection", () => {
       const fortyFive = { start: iso(NOW - 45 * DAY), end: iso(NOW) };
       const collection = await collect({ graph, asked: fortyFive, knownRetentionDays: 30, now: () => NOW });
       assert.equal(collection.record.stopReason, "retention");
-      assert.equal(graph.requests.length, 30, "no slice past the 30 days was asked for");
+      assert.equal(graph.requests.length, 1, "one request for 700 entries");
+      assert.equal(Date.parse(/ge (\S+) and/.exec(graph.requests[0]!.query!.$filter!)![1]!), NOW - 30 * DAY, "nothing past the 30 days was asked for");
       assert.equal(collection.reachedRetentionLimit, true);
       assert.match(liveCoverageText(collection, { exact: true }), /^Interactive sign-ins collected live from 6 Nov to 6 Dec\. This organization's Microsoft Entra ID P1 or P2 licence keeps sign-in logs for 30 days; covered 30 of the 45 days asked\./);
       // Nothing older exists, so the count is not "at least".
@@ -274,7 +274,8 @@ describe("live sign-in collection", () => {
       const collection = await collect({ graph, asked: { start: iso(NOW - 45 * DAY), end: iso(NOW) }, knownRetentionDays: knownSignInRetentionDays("free"), now: () => NOW });
       assert.equal(collection.record.knownRetentionDays, null);
       assert.equal(collection.record.stopReason, "retention");
-      assert.equal(graph.requests.length, 30);
+      assert.equal(graph.requests.length, 1);
+      assert.equal(Date.parse(/ge (\S+) and/.exec(graph.requests[0]!.query!.$filter!)![1]!), NOW - 30 * DAY);
       const text = liveCoverageText(collection, { exact: true });
       assert.equal(text, "Interactive sign-ins collected live from 6 Nov to 6 Dec. Microsoft Entra keeps sign-in logs for 30 days at most, so 30 of the 45 days asked were read. Graph returned no entries older than 29 Nov.");
       assert.doesNotMatch(text, /keeps sign-in logs for 7 days/);
@@ -355,6 +356,160 @@ describe("live sign-in collection, review round 2", () => {
       assert.equal(collection.record.stopReason, "row-budget");
       assert.equal(collection.record.coveredInterval?.start, iso(Date.parse(tied) + 1));
     });
+  });
+});
+
+describe("live sign-in collection, one query paged through nextLink", () => {
+  it("a tiny tenant (209 sign-ins) is collected in one request, exact and complete", async () => {
+    await withStore(async (_store, collect) => {
+      const graph = fakeGraph(signIns(209, 30));
+      const collection = await collect({ graph, asked: thirtyDays, knownRetentionDays: 30, now: () => NOW });
+      assert.equal(graph.requests.length, 1);
+      assert.deepEqual(graph.requests[0]!.query, {
+        ...(graph.requests[0]!.query!.$select ? { $select: graph.requests[0]!.query!.$select } : {}),
+        $top: "1000",
+        $orderby: "createdDateTime desc",
+        $filter: "createdDateTime ge 2026-11-06T12:00:00Z and createdDateTime le 2026-12-06T12:00:00Z",
+      });
+      assert.equal(collection.record.stopReason, null);
+      assert.equal(collection.rowCount, 209);
+      assert.deepEqual(collection.record.coveredInterval, thirtyDays);
+    });
+  });
+
+  it("Stop between pages keeps the committed pages and covers back to just after their oldest entry", async () => {
+    await withStore(async (store, collect) => {
+      const scope = { tenantId: "tenant-1", conversationId: "chat_1", messageId: "msg_1" };
+      const stop = new AbortController();
+      const graph = fakeGraph(signIns(2_500, 30));
+      let writes = 0;
+      const collection = await collect({
+        graph, asked: thirtyDays, knownRetentionDays: 30, now: () => NOW, stop: stop.signal,
+        write: (rows, record) => {
+          store.appendChatAnswerRows({ ...scope, resource: "signIns", rows, record, collectedAt: iso(NOW) });
+          // Stop after the second page was appended, before the third is asked for.
+          if (++writes === 3) stop.abort();
+        },
+      });
+      assert.equal(graph.requests.length, 2);
+      assert.equal(collection.record.stopReason, "stopped");
+      assert.equal(collection.rowCount, 2_000);
+      const kept = store.getChatAnswerCollection(scope)!;
+      assert.equal(kept.rowCount, 2_000);
+      assert.equal(kept.coveredInterval?.start, iso(Date.parse(collection.oldestEntry!) + 1));
+      assert.equal(kept.coveredInterval?.end, thirtyDays.end);
+    });
+  });
+
+  it("a failed append on a later page keeps only the committed pages' coverage", async () => {
+    await withStore(async (store, collect) => {
+      const scope = { tenantId: "tenant-1", conversationId: "chat_1", messageId: "msg_1" };
+      let writes = 0;
+      let committedOldest: string | undefined;
+      const collection = await collect({
+        graph: fakeGraph(signIns(3_500, 30)), asked: thirtyDays, knownRetentionDays: 30, now: () => NOW,
+        write: (rows, record) => {
+          // The third page's append fails: two pages are committed.
+          if (++writes === 4) throw new Error("SQLITE_FULL RAW");
+          store.appendChatAnswerRows({ ...scope, resource: "signIns", rows, record, collectedAt: iso(NOW) });
+          const last = rows.at(-1) as { createdDateTime?: string } | undefined;
+          if (last?.createdDateTime) committedOldest = last.createdDateTime;
+        },
+      });
+      assert.equal(collection.record.stopReason, "error");
+      assert.equal(collection.rowCount, 2_000);
+      const kept = store.getChatAnswerCollection(scope)!;
+      assert.equal(kept.rowCount, 2_000);
+      assert.equal(kept.coveredInterval?.start, iso(Date.parse(committedOldest!) + 1));
+      assert.match(liveCountAnswer({ collection, total: 2_000, span: kept.coveredInterval, exact: false }), /^At least 2,000 /);
+    });
+  });
+
+  it("entries sharing the boundary instant at a page cut are outside the covered window when the read stops there", async () => {
+    const tied = "2026-12-05T08:00:00Z";
+    // 998 newer entries, then 5 at one instant: the first page ends with two of them, the next page holds three.
+    const rows = [
+      ...Array.from({ length: 998 }, (_, i) => ({ id: `new-${i}`, createdDateTime: iso(NOW - (i + 1) * 60_000).replace(/\.\d{3}Z$/, "Z") })),
+      ...Array.from({ length: 5 }, (_, i) => ({ id: `tied-${i}`, createdDateTime: tied })),
+    ];
+    await withStore(async (_store, collect) => {
+      const stop = new AbortController();
+      const graph = fakeGraph(rows, { before: (_request, call) => { if (call === 1) stop.abort(); } });
+      const collection = await collect({ graph, asked: thirtyDays, knownRetentionDays: 30, now: () => NOW, stop: stop.signal });
+      assert.equal(graph.requests.length, 1);
+      assert.equal(collection.record.stopReason, "stopped");
+      assert.equal(collection.rowCount, 1_000);
+      assert.equal(collection.oldestEntry, iso(Date.parse(tied)));
+      // The tied instant is not covered: its three entries on the next page were not read.
+      assert.equal(collection.record.coveredInterval?.start, iso(Date.parse(tied) + 1));
+    });
+    await withStore(async (_store, collect) => {
+      // Read through the cut, the same entries are all collected and the floor is covered.
+      const full = await collect({ graph: fakeGraph(rows), asked: thirtyDays, knownRetentionDays: 30, now: () => NOW });
+      assert.equal(full.rowCount, 1_003);
+      assert.deepEqual(full.record.coveredInterval, thirtyDays);
+    });
+  });
+
+  it("an asked period that ended before the 30-day limit sends no request and covers nothing, never exact (review)", async () => {
+    for (const knownRetentionDays of [30, null]) {
+      await withStore(async (_store, collect) => {
+        const graph = fakeGraph(signIns(209, 30));
+        const asked = { start: iso(NOW - 40 * DAY), end: iso(NOW - 35 * DAY) };
+        const collection = await collect({ graph, asked, knownRetentionDays, now: () => NOW });
+        assert.equal(graph.requests.length, 0);
+        assert.equal(collection.record.stopReason, "retention");
+        assert.equal(collection.record.coveredInterval, null);
+        assert.equal(collection.rowCount, 0);
+        const answer = liveCountAnswer({ collection, total: 0, span: null, exact: false });
+        assert.equal(answer, knownRetentionDays === 30
+          ? "The sign-ins for this question were not collected. No interactive sign-ins were collected. This organization's Microsoft Entra ID P1 or P2 licence keeps sign-in logs for 30 days; the asked period ended before that."
+          : "The sign-ins for this question were not collected. No interactive sign-ins were collected. Microsoft Entra keeps sign-in logs for 30 days at most; the asked period ended before that.");
+      });
+    }
+  });
+
+  it("a later page with an entry newer than a committed one keeps the earlier coverage and stops, not exact (review)", async () => {
+    await withStore(async (store) => {
+      const scope = { tenantId: "tenant-1", conversationId: "chat_1", messageId: "msg_1" };
+      const rows = signIns(1_500, 30);
+      // The second page starts with an entry newer than the first page's oldest.
+      const newer = rows[1_000]!;
+      rows[1_000] = { ...newer, createdDateTime: rows[10]!.createdDateTime };
+      const pages = [rows.slice(0, 1_000), rows.slice(1_000)];
+      const graph = fakeGraph([]);
+      graph.request = async (request) => {
+        graph.requests.push(request);
+        const index = graph.requests.length - 1;
+        return { value: pages[index], ...(index === 0 ? { "@odata.nextLink": "https://graph.microsoft.com/beta/auditLogs/signIns?$skiptoken=1000" } : {}) };
+      };
+      const result = await collectSignIns({
+        graph, asked: thirtyDays, knownRetentionDays: 30, now: () => NOW,
+        write: (written, record) => { store.appendChatAnswerRows({ ...scope, resource: "signIns", rows: written, record, collectedAt: iso(NOW) }); },
+      });
+      assert.equal(graph.requests.length, 2);
+      assert.equal(result.record.stopReason, "error");
+      assert.equal(result.rowCount, 1_000);
+      assert.equal(result.reachedRetentionLimit, false);
+      assert.equal(result.stopDetail, "Microsoft Graph returned the sign-ins out of order, so collection stopped after the last page in order. Ask again to retry.");
+      assert.match(result.errorDetail!, /is newer than the committed oldest entry/, "the debug log gets the detail");
+      const kept = store.getChatAnswerCollection(scope)!;
+      assert.equal(kept.rowCount, 1_000);
+      assert.equal(kept.coveredInterval?.start, iso(Date.parse(String(rows[999]!.createdDateTime)) + 1));
+    });
+  });
+
+  it("a nextLink off graph.microsoft.com/beta is refused before it is requested", async () => {
+    for (const nextLinkBase of ["https://evil.example/beta", "https://graph.microsoft.com/v1.0"]) {
+      await withStore(async (store, collect) => {
+        const graph = fakeGraph(signIns(1_500, 30), { nextLinkBase });
+        const collection = await collect({ graph, asked: thirtyDays, knownRetentionDays: 30, now: () => NOW });
+        assert.equal(graph.requests.length, 1, nextLinkBase);
+        assert.equal(collection.record.stopReason, "error");
+        assert.equal(collection.rowCount, 1_000);
+        assert.equal(store.getChatAnswerCollection({ tenantId: "tenant-1", conversationId: "chat_1", messageId: "msg_1" })?.coveredInterval?.start, iso(Date.parse(collection.oldestEntry!) + 1));
+      });
+    }
   });
 });
 
@@ -699,7 +854,8 @@ describe("live sign-ins in Chat (sentinel, Stop, one collection per answer)", ()
     const rows = signIns(60, 20, Date.now(), (index) => index % 5 === 0);
     let liveHook: ((call: number) => void) | undefined;
     let liveReads = 0;
-    const graph = fakeGraph(rows, { before: (request) => { if (isLive(request)) liveHook?.(++liveReads); } });
+    // Pages of 5, so a Stop can come between the pages of one collection.
+    const graph = fakeGraph(rows, { pageSize: 5, before: (request) => { if (isLive(request)) liveHook?.(++liveReads); } });
     const prompts: string[] = [];
     let replies: string[] = [];
     let reply = 0;
@@ -823,7 +979,7 @@ describe("live sign-ins in Chat (sentinel, Stop, one collection per answer)", ()
       ]);
       const first = await store.sendIntuneChatMessage({ content: "How many sign-ins failed?" });
       assert.equal(first.assistantMessage.status, "completed", first.assistantMessage.content);
-      assert.equal(graph.requests.filter((request) => isLive(request)).length, 10, "ten one-day slices, collected once");
+      assert.equal(graph.requests.filter((request) => isLive(request) && !request.query?.$skiptoken).length, 1, "one query, collected once");
       assert.equal(cache.countChatAnswerRows({ tenantId: tenant.id, conversationId: first.conversation.id, messageId: first.assistantMessage.id })?.total, 30);
       assert.ok(prompts.some((prompt) => prompt.includes("Sign-ins are collected once per answer")), "the wider read's metadata says so");
       assert.equal(first.assistantMessage.dataTables, undefined, "no table for reads that do not answer the question");
@@ -887,7 +1043,7 @@ describe("live sign-ins in Chat (sentinel, Stop, one collection per answer)", ()
     it(`a covered list of a live answer's pinned rows is answered by code, with no row value to the model: ${c.name} (A7L-1)`, async () => {
       await withChatApp(c.provider, "always-agentic", async ({ store, cache, prompts, script, consent, onLiveRead }) => {
         const stop = new AbortController();
-        if (c.stop) onLiveRead((call) => { if (call === 15) stop.abort(); });
+        if (c.stop) onLiveRead((call) => { if (call === 3) stop.abort(); });
         script([{ kind: "tenant", sources: [], tool: "count_cached", params: failedThirtyDays }, { final: true, answer: "Model answer." }]);
         const first = await store.streamIntuneChatMessage({ content: "Which sign-ins failed in the last 30 days?", ...consent }, () => {}, ...(c.stop ? [{ signal: stop.signal }] : []));
         assert.equal(first.assistantMessage.status, "completed", first.assistantMessage.content);

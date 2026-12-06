@@ -19,6 +19,7 @@ All notable changes to OpenAdminOS are recorded here. Format follows [Keep a Cha
 
 ### Changed
 
+- Chat's live sign-in collection reads the whole window in one newest-first query paged through `@odata.nextLink` instead of 30 one-day slices; a small tenant is collected in one request instead of about a minute of paced requests.
 - Chat on local models: cache results carry exact per-value counts and their scope, sign-in error codes and Conditional Access status are explained in the schema, cached groups get `isMicrosoft365Group`, admin terms in a question are linked to their filters, timestamps cannot be grouped, and a rejected call is not retried unchanged (Qwen3.5-9B: 42/45 on the earlier eval, 49/50 after it grew to 50 stricter questions).
 - Chat on local models: a placeholder protocol example (models copied the concrete one), short value meanings next to listed values in the cache schema (`"Unified" (Microsoft 365 group)`, sign-in error codes), and a person's display name in a UPN filter resolved through the users cache.
 - Chat tool loop on local models: one system prompt per run with per-turn notes appended to the prompt, ordered fixed-to-volatile, so hybrid models such as Qwen3.5 on llama.cpp reuse their prompt cache between turns; MCP params schemas left to the query writer, compact observations without the UI trace, required `kind`/`sources` while classifying, order-insensitive repeat detection that also covers endpoint lookups and row-by-row paging, and cache reads that wait only for their own resource's refresh.

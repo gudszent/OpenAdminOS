@@ -5824,8 +5824,11 @@ models; hosted providers are not run, and their paths get mocked tests only.
   the cached 7 days starts a live collection by itself, with progress and Stop.
   Sign-ins only. It uses the existing `AuditLog.Read.All` scope and paged
   `/beta/auditLogs/signIns` requests: no beta D30 summary and no `Reports.Read.All`.
-  Slices are one-day `createdDateTime` intervals, newest first, so the covered
-  window is contiguous from the newest entry. The record keeps the asked interval,
+  One `createdDateTime` ge/le query over the whole interval, `$orderby=createdDateTime desc`,
+  `$top=1000`, followed through `@odata.nextLink`, so the covered window is contiguous
+  from the newest entry (owner decision 2026-12-06: one-day slices cost at least 30
+  paced requests, about a minute even for a tiny tenant; a tenant under 1,000
+  sign-ins is now one request). The record keeps the asked interval,
   the known retention (Free 7 days, P1 and P2 30 days; unknown tier collects and
   reports where entries ended) and why collection stopped. Budget per answer:
   100,000 rows and 5 minutes. Requests share a per-tenant reporting-API pacer with

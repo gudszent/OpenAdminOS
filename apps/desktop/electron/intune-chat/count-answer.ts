@@ -249,6 +249,12 @@ export function liveCoverageText(collection: LiveCollectionSummary, read: { exac
   const askedDays = Math.floor((Date.parse(record.askedInterval.end) - Date.parse(record.askedInterval.start)) / DAY_MS);
   switch (record.stopReason) {
     case "retention":
+      // Nothing covered: the asked period ended before the retention, so no request was made.
+      if (!coveredInterval) {
+        return record.knownRetentionDays !== null
+          ? `${covered}. This organization's Microsoft Entra ID P1 or P2 licence keeps sign-in logs for ${record.knownRetentionDays} days; the asked period ended before that.`
+          : `${covered}. Microsoft Entra keeps sign-in logs for 30 days at most; the asked period ended before that.`;
+      }
       return record.knownRetentionDays !== null
         ? `${covered}. This organization's Microsoft Entra ID P1 or P2 licence keeps sign-in logs for ${record.knownRetentionDays} days; covered ${record.knownRetentionDays} of the ${askedDays} days asked.${observed}`
         : `${covered}. Microsoft Entra keeps sign-in logs for 30 days at most, so 30 of the ${askedDays} days asked were read.${observed}`;

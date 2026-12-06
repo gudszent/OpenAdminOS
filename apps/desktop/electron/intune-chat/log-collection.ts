@@ -8,8 +8,11 @@ import { CHAT_ANSWER_ROW_LIMIT, type ChatAnswerCollectionRecord } from "./sqlite
  * Live sign-in collection for one Chat answer whose window passes the
  * cached 7 days (SPEC "Large results, live sign-ins and follow-ups",
  * decided 2026-12-06). Paged `/beta/auditLogs/signIns` reads with the
- * existing AuditLog.Read.All scope, in one-day createdDateTime slices,
- * newest first, so the covered window is contiguous from the newest entry.
+ * existing AuditLog.Read.All scope: one createdDateTime ge/le query over
+ * the whole interval, newest first, followed through @odata.nextLink, so the
+ * covered window is contiguous from the newest entry (owner decision
+ * 2026-12-06: one-day slices cost at least 30 paced requests, about a minute
+ * even for a tiny tenant).
  * Every row goes to the answer's temporary store (chat_answer_rows); the
  * cache tables are never written.
  *
@@ -17,7 +20,9 @@ import { CHAT_ANSWER_ROW_LIMIT, type ChatAnswerCollectionRecord } from "./sqlite
  * 2026-12-06): without a signInEventTypes filter only interactive sign-ins
  * are returned; the page size is at most 1,000; the list is newest first
  * and accepts $orderby=createdDateTime desc; a createdDateTime ge/le range
- * is the documented filter; @odata.nextLink continues a page. Retention
+ * is the documented filter; @odata.nextLink continues a page. The 30-day
+ * range with $orderby desc and $top 1000 was accepted on a real tenant
+ * (2026-12-06) and returned interactive sign-ins only. Retention
  * ("Microsoft Entra data retention"): sign-ins are kept 7 days on Entra ID
  * Free and 30 days on P1 and P2.
  */
@@ -102,6 +107,8 @@ function filterTime(ms: number): string {
 }
 
 class AnswerStoreError extends Error {}
+/** A later page held an entry newer than one already committed: the newest-first order the coverage relies on broke. */
+class PageOrderError extends Error {}
 
 /**
  * The designed copy for a collection that ended on an error, by class:
@@ -117,6 +124,7 @@ export function liveCollectionErrorCopy(error: unknown, entraTier?: DetectedEntr
     return { reason: "licence", copy: `This organization's licence does not include sign-in logs through Microsoft Graph; they need Microsoft Entra ID P1 or P2. ${denial.recovery}` };
   }
   if (denial) return { reason: "error", copy: `Microsoft Graph refused access to the sign-in logs (HTTP 403). ${denial.recovery}` };
+  if (error instanceof PageOrderError) return { reason: "error", copy: "Microsoft Graph returned the sign-ins out of order, so collection stopped after the last page in order. Ask again to retry." };
   if (error instanceof AnswerStoreError) return { reason: "error", copy: "The collected sign-ins could not be saved on this device. Check the free disk space, then ask again." };
   // A rejected token, and MSAL finding no valid account or refresh token ("... Reconnect the tenant.").
   if (errorIsGraphSignInRejection(error) || /\bReconnect the tenant\.\s*$/.test(error instanceof Error ? error.message : String(error))) return { reason: "error", copy: "Microsoft rejected this organization's sign-in. Reconnect the organization, then ask again." };
@@ -186,77 +194,78 @@ export async function collectSignIns(input: CollectSignInsInput): Promise<Collec
   };
   try {
     write([]);
-    let sliceEnd = endMs;
-    while (sliceEnd > floorMs) {
-      const sliceStart = Math.max(floorMs, sliceEnd - DAY_MS);
-      let oldestInSlice: number | undefined;
-      let next: GraphCacheRequestPage | undefined = {
-        path: request.path,
-        query: {
-          ...(request.select ? { $select: request.select.join(",") } : {}),
-          $top: "1000",
-          $orderby: "createdDateTime desc",
-          // Whole seconds, widened outwards so no asked instant is cut; the rows are kept to the asked interval below.
-          $filter: `createdDateTime ge ${filterTime(sliceStart)} and createdDateTime le ${filterTime(Math.ceil(sliceEnd / 1000) * 1000)}`,
-        },
-      };
-      while (next) {
-        input.signal?.throwIfAborted();
-        if (input.stop?.aborted) return finish("stopped");
-        if (now() - started >= timeLimit || deadline.signal.aborted) return finish("time-budget");
-        const response = await input.graph.request({
-          method: "GET",
-          path: next.path,
-          ...(next.query ? { query: next.query } : {}),
-          signal: requestSignal,
-          ...(input.pacing ? { pacing: input.pacing } : {}),
-        });
-        const page = unwrapGraphCollectionPage(response);
-        // Slices meet at one instant (both bounds are inclusive), and a page can repeat a row: each id counts once.
-        const fresh = page.rows.filter((row) => {
-          const id = row && typeof row === "object" && "id" in row ? String((row as { id: unknown }).id) : undefined;
-          if (id === undefined) return true;
-          if (seen.has(id)) return false;
-          seen.add(id);
-          return true;
-        });
-        // Graph's bounds are whole seconds: entries outside the asked interval itself are not kept.
-        const inside = fresh.filter((row) => {
-          const created = Date.parse(String((row as { createdDateTime?: unknown } | null)?.createdDateTime ?? ""));
-          return !Number.isFinite(created) || (created >= floorMs && created <= endMs);
-        });
-        const room = rowLimit - rowCount;
-        const taken = inside.slice(0, Math.max(0, room));
-        let pageOldestInSlice = oldestInSlice;
-        let pageOldest = oldestMs;
-        for (const row of taken) {
-          const created = Date.parse(String((row as { createdDateTime?: unknown } | null)?.createdDateTime ?? ""));
-          if (!Number.isFinite(created)) continue;
-          pageOldestInSlice = Math.min(pageOldestInSlice ?? created, created);
-          pageOldest = Math.min(pageOldest ?? created, created);
-        }
-        const over = inside.length > taken.length;
-        const sliceDone = !page.nextLink && !over;
-        // Newest first, so what was read of a slice reaches back to its oldest entry; a finished slice covers its start.
-        // A slice read in part covers only what is after its oldest kept entry: entries sharing that instant may be
-        // on the next page, or past the budget.
-        const previous = record.coveredInterval;
-        setCovered(sliceDone ? sliceStart : pageOldestInSlice !== undefined ? pageOldestInSlice + 1 : previous ? Date.parse(previous.start) : sliceEnd);
-        try {
-          write(taken);
-        } catch (error) {
-          // Nothing of this page was stored: the coverage stays what the committed rows cover.
-          record.coveredInterval = previous;
-          throw error;
-        }
-        rowCount += taken.length;
-        oldestInSlice = pageOldestInSlice;
-        oldestMs = pageOldest;
-        input.onProgress?.({ rows: rowCount, ...(oldestMs !== undefined ? { oldestEntry: new Date(oldestMs).toISOString() } : {}) });
-        if (over) return finish("row-budget");
-        next = page.nextLink ? graphCacheRequestFromNextLink(page.nextLink, undefined) : undefined;
+    if (floorMs >= endMs) {
+      // The asked period ended before anything Microsoft Entra keeps: no request, nothing covered, never exact.
+      reachedRetentionLimit = true;
+      return finish("retention");
+    }
+    // One newest-first query over the whole interval, paged through @odata.nextLink: a small tenant is one request.
+    let next: GraphCacheRequestPage | undefined = {
+      path: request.path,
+      query: {
+        ...(request.select ? { $select: request.select.join(",") } : {}),
+        $top: "1000",
+        $orderby: "createdDateTime desc",
+        // Whole seconds, widened outwards so no asked instant is cut; the rows are kept to the asked interval below.
+        $filter: `createdDateTime ge ${filterTime(floorMs)} and createdDateTime le ${filterTime(Math.ceil(endMs / 1000) * 1000)}`,
+      },
+    };
+    while (next) {
+      input.signal?.throwIfAborted();
+      if (input.stop?.aborted) return finish("stopped");
+      if (now() - started >= timeLimit || deadline.signal.aborted) return finish("time-budget");
+      const response = await input.graph.request({
+        method: "GET",
+        path: next.path,
+        ...(next.query ? { query: next.query } : {}),
+        signal: requestSignal,
+        ...(input.pacing ? { pacing: input.pacing } : {}),
+      });
+      const page = unwrapGraphCollectionPage(response);
+      // A page can repeat a row: each id counts once.
+      const fresh = page.rows.filter((row) => {
+        const id = row && typeof row === "object" && "id" in row ? String((row as { id: unknown }).id) : undefined;
+        if (id === undefined) return true;
+        if (seen.has(id)) return false;
+        seen.add(id);
+        return true;
+      });
+      // Graph's bounds are whole seconds: entries outside the asked interval itself are not kept.
+      const inside = fresh.filter((row) => {
+        const created = Date.parse(String((row as { createdDateTime?: unknown } | null)?.createdDateTime ?? ""));
+        return !Number.isFinite(created) || (created >= floorMs && created <= endMs);
+      });
+      const room = rowLimit - rowCount;
+      const taken = inside.slice(0, Math.max(0, room));
+      let pageOldest = oldestMs;
+      for (const row of taken) {
+        const created = Date.parse(String((row as { createdDateTime?: unknown } | null)?.createdDateTime ?? ""));
+        if (!Number.isFinite(created)) continue;
+        pageOldest = Math.min(pageOldest ?? created, created);
       }
-      sliceEnd = sliceStart;
+      // Coverage is contiguous only while pages are newest first: a later page's entry newer than one already committed
+      // leaves the coverage where the committed pages put it, and the collection stops, not exact. Ties are expected.
+      const disorder = oldestMs === undefined ? undefined : taken.find((row) => Date.parse(String((row as { createdDateTime?: unknown } | null)?.createdDateTime ?? "")) > oldestMs!);
+      if (disorder) throw new PageOrderError(`Page ${String((disorder as { createdDateTime?: unknown }).createdDateTime)} is newer than the committed oldest entry ${new Date(oldestMs!).toISOString()}.`);
+      const over = inside.length > taken.length;
+      const done = !page.nextLink && !over;
+      // Newest first, so what was read reaches back to its oldest entry; the last page covers the floor. A read cut
+      // early covers only what is after its oldest kept entry: entries sharing that instant may be on the next page,
+      // or past the budget.
+      const previous = record.coveredInterval;
+      setCovered(done ? floorMs : pageOldest !== undefined ? pageOldest + 1 : previous ? Date.parse(previous.start) : endMs);
+      try {
+        write(taken);
+      } catch (error) {
+        // Nothing of this page was stored: the coverage stays what the committed rows cover.
+        record.coveredInterval = previous;
+        throw error;
+      }
+      rowCount += taken.length;
+      oldestMs = pageOldest;
+      input.onProgress?.({ rows: rowCount, ...(oldestMs !== undefined ? { oldestEntry: new Date(oldestMs).toISOString() } : {}) });
+      if (over) return finish("row-budget");
+      next = page.nextLink ? graphCacheRequestFromNextLink(page.nextLink, undefined) : undefined;
     }
     reachedRetentionLimit = floorMs === limitMs;
     // A retention line only when the asked whole days exceed it: a 30-day ask at 10:00 is not cut by a 30-day limit.
