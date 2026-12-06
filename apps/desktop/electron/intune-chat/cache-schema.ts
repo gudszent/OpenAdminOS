@@ -40,13 +40,16 @@ const MAX_DEPTH = 3;
 const ISO_DATETIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/;
 
 /**
- * Fields whose names end like an identifying field (Name, DisplayName) but
- * hold categories: an app, an API, an audit operation or a device
- * category. Local models need their values to write filters.
+ * Fields that would count as identifying by name (a Name or DisplayName
+ * ending, or a tenant label key) but hold categories: an app, an API, an
+ * audit operation, a device category, a department or an office. Local
+ * models need their values to write filters. companyName stays identifying.
+ * The MCP egress index (tenant-values.ts) still treats department and
+ * officeLocation as labels; that is a separate rule.
  */
 const CATEGORY_KEYS = new Set([
   "appDisplayName", "applicationDisplayName", "resourceDisplayName", "activityDisplayName",
-  "componentName", "deviceCategoryDisplayName", "servicePlanName",
+  "componentName", "deviceCategoryDisplayName", "servicePlanName", "department", "officeLocation",
 ]);
 
 /**

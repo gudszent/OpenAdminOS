@@ -452,6 +452,25 @@ describe("large results never reach a model request (sentinel)", () => {
     });
   });
 
+  it("a breakdown after the large verdict forwards department keys and withholds companyName (owner decision 2026-12-06)", async () => {
+    const rows = users().map((row, i) => ({ ...row, companyName: i % 2 ? "Contoso Ltd" : "Fabrikam Inc" }));
+    await withApp({ ...cases[0]!, rows }, async ({ store, prompts, script }) => {
+      script([
+        { kind: "tenant", sources: [], tool: "count_cached", params: { resource: "groups", where: { nosuchfield: "x" } } },
+        { tool: "count_cached", params: cases[0]!.call },
+        { tool: "count_cached", params: { resource: "users", where: { accountEnabled: true }, groupBy: "department" } },
+        { tool: "count_cached", params: { resource: "users", where: { department: "Legal" }, groupBy: "companyName" } },
+        { final: true, answer: "Model answer." },
+      ]);
+      const message = (await store.sendIntuneChatMessage({ content: cases[0]!.question })).assistantMessage;
+      assert.equal(message.status, "completed", message.content);
+      const toModel = prompts.join("\n");
+      assert.match(toModel, /"groups":\{"department":\{"Legal":30,"Sales":5\}\}/);
+      assert.match(toModel, /"withheldGroups":\{"companyName":2\}/);
+      assert.ok(!toModel.includes("Contoso Ltd") && !toModel.includes("Fabrikam Inc"), "a company name reached the model");
+    });
+  });
+
   it("a raw value that reads like the host's summary bucket is withheld like any other (Astra A2 round 3)", async () => {
     // Twelve scope texts: too many for the schema to list, one of them reading like "(N other values)".
     const scopes = ["(123 other values)", ...Array.from({ length: 11 }, (_, i) => `Scope ${i}`)];

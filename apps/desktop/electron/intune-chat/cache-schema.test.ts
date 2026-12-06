@@ -136,6 +136,21 @@ describe("cache schema", () => {
 });
 
 describe("forwardableGroups", () => {
+  it("lists and forwards department and officeLocation, and withholds companyName", () => {
+    const schema = buildCacheSchema([
+      { department: "Legal", officeLocation: "Building 2", companyName: "Contoso Ltd" },
+      { department: "Sales", officeLocation: "Building 3", companyName: "Fabrikam Inc" },
+    ]);
+    const byPath = new Map(schema.fields.map(field => [field.path, field]));
+    assert.deepEqual(byPath.get("department")?.values, ["Legal", "Sales"]);
+    assert.deepEqual(byPath.get("officeLocation")?.values, ["Building 2", "Building 3"]);
+    assert.equal(byPath.get("companyName")?.values, undefined);
+    assert.deepEqual(
+      forwardableGroups(schema, { department: { Legal: 1, Sales: 1 }, officeLocation: { "Building 2": 1 }, companyName: { "Contoso Ltd": 1 } }),
+      { groups: { department: { Legal: 1, Sales: 1 }, officeLocation: { "Building 2": 1 } }, withheld: { companyName: 1 } },
+    );
+  });
+
   it("passes listed values and the keys their builder marked, never a key judged by its text (Astra A2 round 3)", () => {
     const schema = buildCacheSchema([{ scope: "All" }, { scope: "5e171ae1-0000-4000-8000-00000000a2a1" }, { userPrincipalName: "a@contoso.example" }]);
     const marked = Object.defineProperty({ All: 3, "(2 other values)": 4 }, HOST_BUCKETS, { value: new Set(["(2 other values)"]) });
