@@ -4479,12 +4479,26 @@ export interface GraphStep {
     select?: string[];
     /** Additional `$`-prefixed OData query params (filter, top, orderby, ...). */
     query?: Record<string, string>;
+    // TODO(ugur): confirm the setting name `window` (owner answer 5 left it open).
+    /**
+     * Reads only items whose `field` is within the last `hours` before the
+     * run. The runtime adds `<field> ge <run time minus hours>` to `$filter`,
+     * joined to an existing filter with `and`.
+     */
+    window?: GraphStepWindow;
     /** Optional extra HTTP headers (e.g. `ConsistencyLevel: eventual`). */
     headers?: Record<string, string>;
     scopes: string[];
     /** For script reads only. Uses previously granted consent. */
     optionalScopes?: string[];
   };
+}
+
+export interface GraphStepWindow {
+  /** Timestamp field path, e.g. `createdDateTime`. */
+  field: string;
+  /** Window length in hours before the run time. */
+  hours: number;
 }
 
 export interface TransformStep {

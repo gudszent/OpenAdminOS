@@ -119,3 +119,45 @@ describe("run-checks transform", () => {
     assert.deepEqual(ids, BUILT_IN_CHECKS.map((check) => check.id));
   });
 });
+
+describe("Graph step time window", () => {
+  it("adds a ge filter at run time minus the hours next to the existing filter, and checks cover that window", async () => {
+    const template = parseAgentTemplate(manifest({ window: { field: "createdDateTime", hours: 24 } }));
+    const before = Date.now();
+    const { output, requests } = await run(template, failures(before));
+    const after = Date.now();
+    const filter = requests[0]!.query!.$filter!;
+    const match = /^status\/errorCode ne 0 and createdDateTime ge (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)$/.exec(filter);
+    assert.ok(match, filter);
+    const from = Date.parse(match[1]!);
+    assert.ok(from >= Math.floor((before - 86_400_000) / 1000) * 1000 && from <= after - 86_400_000, filter);
+    assert.equal(output.results[0]!.coverage.askedWindow?.from, match[1]);
+    assert.equal(output.results[0]!.coverage.window?.from, match[1]);
+  });
+
+  it("wraps an existing or filter in parentheses and adds a filter when there is none", async () => {
+    const window = { field: "createdDateTime", hours: 1 };
+    const withOr = await run(parseAgentTemplate(manifest({ window, filter: "status/errorCode eq 1 or status/errorCode eq 2" })), []);
+    assert.match(withOr.requests[0]!.query!.$filter!, /^\(status\/errorCode eq 1 or status\/errorCode eq 2\) and createdDateTime ge \S+Z$/);
+    const none = await run(parseAgentTemplate(manifest({ window, filter: "" })), []);
+    assert.match(none.requests[0]!.query!.$filter!, /^createdDateTime ge \S+Z$/);
+  });
+
+  it("rejects a window with an unsafe field or a non-positive length", () => {
+    assert.throws(() => parseAgentTemplate(manifest({ window: { field: "createdDateTime ge 2000-01-01 or true", hours: 24 } })),
+      (error: unknown) => error instanceof ManifestValidationError && error.path === "skills[0].settings.window.field");
+    for (const hours of [0, 721]) {
+      assert.throws(() => parseAgentTemplate(manifest({ window: { field: "createdDateTime", hours } })),
+        (error: unknown) => error instanceof ManifestValidationError && error.path === "skills[0].settings.window.hours");
+    }
+    assert.doesNotThrow(() => parseAgentTemplate(manifest({ window: { field: "createdDateTime", hours: 720 } })));
+  });
+
+  it("ends the window at the newest row when it is later than the local clock", async () => {
+    const ahead = Date.now() + 60_000;
+    const rows = [...failures(Date.now()), row("late", "cara@contoso.com", ahead)];
+    const { output } = await run(parseAgentTemplate(manifest({ window: { field: "createdDateTime", hours: 24 } })), rows);
+    assert.equal(output.results[0]!.coverage.window?.to, new Date(ahead).toISOString());
+    assert.equal(output.results[0]!.coverage.rows, rows.length);
+  });
+});

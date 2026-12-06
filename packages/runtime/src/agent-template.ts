@@ -289,6 +289,7 @@ function validateSkill(skill: Record<string, unknown>, path: string, isScript: b
         throw new ManifestValidationError(`${path}.settings.scopes`,
           "must contain at least one scope unless a script agent declares optionalScopes");
       }
+      validateGraphWindow((settings as Record<string, unknown>).window, `${path}.settings.window`);
       return skill as unknown as GraphStep;
     }
     case "transform":
@@ -318,6 +319,28 @@ function validateSkill(skill: Record<string, unknown>, path: string, isScript: b
         `${path}.format`,
         `unknown format: ${JSON.stringify(skill.format)}`,
       );
+  }
+}
+
+/** Entra keeps sign-in and audit logs for 30 days at most (P1/P2), so a longer window reads nothing more. */
+const MAX_GRAPH_WINDOW_HOURS = 720;
+
+function validateGraphWindow(window: unknown, path: string): void {
+  if (window === undefined) return;
+  if (!window || typeof window !== "object" || Array.isArray(window)) {
+    throw new ManifestValidationError(path, "must be an object with field and hours");
+  }
+  assertOnlyKnownKeys(window as Record<string, unknown>, ["field", "hours"], path);
+  const { field, hours } = window as Record<string, unknown>;
+  // The field is written into $filter, so it must be a plain property path.
+  if (typeof field !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*(?:\/[A-Za-z_][A-Za-z0-9_]*)*$/.test(field)) {
+    throw new ManifestValidationError(`${path}.field`, "must be a property path such as createdDateTime");
+  }
+  if (typeof hours !== "number" || !Number.isFinite(hours) || hours <= 0 || hours > MAX_GRAPH_WINDOW_HOURS) {
+    throw new ManifestValidationError(
+      `${path}.hours`,
+      `must be a positive number of at most ${MAX_GRAPH_WINDOW_HOURS} (30 days, the Entra sign-in and audit log retention)`,
+    );
   }
 }
 
@@ -1095,6 +1118,7 @@ async function runGraphSkill(
   if (
     settings.path === "/deviceManagement/managedDevices" &&
     !settings.query &&
+    !settings.window &&
     (!settings.select || settings.select.length === 0)
   ) {
     const fetchedAt = new Date();
@@ -1105,6 +1129,9 @@ async function runGraphSkill(
   }
 
   const runTime = new Date();
+  const windowFrom = settings.window
+    ? isoSeconds(new Date(runTime.getTime() - settings.window.hours * 3_600_000))
+    : undefined;
   const query: Record<string, string> = {};
   if (settings.select && settings.select.length > 0) {
     query.$select = settings.select.join(",");
@@ -1113,6 +1140,9 @@ async function runGraphSkill(
     for (const [key, value] of Object.entries(settings.query)) {
       query[key] = String(value);
     }
+  }
+  if (settings.window && windowFrom) {
+    query.$filter = withWindowFilter(query.$filter, `${settings.window.field} ge ${windowFrom}`);
   }
 
   const response = await requestGraphPages({
@@ -1127,7 +1157,13 @@ async function runGraphSkill(
   // responses (for example `GET /me`) still pass through unchanged.
   const unwrapped = unwrapGraphResponse(response);
   if (Array.isArray(unwrapped)) {
-    GRAPH_READS.set(unwrapped, { fetchedAt: isoSeconds(runTime) });
+    // The filter has no upper bound, so the read covers rows up to its end:
+    // the later of the local clock and the newest row, so a fast local clock
+    // never puts read rows outside the window.
+    const window = windowFrom && settings.window
+      ? { from: windowFrom, to: windowEnd(unwrapped, settings.window.field) }
+      : undefined;
+    GRAPH_READS.set(unwrapped, { fetchedAt: isoSeconds(runTime), ...(window ? { window } : {}) });
     ctx.log(
       "info",
       `Loaded ${unwrapped.length} items from ${settings.method} ${settings.path}.`,
@@ -1152,6 +1188,23 @@ const GRAPH_READS = new WeakMap<object, GraphRead>();
 /** ISO 8601 in UTC to the second, the form Graph `$filter` accepts. */
 function isoSeconds(date: Date): string {
   return date.toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+function windowEnd(rows: readonly unknown[], field: string): string {
+  let end = Date.now();
+  const path = field.replace(/\//g, ".");
+  for (const row of rows) {
+    const value = readFieldPath(row, path);
+    const time = typeof value === "string" ? Date.parse(value) : Number.NaN;
+    if (time > end) end = time;
+  }
+  return new Date(end).toISOString();
+}
+
+function withWindowFilter(existing: string | undefined, clause: string): string {
+  if (!existing || existing.trim().length === 0) return clause;
+  // `and` binds tighter than `or`, so an existing `or` filter keeps its meaning only in parentheses.
+  return /\bor\b/i.test(existing) ? `(${existing}) and ${clause}` : `${existing} and ${clause}`;
 }
 
 const MAX_GRAPH_AGENT_PAGES = 1_000;

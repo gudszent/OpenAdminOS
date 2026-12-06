@@ -276,6 +276,20 @@
                   "additionalProperties": { "type": "string" },
                   "description": "Extra request headers (e.g. `ConsistencyLevel: eventual` for advanced query usage)."
                 },
+                "window": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["field", "hours"],
+                  "properties": {
+                    "field": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z_][A-Za-z0-9_]*(/[A-Za-z_][A-Za-z0-9_]*)*$",
+                      "description": "Timestamp property, e.g. createdDateTime."
+                    },
+                    "hours": { "type": "number", "exclusiveMinimum": 0, "maximum": 720, "description": "Window length in hours before the run time, at most 720 (30 days, the Entra sign-in and audit log retention)." }
+                  },
+                  "description": "Reads only items whose field is within the last `hours` hours. The runtime adds `<field> ge <run time minus hours>` to `$filter`, joined to an existing filter with `and`. Older apps ignore `window` and read without it, so set minAppVersion to a build that has it."
+                },
                 "optionalScopes": {
                   "type": "array",
                   "minItems": 1,
