@@ -45,8 +45,8 @@ interface Harness {
   calls: Call[];
   /** Scripts the loop: the tool call first, then the final answer once an observation came back. */
   loop(tool: string, params: Record<string, unknown>, answer: string): void;
-  /** Scripts the loop with several tool calls, one per observation, then the final answer. */
-  steps(calls: Array<{ tool: string; params: Record<string, unknown> }>, answer: string): void;
+  /** Scripts the loop with several tool calls, one per observation, then the final answer; beforeFinal runs just before it. */
+  steps(calls: Array<{ tool: string; params: Record<string, unknown> }>, answer: string, beforeFinal?: () => void): void;
   seed(resource: "managedDevices" | "users", rows: unknown[]): void;
 }
 
@@ -110,11 +110,12 @@ async function withHarness(run: (harness: Harness) => Promise<void>, options: { 
           ? JSON.stringify({ final: true, answer: final })
           : JSON.stringify({ kind: "tenant", sources: [], tool, params }));
       },
-      steps(script, final) {
+      steps(script, final, beforeFinal) {
         calls.length = 0;
         reply = ({ loop, prompt }) => {
           if (!loop) return "unused";
           const next = script[prompt.split("Observation:").length - 1];
+          if (!next) beforeFinal?.();
           return next ? JSON.stringify({ kind: "tenant", sources: [], tool: next.tool, params: next.params }) : JSON.stringify({ final: true, answer: final });
         };
       },
@@ -217,6 +218,96 @@ describe("follow-ups on pinned ids", () => {
       loop("count_cached", { resource: "users", where: { accountEnabled: false }, list: true }, "Two are disabled.");
       const followUp = (await send(store, "Which of these are disabled?", first.conversation.id)).assistantMessage;
       assert.equal(followUp.content, `${NOT_KEPT}\n\nTwo are disabled.`);
+    });
+  });
+
+  it("keeps the rows the answer read when a refresh replaces the cache before the answer ends (Astra A7)", async () => {
+    await withHarness(async ({ store, cache, steps, seed }) => {
+      const sales = ["user-1", "user-2", "user-3", "user-4", "user-5"];
+      // After the read and before the answer ends, a refresh puts five other users in Sales.
+      steps([{ tool: "count_cached", params: { resource: "users", where: { department: "Sales" }, list: true } }], "Five users are in Sales.",
+        () => seed("users", Array.from({ length: 15 }, (_, i) => user(i + 1, { department: i + 1 > 10 ? "Sales" : "Finance" }))));
+      const read = cache.graphCacheRevision(tenant.id, "users");
+      const first = await send(store, "Which users are in Sales?");
+      assert.equal(first.assistantMessage.content, "Five users are in Sales.");
+      const stored = readChatResultContext(cache, first.conversation.id, tenant.id)!;
+      assert.deepEqual([...stored.ids!].sort(), sales, "the rows the admin saw, not the ones the refresh matched");
+      assert.equal(stored.total, 5);
+      assert.deepEqual(stored.revision, read, "the revision the rows were read from");
+      assert.notDeepEqual(cache.graphCacheRevision(tenant.id, "users"), read);
+    });
+  });
+
+  it("says nothing was re-read when the follow-up's read of the earlier resource failed (Astra A7)", async () => {
+    await withHarness(async ({ store, cache, steps }) => {
+      steps([
+        { tool: "count_cached", params: { resource: "users", where: { department: "Sales" }, list: true } },
+        { tool: "count_cached", params: { resource: "users", where: { department: "Finance" }, list: true } },
+      ], "Five in Sales, five in Finance.");
+      const first = await send(store, "Which users are in Sales, and which in Finance?");
+      assert.equal(readChatResultContext(cache, first.conversation.id, tenant.id), undefined);
+      // The users read is rejected for its field; the one that succeeds reads another resource.
+      steps([
+        { tool: "count_cached", params: { resource: "users", where: { nosuchfield: "x" } } },
+        { tool: "count_cached", params: { resource: "managedDevices" } },
+      ], "14 devices are cached.");
+      const followUp = (await send(store, "Which of these are disabled?", first.conversation.id)).assistantMessage;
+      const users = (followUp.toolTrace ?? []).filter((entry) => (entry.params as { resource?: string }).resource === "users");
+      assert.equal(users.length, 1);
+      assert.ok(users[0]!.error, "the users read failed");
+      assert.ok(!followUp.content.includes("re-read"), followUp.content);
+    });
+  });
+
+  it("says the answer pack re-read the data only when the pack read the earlier resource (Astra A7 round 2)", async () => {
+    await withHarness(async ({ store, cache, calls, steps }) => {
+      steps([
+        { tool: "count_cached", params: { resource: "users", where: { department: "Sales" }, list: true } },
+        { tool: "count_cached", params: { resource: "users", where: { department: "Finance" }, list: true } },
+      ], "Five in Sales, five in Finance.");
+      const first = await send(store, "Which users are in Sales, and which in Finance?");
+      assert.equal(readChatResultContext(cache, first.conversation.id, tenant.id), undefined);
+      await store.setChatInvestigationMode("always-deterministic");
+      calls.length = 0;
+      const followUp = (await send(store, "Which of these users are disabled?", first.conversation.id)).assistantMessage;
+      assert.ok(calls.some((call) => !call.loop && /"resource":"users"/.test(call.prompt) && /User 2/.test(call.prompt)), "the pack read the users rows");
+      assert.ok(followUp.content.startsWith(`${NOT_KEPT}\n\n`), followUp.content);
+    });
+  });
+
+  it("adds no re-read line when the earlier answer's resource is not known (Astra A7 round 2)", async () => {
+    await withHarness(async ({ store, cache, loop }) => {
+      // The answer pack sent user rows and kept no list; it records their resource.
+      await store.setChatInvestigationMode("always-deterministic");
+      const first = await send(store, "Tell me about the users in Sales");
+      assert.ok(first.assistantMessage.cacheRows?.shown && first.assistantMessage.cacheRows.resources?.includes("users"), JSON.stringify(first.assistantMessage.cacheRows));
+      // As an answer stored before resources were recorded: it showed rows, of a resource it does not name.
+      (cache as unknown as { db: { prepare(sql: string): { run(...args: unknown[]): void } } }).db
+        .prepare(`UPDATE chat_messages SET answer_meta_json = json_set(answer_meta_json, '$.cacheRows', json('{"shown":true}')) WHERE id = ?`)
+        .run(first.assistantMessage.id);
+      await store.setChatInvestigationMode("always-agentic");
+      loop("count_cached", { resource: "users", where: { accountEnabled: false }, list: true }, "Two are disabled.");
+      const followUp = (await send(store, "Which of these are disabled?", first.conversation.id)).assistantMessage;
+      assert.equal(followUp.content, "Two are disabled.");
+    });
+  });
+
+  it("does not count a tool that names the earlier resource without reading its rows (Astra A7 round 3)", async () => {
+    await withHarness(async ({ store, cache, steps }) => {
+      steps([
+        { tool: "count_cached", params: { resource: "users", where: { department: "Sales" }, list: true } },
+        { tool: "count_cached", params: { resource: "users", where: { department: "Finance" }, list: true } },
+      ], "Five in Sales, five in Finance.");
+      const first = await send(store, "Which users are in Sales, and which in Finance?");
+      assert.equal(readChatResultContext(cache, first.conversation.id, tenant.id), undefined);
+      steps([
+        { tool: "list_cached_resources", params: { resource: "users" } },
+        { tool: "count_cached", params: { resource: "managedDevices" } },
+      ], "14 devices are cached.");
+      const followUp = (await send(store, "Which of these are disabled?", first.conversation.id)).assistantMessage;
+      const listed = (followUp.toolTrace ?? []).find((entry) => entry.tool === "list_cached_resources");
+      assert.ok(listed && !listed.error, "list_cached_resources ran");
+      assert.ok(!followUp.content.includes("re-read"), followUp.content);
     });
   });
 

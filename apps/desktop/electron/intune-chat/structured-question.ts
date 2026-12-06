@@ -953,21 +953,31 @@ export function chatResultContextFor(result: ComputedResult | undefined, input: 
 /**
  * A cache read whose rows a loop answer showed. A count_cached list is one
  * only when the answer showed every matching row (inline or as an attached
- * table); a query_cache read showed its page, in its sort order.
+ * table); a query_cache read showed its page, in its sort order. What it
+ * showed is read when it is shown: a refresh before the answer ends must not
+ * change which rows a later "these" means.
  */
-export type ChatListing =
+export type ChatListing = (
   | { resource: GraphCacheResourceKind; filters: GraphCacheQueryPredicate[]; order: { kind: "count" } }
-  | { resource: GraphCacheResourceKind; filters: GraphCacheQueryPredicate[]; order: { kind: "query"; sort?: { field: string; direction?: "asc" | "desc" } }; window: { offset: number; rows: number } };
+  | { resource: GraphCacheResourceKind; filters: GraphCacheQueryPredicate[]; order: { kind: "query"; sort?: { field: string; direction?: "asc" | "desc" } }; window: { offset: number; rows: number } }
+) & {
+  /** The ids of the rows shown, in display order; for a whole list at most CONTEXT_ID_LIMIT + 1. */
+  ids: string[];
+  /** Every row the read matched when it was shown. */
+  total: number;
+  /** The cache revision the rows were read from. */
+  revision: ChatResultRevision;
+};
 
 /**
  * The context a loop answer leaves for the next question: the rows it
- * showed, in display order. A whole list or table pins every matching row;
- * query_cache pages pin the pages read. None when it showed lists of
- * different sets, or one set in different orders, since a later "these"
- * could mean either. Under a pin, the set is read within the pinned rows.
+ * showed, in display order, as they were read when shown. A whole list or
+ * table pins every matching row; query_cache pages pin the pages read. None
+ * when it showed lists of different sets, one set in different orders, or
+ * reads of different cache revisions, since a later "these" could mean
+ * either. Under a pin, the reads were limited to the pinned rows.
  */
 export function listingContext(input: {
-  store: IntelligenceSqliteStore;
   tenantId: string;
   question: string;
   computedAt: string;
@@ -976,34 +986,33 @@ export function listingContext(input: {
 }): ChatResultContext | undefined {
   const last = input.listings.at(-1);
   if (!last) return undefined;
-  const setKey = (listing: ChatListing) => `${listing.resource}\u0000${JSON.stringify(listing.filters)}`;
+  const setKey = (listing: ChatListing) => `${listing.resource}\u0000${JSON.stringify(listing.filters)}\u0000${JSON.stringify(listing.revision)}`;
   if (input.listings.some((listing) => setKey(listing) !== setKey(last))) return undefined;
-  const { store, tenantId } = input;
+  const { tenantId } = input;
   const resource = last.resource;
   const within = input.pinned?.resource === resource ? input.pinned.ids : undefined;
-  const read = { tenantId, resource, filters: last.filters, ...(within ? { ids: within } : {}) };
   let ids: string[] | undefined;
   let total: number;
   let partOfMatch = false;
   const whole = input.listings.find((listing) => listing.order.kind === "count");
   if (whole) {
     // The admin saw every matching row, in the table's order.
-    const found = store.graphCacheIds({ ...read, order: { kind: "count" }, limit: CONTEXT_ID_LIMIT + 1 });
-    total = found.length > CONTEXT_ID_LIMIT ? store.countGraphCache(read).total : found.length;
-    if (found.length <= CONTEXT_ID_LIMIT) ids = found;
+    total = whole.total;
+    if (whole.ids.length <= CONTEXT_ID_LIMIT) ids = whole.ids;
   } else {
     const pages = input.listings as ReadonlyArray<Extract<ChatListing, { window: unknown }>>;
     const sortKey = (listing: (typeof pages)[number]) => JSON.stringify(listing.order.sort ?? null);
     if (pages.some((listing) => sortKey(listing) !== sortKey(pages.at(-1)!))) return undefined;
-    // The positions the pages showed, in display order.
+    // The positions the pages showed, in display order, and the row each page read at each.
+    const at = new Map<number, string>();
+    for (const listing of pages) listing.ids.forEach((id, index) => at.set(listing.window.offset + index, id));
     const shown = [...new Set(pages.flatMap((listing) => Array.from({ length: listing.window.rows }, (_, index) => listing.window.offset + index)))].sort((a, b) => a - b);
     total = shown.length;
     if (shown.length <= CONTEXT_ID_LIMIT) {
-      const ordered = store.graphCacheIds({ ...read, order: pages.at(-1)!.order, limit: (shown.at(-1) ?? -1) + 1 });
-      ids = shown.flatMap((position) => ordered[position] ?? []);
+      ids = shown.flatMap((position) => at.get(position) ?? []);
       total = ids.length;
     }
-    partOfMatch = total < store.countGraphCache(read).total;
+    partOfMatch = total < last.total;
   }
   return {
     version: 2,
@@ -1016,7 +1025,7 @@ export function listingContext(input: {
     ...(ids ? { ids } : {}),
     ...(within ? { withinEarlier: true as const } : {}),
     ...(partOfMatch ? { partOfMatch: true as const } : {}),
-    revision: chatResultRevision(store, tenantId, resource),
+    revision: last.revision,
     computedAt: input.computedAt,
   };
 }

@@ -1610,9 +1610,11 @@ export interface IntuneChatMessage {
    * TODO(ugur): field name. What this answer did with cached rows: whether
    * any were shown (to the model or in a table), so a later "these" knows
    * there was a list, and the resources whose rows were kept from the model,
-   * which a later answer pack does not send either. No row values.
+   * which a later answer pack does not send either. `resources` names the
+   * resources the answer showed or reported rows of, so a later "these"
+   * knows which resource a re-read must read. No row values.
    */
-  cacheRows?: { shown: boolean; withheld?: GraphCacheResourceKind[] };
+  cacheRows?: { shown: boolean; withheld?: GraphCacheResourceKind[]; resources?: GraphCacheResourceKind[] };
 }
 
 /**

@@ -2726,7 +2726,7 @@ export class IntuneChatService {
     const refreshedResources = refreshedResourceSet(refreshResult);
     const answered = assistantStatus === "completed" && !namedAgent && !planned.hasWriteIntent && !accessBlockedMessage && !answerPlan?.roadmapUnavailable;
     const tenantDataRead = readTenantData(answerPlan.sources.kind, refreshResult, toolTrace);
-    const followUpLine = answered && answerPlan.sources.kind !== "docs" ? referenceLine(store, tenant.id, reference, { usedDeterministic, computedShown, toolTrace, pinRead: pinUse.tools || (usedDeterministic && pinUse.pack) }) : undefined;
+    const followUpLine = answered && answerPlan.sources.kind !== "docs" ? referenceLine(store, tenant.id, reference, { usedDeterministic, computedShown, toolTrace, pinRead: pinUse.tools || (usedDeterministic && pinUse.pack), earlierResources: earlierAnswerResources(history, followUp?.result), codeRead: codeReadResources({ computed: computedShown ? computed : undefined, pack: packRowUse }) }) : undefined;
     if (followUpLine && !redactionBlocked) assistantContent = `${followUpLine}\n\n${assistantContent}`;
     provenance.add("tenant-data", tenantDataRead);
     const { followUps, tenantFollowUps } = answered
@@ -3862,7 +3862,7 @@ export class IntuneChatService {
     const refreshedResources = refreshedResourceSet(refreshResult);
     const answered = assistantStatus === "completed" && !namedAgent && !planned.hasWriteIntent && !accessBlockedMessage && !answerPlan?.roadmapUnavailable;
     const tenantDataRead = readTenantData(answerPlan?.sources.kind ?? "tenant", refreshResult, toolTrace);
-    const followUpLine = answered && answerPlan && answerPlan.sources.kind !== "docs" ? referenceLine(store, tenant.id, reference, { usedDeterministic, computedShown, toolTrace, pinRead: pinUse.tools || (usedDeterministic && pinUse.pack) }) : undefined;
+    const followUpLine = answered && answerPlan && answerPlan.sources.kind !== "docs" ? referenceLine(store, tenant.id, reference, { usedDeterministic, computedShown, toolTrace, pinRead: pinUse.tools || (usedDeterministic && pinUse.pack), earlierResources: earlierAnswerResources(history, followUp?.result), codeRead: codeReadResources({ computed: computedShown ? computed : undefined, pack: packRowUse }) }) : undefined;
     if (followUpLine && !redactionBlocked) {
       assistantContent = `${followUpLine}\n\n${assistantContent}`;
       emitDelta(assistantContent, "");
@@ -4932,12 +4932,64 @@ function cacheRowUse(input: {
   const shown = input.pack.sent.length > 0 || input.dataTables.length > 0
     || (input.toolTrace ?? []).some((entry) => listedTraceRows(entry) > 0 && !input.forgotten.has(resourceOf(entry) as GraphCacheResourceKind));
   const withheld = [...new Set([...input.pack.withheld, ...input.forgotten, ...input.unseenTables])];
-  return { shown, ...(withheld.length ? { withheld } : {}) };
+  const resources = [...new Set([
+    ...input.pack.sent, ...withheld, ...input.dataTables.map((table) => table.resource),
+    ...(input.toolTrace ?? []).filter((entry) => listedTraceRows(entry) > 0).flatMap((entry) => traceResource(entry) ?? []),
+  ])];
+  return { shown, ...(withheld.length ? { withheld } : {}), ...(resources.length ? { resources } : {}) };
 }
 
 /** The last completed answer, which a follow-up refers to. */
 function lastAnswer(history: readonly IntuneChatMessage[]): IntuneChatMessage | undefined {
   return [...history].reverse().find((message) => message.role === "assistant" && message.status === "completed");
+}
+
+/**
+ * The cached resources whose rows the last completed answer showed: its
+ * stored list, the resources it recorded, its tables and listed reads. An
+ * answer stored before resources were recorded may name none.
+ */
+function earlierAnswerResources(history: readonly IntuneChatMessage[], previous: ChatResultContext | undefined): Set<GraphCacheResourceKind> {
+  const answer = lastAnswer(history);
+  return new Set([
+    ...(previous ? [previous.resource] : []),
+    ...(answer?.cacheRows?.resources ?? []),
+    ...(answer?.dataTables ?? []).map((table) => table.resource),
+    ...(answer?.toolTrace ?? []).filter((entry) => listedTraceRows(entry) > 0).flatMap((entry) => traceResource(entry) ?? []),
+  ]);
+}
+
+/**
+ * The cached resource whose rows a tool call read: a cache read names it (a
+ * live sign-in collection is one), a graph_get reads its path. Any other tool
+ * (list_cached_resources, refresh_resource) reads no rows, whatever it names.
+ */
+function traceResource(entry: IntuneChatToolTraceEntry): GraphCacheResourceKind | undefined {
+  const params = (entry.params ?? {}) as { resource?: unknown; path?: unknown };
+  if (entry.tool === "query_cache" || entry.tool === "count_cached") {
+    return typeof params.resource === "string" ? GRAPH_CACHE_RESOURCES.find((definition) => definition.resource === params.resource)?.resource : undefined;
+  }
+  if (entry.tool !== "graph_get" || typeof params.path !== "string") return undefined;
+  const path = params.path.split("?")[0]!.replace(/^\/(?:v1\.0|beta)(?=\/)/, "").replace(/\/$/, "").toLowerCase();
+  return GRAPH_CACHE_RESOURCES.find((definition) => pathForResource(definition.resource).path.toLowerCase() === path)?.resource;
+}
+
+/**
+ * Whether this answer's tools re-read the earlier rows: a tenant read that
+ * succeeded, of a resource the earlier answer showed. A call the host
+ * rejected or that failed read nothing.
+ */
+function reReadRows(trace: IntuneChatMessage["toolTrace"], resources: ReadonlySet<GraphCacheResourceKind>): boolean {
+  return (trace ?? []).some((entry) => {
+    if (!isTenantTool(entry.tool) || entry.error) return false;
+    const resource = traceResource(entry);
+    return resource !== undefined && resources.has(resource);
+  });
+}
+
+/** The resources code read for an answer: the one a shown computed result counts over, and those whose rows the answer pack read. */
+function codeReadResources(input: { computed: ComputedResult | undefined; pack: { sent: readonly GraphCacheResourceKind[]; withheld: readonly GraphCacheResourceKind[] } | undefined }): Set<GraphCacheResourceKind> {
+  return new Set([...(input.computed ? [input.computed.resource] : []), ...(input.pack?.sent ?? []), ...(input.pack?.withheld ?? [])]);
 }
 
 /** Whether the last completed answer showed cache rows. An answer stored before cacheRows is read from its trace. */
@@ -4973,11 +5025,13 @@ function referenceLine(
   store: IntelligenceSqliteStore,
   tenantId: string,
   reference: FollowUpReference | undefined,
-  answer: { usedDeterministic: boolean; computedShown: boolean; toolTrace: IntuneChatMessage["toolTrace"]; pinRead: boolean },
+  answer: { usedDeterministic: boolean; computedShown: boolean; toolTrace: IntuneChatMessage["toolTrace"]; pinRead: boolean; earlierResources: ReadonlySet<GraphCacheResourceKind>; codeRead: ReadonlySet<GraphCacheResourceKind> },
 ): string | undefined {
   if (!reference) return undefined;
   if (reference.kind === "re-read") {
-    const readData = answer.usedDeterministic || answer.computedShown || (answer.toolTrace ?? []).some((entry) => isTenantTool(entry.tool));
+    // Only with evidence: this answer read a resource the earlier answer showed, through a tool, the answer pack or a
+    // computed result. An earlier resource that is not known gives no evidence either way, so no line.
+    const readData = [...answer.codeRead].some((resource) => answer.earlierResources.has(resource)) || reReadRows(answer.toolTrace, answer.earlierResources);
     return readData ? reReadLine(reference.reason) : undefined;
   }
   // Only an answer that read the pinned rows says how that list changed; an unrelated question gets no line.
@@ -5236,7 +5290,7 @@ function nextResultContext(
   input: { tenantId: string; question: string; computedAt: string; computed: ComputedResult | undefined; listings: readonly ChatListing[]; pin: Extract<FollowUpReference, { kind: "pin" }> | undefined },
 ): ChatResultContext | undefined {
   if (input.computed) return chatResultContextFor(input.computed, { tenantId: input.tenantId, question: input.question, computedAt: input.computedAt, revision: chatResultRevision(store, input.tenantId, input.computed.resource) });
-  return listingContext({ store, tenantId: input.tenantId, question: input.question, computedAt: input.computedAt, listings: input.listings, ...(input.pin ? { pinned: { resource: input.pin.context.resource, ids: input.pin.ids } } : {}) });
+  return listingContext({ tenantId: input.tenantId, question: input.question, computedAt: input.computedAt, listings: input.listings, ...(input.pin ? { pinned: { resource: input.pin.context.resource, ids: input.pin.ids } } : {}) });
 }
 
 /** Whether an answer read tenant data: a tenant or mixed kind, a Graph refresh, or a tenant tool call. */

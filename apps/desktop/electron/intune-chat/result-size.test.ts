@@ -710,7 +710,7 @@ describe("large results never reach a model request (sentinel)", () => {
       const first = (await store.sendIntuneChatMessage({ content: "Which users are in the Sales department?" })).assistantMessage;
       assert.equal(first.content.split("\n\n")[0], "Sixty users.");
       assert.equal(first.dataTables?.[0]?.totalCount, 60);
-      assert.deepEqual(first.cacheRows, { shown: true });
+      assert.deepEqual(first.cacheRows, { shown: true, resources: ["users"] });
       await store.setChatInvestigationMode("always-deterministic");
       const turn = prompts.length;
       script(["Model answer."]);

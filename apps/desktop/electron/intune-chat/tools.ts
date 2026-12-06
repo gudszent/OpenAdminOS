@@ -44,7 +44,7 @@ import {
   type GraphCacheQueryPredicate,
   type IntelligenceSqliteStore,
 } from "./sqlite-store.js";
-import type { ChatListing } from "./structured-question.js";
+import { CONTEXT_ID_LIMIT, type ChatListing } from "./structured-question.js";
 import { liveCountAnswer, liveCoverageText, liveDay, type LiveReadGap } from "./count-answer.js";
 import { LONGEST_SIGN_IN_RETENTION_DAYS, type LiveSignInCollection } from "./log-collection.js";
 import type { LargeResultMetadata } from "./result-size.js";
@@ -1517,7 +1517,7 @@ function queryCache(ctx: IntuneChatToolContext, params: unknown): unknown {
     }
   }
 
-  if (result.returnedRows > 0) ctx.noteListing?.({ resource, filters: filters ?? [], order: { kind: "query", ...(sort ? { sort } : {}) }, window: { offset, rows: result.returnedRows } });
+  if (result.returnedRows > 0) noteShownRows(ctx, { resource, filters: filters ?? [], order: { kind: "query", ...(sort ? { sort } : {}) }, window: { offset, rows: result.returnedRows } }, result.totalCount);
   return {
     resource,
     // Kept at the front, outside the snapshot: compaction drops trailing
@@ -1862,7 +1862,7 @@ function countCached(ctx: IntuneChatToolContext, params: unknown): unknown {
     : undefined;
   if (note && !attached) ctx.noteTableOmission?.(cacheListLimitNotice(counted.total));
   // Only a list the answer shows whole, inline or as its attached table, is pinned whole.
-  if (list && (counted.total <= COUNT_CACHED_LIST_CAP || attached)) ctx.noteListing?.({ resource, filters: filters ?? [], order: { kind: "count" } });
+  if (list && (counted.total <= COUNT_CACHED_LIST_CAP || attached)) noteShownRows(ctx, { resource, filters: filters ?? [], order: { kind: "count" } }, counted.total);
   return {
     resource,
     ...(snapshot ? logWindowCoverage(snapshot) : {}),
@@ -2060,6 +2060,23 @@ export function liveSignInResult(ctx: IntuneChatToolContext, tool: string, param
   };
 }
 
+/**
+ * Notes the rows a read showed, with their ids in display order and the
+ * cache revision, read now: the next question's pinned rows are the ones the
+ * admin saw, even if a refresh replaces the cache before the answer ends.
+ */
+function noteShownRows(ctx: IntuneChatToolContext, shown: DistributiveOmit<ChatListing, "ids" | "total" | "revision">, total: number): void {
+  if (!ctx.noteListing) return;
+  const window = "window" in shown ? shown.window : undefined;
+  // A page needs its own positions; a whole list needs one id more than a context keeps, to tell it is over the cap.
+  const limit = window && window.rows <= CONTEXT_ID_LIMIT ? window.offset + window.rows : CONTEXT_ID_LIMIT + 1 + (window?.offset ?? 0);
+  const ordered = ctx.store.graphCacheIds({ tenantId: ctx.tenantId, resource: shown.resource, filters: shown.filters, order: shown.order, limit });
+  const ids = window ? ordered.slice(window.offset) : ordered;
+  ctx.noteListing({ ...shown, ids, total, revision: ctx.store.graphCacheRevision(ctx.tenantId, shown.resource) ?? {} } as ChatListing);
+}
+
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+
 /** Says in a cache result that the host limited it to an earlier answer's rows; the ids themselves stay with the host. */
 function pinnedRowsNote(ctx: IntuneChatToolContext, resource: GraphCacheResourceKind): Record<string, unknown> {
   if (ctx.pinnedRows?.resource !== resource) return {};
@@ -2088,6 +2105,8 @@ export function withPinnedRows(ctx: IntuneChatToolContext, pin: { resource: Grap
   const store = Object.create(base) as IntelligenceSqliteStore;
   store.countGraphCache = (input) => base.countGraphCache(applies(input) ? { ...input, ids: within(input.ids) } : input);
   store.queryGraphCache = (input) => base.queryGraphCache(applies(input) ? { ...input, ids: within(input.ids) } : input);
+  // The rows a read under the pin showed, for the next question's context.
+  store.graphCacheIds = (input) => base.graphCacheIds(input.tenantId === ctx.tenantId && input.resource === pin.resource ? { ...input, ids: within(input.ids) } : input);
   // Only the total is read from it here: the rows of the resource the read could match.
   store.aggregateGraphResource = (tenantId, resource) => applies({ tenantId, resource })
     ? { total: base.countGraphCache({ tenantId, resource, ids: [...pin.ids] }).total, breakdowns: {} }
@@ -2182,7 +2201,7 @@ export function cacheListResult(ctx: IntuneChatToolContext, tool: string, params
       }
       // The admin sees every matching row in the table, so a later "these" means all of them.
       // A sorted table shows every row in the read's order: one window over the whole sorted match.
-      else ctx.noteListing?.(sort ? { resource, filters: filters ?? [], order: { kind: "query", sort }, window: { offset: 0, rows: total } } : { resource, filters: filters ?? [], order: { kind: "count" } });
+      else noteShownRows(ctx, sort ? { resource, filters: filters ?? [], order: { kind: "query", sort }, window: { offset: 0, rows: total } } : { resource, filters: filters ?? [], order: { kind: "count" } }, total);
       return attached;
     },
   };
