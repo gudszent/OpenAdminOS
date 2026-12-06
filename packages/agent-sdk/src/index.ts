@@ -4936,8 +4936,9 @@ export interface RunLlmApi {
    * The context window in tokens that a request to `model` gets, when the
    * provider can report it. `undefined` means unknown, and callers then send
    * the request without a size check. Hosted providers leave this out.
+   * `signal` stops the lookup, which then answers undefined.
    */
-  contextWindow?(model?: string): Promise<number | undefined>;
+  contextWindow?(model?: string, options?: { signal?: AbortSignal }): Promise<number | undefined>;
   /**
    * Text this adapter appends to every system prompt, after a blank line
    * (for example approved self-training instructions). Size checks count it.

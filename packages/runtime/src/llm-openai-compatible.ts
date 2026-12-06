@@ -61,9 +61,10 @@ export interface OpenAiCompatibleServer {
   stringErrors?: boolean;
   /**
    * The context window, in tokens, the server runs `model` with, or
-   * undefined when it does not say. Becomes the adapter's `contextWindow`.
+   * undefined when it does not say. Becomes the adapter's `contextWindow`;
+   * `signal` is the caller's, and stops the lookup.
    */
-  contextWindow?: (endpoint: string, model: string) => Promise<number | undefined>;
+  contextWindow?: (endpoint: string, model: string, signal?: AbortSignal) => Promise<number | undefined>;
 }
 
 export interface OpenAiCompatibleFailure {
@@ -241,9 +242,9 @@ export function createOpenAiCompatibleLlm(
     defaultModel,
     streamsIncrementally: true,
     ...(readContextWindow ? {
-      contextWindow: async (model?: string) => {
+      contextWindow: async (model?: string, options?: { signal?: AbortSignal }) => {
         const name = model ?? defaultModel;
-        return name ? readContextWindow(endpoint, name) : undefined;
+        return name ? readContextWindow(endpoint, name, options?.signal) : undefined;
       },
     } : {}),
     async complete(opts: LlmOptions): Promise<LlmCompletion> {

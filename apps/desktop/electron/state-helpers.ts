@@ -1456,7 +1456,7 @@ export function withSelfTrainingOverlay(base: RunLlmApi, overlay: string): RunLl
     get streamsIncrementally() {
       return base.streamsIncrementally;
     },
-    ...(base.contextWindow ? { contextWindow: (model?: string) => base.contextWindow!(model) } : {}),
+    ...(base.contextWindow ? { contextWindow: (model?: string, options?: { signal?: AbortSignal }) => base.contextWindow!(model, options) } : {}),
     // The run's size check counts this, so it sees the request as sent.
     systemSuffix: [base.systemSuffix, overlay].filter(Boolean).join("\n\n"),
     complete: (options) => base.complete({ ...options, system: composeSystem(options.system) }),

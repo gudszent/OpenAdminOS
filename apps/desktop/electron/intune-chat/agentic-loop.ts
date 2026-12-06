@@ -1123,7 +1123,9 @@ export async function runAgenticChat(
         // Rule (c) needs the provider's context window: looked up once per run, and only when rules (a) and (b) leave it to decide.
         if (covered && listed.complete && input.providerIsLocal && !rowLimit) {
           const model = input.model ?? input.llm.defaultModel;
-          const contextWindow = await resolveContextWindow(input.llm, model);
+          const contextWindow = await resolveContextWindow(input.llm, model, input.signal);
+          // Stop during a stalled lookup ends the turn here, not after it.
+          assertNotCancelled(input.signal);
           rowLimit = { tokens: resultRowTokenLimit({ providerIsLocal: true, ...(model ? { model } : {}), ...(contextWindow ? { contextWindow } : {}) }) };
         }
         rowTokenLimit = rowLimit?.tokens;

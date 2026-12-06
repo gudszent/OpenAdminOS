@@ -4113,6 +4113,24 @@ describe("Ollama context for an unpinned model", () => {
     }
   });
 
+  it("stops its context window lookup when the caller's signal aborts", async () => {
+    const original = globalThis.fetch;
+    // Ollama never answers /api/show; only the signal ends the request.
+    globalThis.fetch = ((_input: string | URL, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
+    })) as typeof fetch;
+    try {
+      const llm = createOllamaLlm({ endpoint: "http://127.0.0.1:11434", defaultModel: "stalled" });
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(), 50);
+      const started = Date.now();
+      assert.equal(await llm.contextWindow?.(undefined, { signal: controller.signal }), undefined);
+      assert.ok(Date.now() - started < 1000, `took ${Date.now() - started} ms`);
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
   it("keeps the pin the size check saw when the adapter's own lookup fails", async () => {
     const original = globalThis.fetch;
     let shows = 0;

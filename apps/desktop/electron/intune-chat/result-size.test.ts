@@ -258,7 +258,7 @@ describe("large results never reach a model request (sentinel)", () => {
     answer: RegExp;
   }
 
-  async function withApp(c: Case, run: (app: { store: AppStateStore; prompts: string[]; script: (replies: unknown[]) => void }) => Promise<void>, options: { mode?: "auto" | "always-deterministic"; contextWindow?: number } = {}) {
+  async function withApp(c: Case, run: (app: { store: AppStateStore; prompts: string[]; script: (replies: unknown[]) => void }) => Promise<void>, options: { mode?: "auto" | "always-deterministic"; contextWindow?: number; contextWindowLookup?: RunLlmApi["contextWindow"] } = {}) {
     const dir = await mkdtemp(join(tmpdir(), "openadminos-result-size-app-"));
     const statePath = join(dir, "state.json");
     await writeFile(statePath, JSON.stringify({
@@ -284,7 +284,7 @@ describe("large results never reach a model request (sentinel)", () => {
       llmFactory: () => ({
         available: true, defaultModel: c.provider.model,
         // A small window, so the local 4B's measured share of it is below these rows. Hosted adapters report none.
-        ...(c.provider.local ? { contextWindow: async () => options.contextWindow ?? 2_000 } : {}),
+        ...(c.provider.local ? { contextWindow: options.contextWindowLookup ?? (async () => options.contextWindow ?? 2_000) } : {}),
         async complete(options) {
           prompts.push(`${options.system ?? ""}\n${options.prompt}`);
           return { text: replies[Math.min(reply++, replies.length - 1)]!, model: c.provider.model };
@@ -493,6 +493,43 @@ describe("large results never reach a model request (sentinel)", () => {
       assert.match(toModel, /"groups":\{"userType":\{"Member":30\}\},"comparison":\{"userType":\{"Member":30,"not reported":3\}\}/);
       assert.doesNotMatch(toModel, /withheldGroups/);
     });
+  });
+
+  it("Stop during a stalled context window lookup ends the Chat turn promptly (Astra A2b)", { timeout: 10_000 }, async () => {
+    const controller = new AbortController();
+    let lookupSignal: AbortSignal | undefined;
+    // The provider never answers the lookup on its own; only its signal ends it.
+    const stalled: RunLlmApi["contextWindow"] = (_model, lookup) => {
+      lookupSignal = lookup?.signal;
+      setTimeout(() => controller.abort(), 20);
+      return new Promise<undefined>((resolve) => lookup?.signal?.addEventListener("abort", () => resolve(undefined), { once: true }));
+    };
+    await withApp(cases[0]!, async ({ store, prompts, script }) => {
+      script([{ kind: "tenant", sources: [], tool: "count_cached", params: cases[0]!.call }, { final: true, answer: "Model answer." }]);
+      const started = Date.now();
+      const result = await store.streamIntuneChatMessage({ content: cases[0]!.question }, () => {}, { signal: controller.signal });
+      assert.equal(result.assistantMessage.status, "cancelled", result.assistantMessage.content);
+      assert.ok(Date.now() - started < 5_000, "the turn ended at Stop");
+      assert.equal(lookupSignal?.aborted, true, "the adapter's lookup got the Chat signal");
+      assert.equal(prompts.length, 1, "no model call after Stop");
+    }, { contextWindowLookup: stalled });
+  });
+
+  it("Stop ends the turn even when the provider ignores the lookup's signal (Astra A2b round 2)", { timeout: 10_000 }, async () => {
+    const controller = new AbortController();
+    // The lookup never settles and never reads its signal.
+    const ignoring: RunLlmApi["contextWindow"] = () => {
+      setTimeout(() => controller.abort(), 20);
+      return new Promise<undefined>(() => {});
+    };
+    await withApp(cases[0]!, async ({ store, prompts, script }) => {
+      script([{ kind: "tenant", sources: [], tool: "count_cached", params: cases[0]!.call }, { final: true, answer: "Model answer." }]);
+      const started = Date.now();
+      const result = await store.streamIntuneChatMessage({ content: cases[0]!.question }, () => {}, { signal: controller.signal });
+      assert.equal(result.assistantMessage.status, "cancelled", result.assistantMessage.content);
+      assert.ok(Date.now() - started < 5_000, "the turn ended at Stop");
+      assert.equal(prompts.length, 1, "no model call after Stop");
+    }, { contextWindowLookup: ignoring });
   });
 
   /**

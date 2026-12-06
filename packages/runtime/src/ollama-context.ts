@@ -31,6 +31,8 @@ export interface OllamaContextWindowOptions {
   appRaisesNumCtx?: boolean;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  /** The caller's signal: aborting it ends the lookup, which then answers undefined. */
+  signal?: AbortSignal;
   /** Receives a successful /api/show reading, so the adapter can reuse it. */
   onShow?: (show: OllamaShowContext) => void;
 }
@@ -359,7 +361,7 @@ export async function readOllamaContextWindow(
     try {
       const response = await fetchImpl(url, {
         ...init,
-        signal: AbortSignal.timeout(options.timeoutMs ?? LOOKUP_TIMEOUT_MS),
+        signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(options.timeoutMs ?? LOOKUP_TIMEOUT_MS)]) : AbortSignal.timeout(options.timeoutMs ?? LOOKUP_TIMEOUT_MS),
         redirect: modelServerRedirect(url),
       });
       return response.ok ? await response.json() : undefined;

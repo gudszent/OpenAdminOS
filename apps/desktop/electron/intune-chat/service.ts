@@ -3267,7 +3267,7 @@ export class IntuneChatService {
     }
 
     const answerGeneratedAt = new Date().toISOString();
-    const rowTokenLimit = await this.computedRowTokenLimit(provider, providerId, selectedModel, structured);
+    const rowTokenLimit = await this.computedRowTokenLimit(provider, providerId, selectedModel, structured, options.signal);
     const readPack = () => pinnedPack(store, tenant.id, pin, chatBudget.limitPerResource, () => { pinUse.pack = true; }, {
       cacheStatus: store.getGraphCacheStatus(tenant.id, [...GRAPH_CACHE_RESOURCES]),
       // Only for a tenant or mixed question whose resource this tenant grants: a docs answer never carries cached device facts.
@@ -3487,7 +3487,7 @@ export class IntuneChatService {
           refersBack: followUpPlanningText(content, followUp?.previousQuestion) !== content,
           maxSampleRows: chatBudget.answerPackLimits.maxSampleRowsPerResource ?? 20,
           codeAnswer: !noTenant && answerPlan?.sources.kind !== "docs" && !input.workspaceContext,
-          rowTokenLimit: packRowTokenLimit(provider?.isLocal === true, llm, selectedModel),
+          rowTokenLimit: packRowTokenLimit(provider?.isLocal === true, llm, selectedModel, options.signal),
           ...(options.signal ? { signal: options.signal } : {}),
         });
         // A stop during the probe ends the answer before any model call.
@@ -4012,13 +4012,13 @@ export class IntuneChatService {
    * (result-size.ts rule c): a list over it is shown as a table only. Read
    * only for a question code computes; hosted providers have none yet.
    */
-  private async computedRowTokenLimit(provider: { isLocal?: boolean } | undefined, providerId: ProviderId, model: string | undefined, structured: StructuredQuery | undefined): Promise<number | undefined> {
+  private async computedRowTokenLimit(provider: { isLocal?: boolean } | undefined, providerId: ProviderId, model: string | undefined, structured: StructuredQuery | undefined, signal?: AbortSignal): Promise<number | undefined> {
     if (!structured || structured.kind !== "count" || provider?.isLocal !== true) return undefined;
     // The lookup sends no tenant data: it asks the provider for the model's context window.
     const llm = await this.host.buildLlm(providerId, model).catch(() => undefined);
     if (!llm) return undefined;
     const name = model ?? llm.defaultModel;
-    const contextWindow = await resolveContextWindow(llm, name);
+    const contextWindow = await resolveContextWindow(llm, name, signal);
     return resultRowTokenLimit({ providerIsLocal: true, ...(name ? { model: name } : {}), ...(contextWindow ? { contextWindow } : {}) });
   }
 
@@ -5211,13 +5211,13 @@ async function packResultSize(input: {
 }
 
 /** The local model's row budget for the answer pack (rule c), read from the provider once and only when needed. */
-function packRowTokenLimit(providerIsLocal: boolean, llm: RunLlmApi, selectedModel: string | undefined): () => Promise<number | undefined> {
+function packRowTokenLimit(providerIsLocal: boolean, llm: RunLlmApi, selectedModel: string | undefined, signal?: AbortSignal): () => Promise<number | undefined> {
   let limit: Promise<number | undefined> | undefined;
   return () => (limit ??= (async () => {
     if (!providerIsLocal) return undefined;
     // The lookup sends no tenant data: it asks the provider for the model's context window.
     const model = selectedModel ?? llm.defaultModel;
-    const contextWindow = await resolveContextWindow(llm, model);
+    const contextWindow = await resolveContextWindow(llm, model, signal);
     return resultRowTokenLimit({ providerIsLocal: true, ...(model ? { model } : {}), ...(contextWindow ? { contextWindow } : {}) });
   })());
 }

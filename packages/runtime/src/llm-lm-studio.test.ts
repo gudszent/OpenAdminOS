@@ -862,6 +862,13 @@ describe("createLmStudioLlm contextWindow", () => {
       const aborted = Date.now();
       assert.equal(await readLmStudioLoadedContextWindow(server.endpoint, "m", controller.signal), undefined);
       assert.ok(Date.now() - aborted < 1000);
+
+      // Through the adapter, as Chat asks for it: the caller's signal reaches the lookup.
+      const chat = new AbortController();
+      setTimeout(() => chat.abort(), 50);
+      const stopped = Date.now();
+      assert.equal(await createLmStudioLlm({ endpoint: server.endpoint, defaultModel: "m" }).contextWindow?.("m", { signal: chat.signal }), undefined);
+      assert.ok(Date.now() - stopped < 1000);
     } finally {
       await server.close();
     }

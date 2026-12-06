@@ -34,7 +34,7 @@ const LM_STUDIO: OpenAiCompatibleServer = {
   stringErrors: true,
   // Owner decision (2026-12-06): this window feeds Chat's large-result rule
   // only. Agent runs on LM Studio keep no pre-send size check, as before.
-  contextWindow: (endpoint, model) => (isAgentRunLookup() ? Promise.resolve(undefined) : readLmStudioLoadedContextWindow(endpoint, model)),
+  contextWindow: (endpoint, model, signal) => (isAgentRunLookup() ? Promise.resolve(undefined) : readLmStudioLoadedContextWindow(endpoint, model, signal)),
 };
 
 /** Room left for the answer when the caller sets no token limit. */

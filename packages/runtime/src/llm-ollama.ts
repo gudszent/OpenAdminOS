@@ -96,10 +96,10 @@ export function createOllamaLlm(options: OllamaProviderOptions = {}): RunLlmApi 
     streamsIncrementally: true,
     // The retry below raises num_ctx for a model without a pinned one, so
     // that model's maximum is its limit; a pinned num_ctx is the limit.
-    contextWindow: (model) => {
+    contextWindow: (model, lookup) => {
       const name = model ?? defaultModel;
       return readOllamaContextWindow(endpoint, name, {
-        appRaisesNumCtx: true, timeoutMs: lookupTimeoutMs,
+        appRaisesNumCtx: true, timeoutMs: lookupTimeoutMs, ...(lookup?.signal ? { signal: lookup.signal } : {}),
         // Kept for this adapter's requests: if their own lookup fails, the
         // pin the size check saw still holds.
         onShow: (show) => { if (name) checkedShows.set(name, show); },

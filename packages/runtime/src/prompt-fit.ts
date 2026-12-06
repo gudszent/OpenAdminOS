@@ -117,15 +117,24 @@ export function checkPromptFit(input: PromptFitInput): PromptFit {
 
 /**
  * Ask the provider for the model's context window. Any failure to answer
- * counts as unknown, so a lookup problem never blocks a run.
+ * counts as unknown, so a lookup problem never blocks a run. `signal` is
+ * passed to the provider and ends the wait when it aborts, also with a
+ * provider that does not stop its own lookup: the answer is then unknown,
+ * and the caller checks its signal.
  */
-export async function resolveContextWindow(llm: RunLlmApi, model?: string): Promise<number | undefined> {
-  if (typeof llm.contextWindow !== "function") return undefined;
+export async function resolveContextWindow(llm: RunLlmApi, model?: string, signal?: AbortSignal): Promise<number | undefined> {
+  if (typeof llm.contextWindow !== "function" || signal?.aborted) return undefined;
+  let stop: (() => void) | undefined;
   try {
-    const value = await llm.contextWindow(model);
+    const lookup = llm.contextWindow(model, signal ? { signal } : undefined);
+    const value = signal
+      ? await Promise.race([lookup, new Promise<undefined>((resolve) => { stop = () => resolve(undefined); signal.addEventListener("abort", stop, { once: true }); })])
+      : await lookup;
     return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
   } catch {
     return undefined;
+  } finally {
+    if (stop) signal?.removeEventListener("abort", stop);
   }
 }
 
