@@ -314,9 +314,10 @@
                     "group-by-field",
                     "sort-by",
                     "correlate-stale-devices",
-                    "compact-conditional-access"
+                    "compact-conditional-access",
+                    "run-checks"
                   ],
-                  "description": "Built-in transforms. Adding more is a one-function change in @openadminos/runtime. Most transforms take a single `source` (Liquid expression resolving to an array); `correlate-stale-devices` takes `intuneSource` and `entraSource` instead. `compact-conditional-access` turns Graph Conditional Access policies into one short record each for model prompts. `group-by-age` accepts `pick` (field path kept per item instead of the item) and `fallbackTimestampField`."
+                  "description": "Built-in transforms. Adding more is a one-function change in @openadminos/runtime. Most transforms take a single `source` (Liquid expression resolving to an array); `correlate-stale-devices` takes `intuneSource` and `entraSource` instead. `compact-conditional-access` turns Graph Conditional Access policies into one short record each for model prompts. `group-by-age` accepts `pick` (field path kept per item instead of the item) and `fallbackTimestampField`. `run-checks` runs the listed built-in Checks over `source` and never fetches; its output is `{ results, titles }`, where only `titles` is meant for a model step. Older apps accept the manifest but fail the run with an unknown transform kind, so set minAppVersion to a build that has it."
                 },
                 "source": {
                   "description": "Liquid expression resolving to an array, e.g. \"{{ load_devices.output }}\". Used by all transforms except `correlate-stale-devices`."
@@ -339,9 +340,27 @@
                   "type": "integer",
                   "minimum": 1,
                   "description": "count-by-field: keep the n largest buckets, as { top, otherValues, otherCount }. Older apps ignore it and return every bucket."
+                },
+                "checks": {
+                  "type": "array",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "signins.failures-per-user-15m",
+                      "signins.failing-users-per-ip-15m",
+                      "devices.noncompliant-by-os-version"
+                    ]
+                  },
+                  "description": "run-checks: built-in check ids. Each check's service must be in descriptor.services and its licence within descriptor.requiresEntraTier."
                 }
               },
               "allOf": [
+                {
+                  "if": { "properties": { "kind": { "const": "run-checks" } }, "required": ["kind"] },
+                  "then": { "required": ["source", "checks"] }
+                },
                 {
                   "if": { "properties": { "kind": { "const": "compact-conditional-access" } }, "required": ["kind"] },
                   "then": { "required": ["source"] }

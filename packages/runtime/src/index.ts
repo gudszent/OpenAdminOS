@@ -751,6 +751,8 @@ async function createPhaseHandle(
   const ctx: RunContext = {
     signal: input.signal,
     agent: toAgentDefinition(input.agent),
+    runId: input.run.id,
+    ...(input.run.tenantId ? { tenantId: input.run.tenantId } : {}),
     providerId: input.providerId,
     model: input.model,
     graph: input.run.dryRun ? dryRunGraph(graph) : graph,

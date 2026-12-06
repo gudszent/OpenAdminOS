@@ -63,6 +63,12 @@ export interface CheckCoverage {
  * `access.grantedScopes`; omitting it means a tenant connected before grants
  * were recorded, which grants every default part.
  *
+ * Exception: an agent's `run-checks` step omits `grantedScopes`. Its rows come
+ * only from a successful, fully paged Graph read in the same run, and access
+ * is enforced at manifest parse (`services`, `requiresEntraTier`) and at run
+ * preflight. Passing the recorded grants there would mark checks not
+ * evaluated, for example for a partly granted part, over rows that were read.
+ *
  * Field values are compared strictly by type. The cache and store projections
  * keep Graph's JSON types, so `status.errorCode` arrives as a number; a string
  * "0" is not 0 and counts as failed.

@@ -4988,6 +4988,11 @@ export interface RunContext {
   /** Host cancellation. Check before starting additional work. */
   signal?: AbortSignal;
   agent: AgentDefinition;
+  // TODO(ugur): confirm the public names `runId` and `tenantId` on RunContext.
+  /** The run's id. Built-in Checks record it as the revision of the rows. */
+  runId?: string;
+  /** The organization (tenant) the run reads. Absent for runs without one. */
+  tenantId?: string;
   providerId: ProviderId;
   model?: string;
   graph: RunGraphApi;

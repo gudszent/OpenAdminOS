@@ -37,6 +37,15 @@ import {
   type ServiceId,
 } from "@openadminos/agent-sdk";
 
+import {
+  BUILT_IN_CHECKS,
+  builtInCheck,
+  gateCheck,
+  partForResource,
+  runChecks,
+  type CheckResult,
+} from "@openadminos/checks";
+
 import { PROMPT_INSTRUCTION_ROOTS, renderDeep, renderTemplate, renderPromptTemplate, topBuckets, type TemplateContext } from "./template-engine.js";
 import { stripTenantDataFences, withTenantDataInstructions } from "./tenant-data.js";
 import { compactConditionalAccessPolicies } from "./ca-compact.js";
@@ -197,7 +206,44 @@ export function parseAgentTemplate(source: string): AgentTemplate {
       );
     }
   }
+  assertChecksFitAgent(template, validated, "skills");
   return template;
+}
+
+/**
+ * A `run-checks` step may list only checks whose service the agent uses and
+ * whose licence its `requiresEntraTier` covers, so run preflight already
+ * refuses every organization the checks could not be evaluated for.
+ */
+function assertChecksFitAgent(template: AgentTemplate, skills: readonly TemplateStep[], path: string): void {
+  const services = manifestServices(template);
+  const tier = template.descriptor.requiresEntraTier ?? "free";
+  for (const [index, skill] of skills.entries()) {
+    const skillPath = `${path}[${index}]`;
+    if (skill.format === "map") {
+      assertChecksFitAgent(template, skill.settings.do, `${skillPath}.settings.do`);
+      continue;
+    }
+    if (skill.format !== "transform" || skill.settings.kind !== "run-checks") continue;
+    for (const [checkIndex, id] of (skill.settings.checks as string[]).entries()) {
+      const check = builtInCheck(id)!;
+      const checkPath = `${skillPath}.settings.checks[${checkIndex}]`;
+      const service = partForResource(check.resource)?.service;
+      if (!service || !services.includes(service as ServiceId)) {
+        throw new ManifestValidationError(
+          checkPath,
+          `check "${id}" reads ${check.resource} from the ${service ?? "unknown"} service, which is not in the agent's services [${services.join(", ")}]`,
+        );
+      }
+      const gate = gateCheck(check, { entraTier: tier });
+      if (!gate.allowed && gate.reason === "licence-below-tier") {
+        throw new ManifestValidationError(
+          checkPath,
+          `check "${id}" needs ${gate.requiredLicence ?? "a higher licence"}, above the agent's requiresEntraTier "${tier}"`,
+        );
+      }
+    }
+  }
 }
 
 function requireObject(obj: Record<string, unknown>, key: string): Record<string, unknown> {
@@ -246,6 +292,9 @@ function validateSkill(skill: Record<string, unknown>, path: string, isScript: b
       return skill as unknown as GraphStep;
     }
     case "transform":
+      if ((settings as Record<string, unknown>).kind === "run-checks") {
+        validateRunChecksSettings(settings as Record<string, unknown>, `${path}.settings`);
+      }
       return skill as unknown as TransformStep;
     case "llm":
       return skill as unknown as LlmStep;
@@ -269,6 +318,28 @@ function validateSkill(skill: Record<string, unknown>, path: string, isScript: b
         `${path}.format`,
         `unknown format: ${JSON.stringify(skill.format)}`,
       );
+  }
+}
+
+function validateRunChecksSettings(settings: Record<string, unknown>, path: string): void {
+  assertOnlyKnownKeys(settings, ["kind", "source", "checks"], path);
+  if (typeof settings.source !== "string" || settings.source.length === 0) {
+    throw new ManifestValidationError(`${path}.source`, "must be a non-empty string");
+  }
+  const checks = settings.checks;
+  if (!Array.isArray(checks) || checks.length === 0) {
+    throw new ManifestValidationError(`${path}.checks`, "must be a non-empty list of built-in check ids");
+  }
+  for (const [index, id] of checks.entries()) {
+    if (typeof id !== "string" || !builtInCheck(id)) {
+      throw new ManifestValidationError(
+        `${path}.checks[${index}]`,
+        `unknown check ${JSON.stringify(id)}. Built-in checks: ${BUILT_IN_CHECKS.map((check) => check.id).join(", ")}`,
+      );
+    }
+  }
+  if (new Set(checks).size !== checks.length) {
+    throw new ManifestValidationError(`${path}.checks`, "must not list a check twice");
   }
 }
 
@@ -1026,11 +1097,14 @@ async function runGraphSkill(
     !settings.query &&
     (!settings.select || settings.select.length === 0)
   ) {
+    const fetchedAt = new Date();
     const devices = await ctx.graph.listManagedDevices();
     ctx.log("info", `Loaded ${devices.length} managed devices.`);
+    GRAPH_READS.set(devices, { fetchedAt: isoSeconds(fetchedAt) });
     return devices as ManagedDeviceRecord[];
   }
 
+  const runTime = new Date();
   const query: Record<string, string> = {};
   if (settings.select && settings.select.length > 0) {
     query.$select = settings.select.join(",");
@@ -1053,6 +1127,7 @@ async function runGraphSkill(
   // responses (for example `GET /me`) still pass through unchanged.
   const unwrapped = unwrapGraphResponse(response);
   if (Array.isArray(unwrapped)) {
+    GRAPH_READS.set(unwrapped, { fetchedAt: isoSeconds(runTime) });
     ctx.log(
       "info",
       `Loaded ${unwrapped.length} items from ${settings.method} ${settings.path}.`,
@@ -1061,6 +1136,22 @@ async function runGraphSkill(
     ctx.log("info", `Loaded ${settings.method} ${settings.path}.`);
   }
   return unwrapped;
+}
+
+/**
+ * When and for which window each Graph step's rows were read, keyed by the
+ * rows array a later step receives as its `source`. A `run-checks` step uses
+ * it for the coverage of the rows and refuses any other array.
+ */
+interface GraphRead {
+  fetchedAt: string;
+  window?: { from: string; to: string };
+}
+const GRAPH_READS = new WeakMap<object, GraphRead>();
+
+/** ISO 8601 in UTC to the second, the form Graph `$filter` accepts. */
+function isoSeconds(date: Date): string {
+  return date.toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
 const MAX_GRAPH_AGENT_PAGES = 1_000;
@@ -1186,11 +1277,76 @@ async function runTransformSkill(
       return transformCorrelateStaleDevices(skill.id, settings, ctx);
     case "compact-conditional-access":
       return transformCompactConditionalAccess(skill.id, settings, ctx);
+    case "run-checks":
+      return transformRunChecks(skill.id, settings, ctx);
     default:
       throw new Error(
-        `transform "${skill.id}": unknown kind "${String(kind)}". Supported: group-by-age, filter-by-age, count-by-field, group-by-field, sort-by, correlate-stale-devices, compact-conditional-access.`,
+        `transform "${skill.id}": unknown kind "${String(kind)}". Supported: group-by-age, filter-by-age, count-by-field, group-by-field, sort-by, correlate-stale-devices, compact-conditional-access, run-checks.`,
       );
   }
+}
+
+// TODO(ugur): confirm the output names `results` and `titles`.
+export interface RunChecksOutput {
+  /**
+   * Full results with coverage and evidence, for `result.data`. Not meant to
+   * be sent to a model; LLM steps should use `titles`.
+   */
+  results: CheckResult[];
+  /**
+   * What a model step may read: per check its name, state and the
+   * code-written finding titles in rank order, or the none or not-evaluated
+   * message. No row values beyond what a title states.
+   */
+  titles: { check: string; state: CheckResult["state"]; titles?: string[]; message?: string }[];
+}
+
+/**
+ * Runs built-in Checks over rows an earlier step read. Never fetches. The
+ * source must be a Graph step's output as read: a failed read fails its own
+ * step and Graph steps page fully or fail, so those rows are complete and
+ * never capped. Any other array (a sort-by take, a template filter, a map
+ * binding) may be a partial set and is refused. Service and
+ * licence access were enforced at parse time against `services` and
+ * `requiresEntraTier`, and at run preflight against the organization, so
+ * no grants are passed here: the rows were already read.
+ */
+function transformRunChecks(
+  skillId: string,
+  settings: Record<string, unknown>,
+  ctx: RunContext,
+): RunChecksOutput {
+  const source = settings.source;
+  if (!Array.isArray(source)) {
+    throw new Error(`transform "${skillId}": run-checks expects "source" to resolve to an array.`);
+  }
+  const checks = settings.checks as string[];
+  const read = GRAPH_READS.get(source);
+  if (!read) {
+    throw new Error(
+      `transform "${skillId}": run-checks source must be a Graph step's output, such as "{{ load.output }}"; other arrays may hold only part of a read.`,
+    );
+  }
+  const revision = `${ctx.runId ?? "run"}@${read.fetchedAt}`;
+  const results = runChecks(checks, {
+    rows: source as Record<string, unknown>[],
+    coverage: {
+      organization: ctx.tenantId ?? "none",
+      revision,
+      ...(read.window ? { window: read.window } : {}),
+      capped: false,
+    },
+    access: {},
+  });
+  ctx.log("info", `Ran ${results.length} check${results.length === 1 ? "" : "s"} over ${source.length} rows.`);
+  return {
+    results,
+    titles: results.map((result) =>
+      result.state === "findings"
+        ? { check: result.check.name, state: result.state, titles: result.findings.map((finding) => finding.title) }
+        : { check: result.check.name, state: result.state, message: result.message },
+    ),
+  };
 }
 
 function transformGroupByField(
