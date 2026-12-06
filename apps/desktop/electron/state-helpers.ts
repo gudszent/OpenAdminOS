@@ -26,6 +26,7 @@ import type {
   GraphCacheResourceKind,
   GraphCacheResourceStatus,
   GraphCacheStatus,
+  GraphRequestPacing,
   IntuneChatConversation,
   IntuneChatMessage,
   IntuneChatToolTraceEntry,
@@ -49,6 +50,7 @@ import type {
 } from "@openadminos/agent-sdk";
 import type { RegistryIndexEntry } from "./registry-client.js";
 import type { IntelligenceSqliteStore } from "./intune-chat/sqlite-store.js";
+import { isReportPath } from "./intune-chat/report-pacer.js";
 import {
   GRAPH_CACHE_RESOURCES,
   buildAnswerPack,
@@ -1132,6 +1134,8 @@ export async function fetchGraphCachePages(
    * and the result is reported as capped instead of failing.
    */
   rowLimit?: number,
+  /** The tenant's reporting-API pacer; paces every /auditLogs/* attempt. */
+  reportPacing?: GraphRequestPacing,
 ): Promise<{
   rows: unknown[];
   pages: number;
@@ -1165,6 +1169,7 @@ export async function fetchGraphCachePages(
         : {}),
       ...(nextRequest.headers ? { headers: nextRequest.headers } : {}),
       ...(signal ? { signal } : {}),
+      ...(reportPacing && isReportPath(nextRequest.path) ? { pacing: reportPacing } : {}),
     });
     signal?.throwIfAborted();
     const page = unwrapGraphCollectionPage(response);

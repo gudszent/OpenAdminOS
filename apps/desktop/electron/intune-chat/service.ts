@@ -195,6 +195,7 @@ import {
   type DocsIndexPassage,
 } from "./chat-steps.js";
 import { TenantValueIndex } from "./tenant-values.js";
+import { ReportPacer } from "./report-pacer.js";
 import { chatModelFitFailure, guardModelFitLlm, loopFailureIssue, ModelFitOffers, ModelOverrideError, repeatedFailureIssue, resolveChatTurnProvider } from "./model-fit.js";
 import { usedTenantEvidence } from "../../src/shared/chat-steps.js";
 
@@ -600,6 +601,17 @@ export class IntuneChatService {
     }
   >();
   private refreshTail: Promise<unknown> = Promise.resolve();
+  /** One reporting-API pacer per tenant, shared by cache refresh and live collection. */
+  private readonly reportPacers = new Map<string, ReportPacer>();
+
+  private reportPacer(tenantId: string): ReportPacer {
+    let pacer = this.reportPacers.get(tenantId);
+    if (!pacer) {
+      pacer = new ReportPacer();
+      this.reportPacers.set(tenantId, pacer);
+    }
+    return pacer;
+  }
 
   async startGraphCachePreload(
     options: RefreshGraphCacheOptions = {},
@@ -1968,6 +1980,9 @@ export class IntuneChatService {
     const slots = new Array<GraphCacheRefreshResult["resources"][number] | undefined>(
       resources.length,
     );
+    const reportPacing = this.reportPacer(tenant.id).pacing(({ retryAfterMs }) => {
+      log("warn", `Microsoft is limiting sign-in and audit log requests; waiting ${Math.ceil(retryAfterMs / 1000)}s before the next one`);
+    });
 
     const refreshOne = async (resource: GraphCacheResourceKind, slot: number) => {
       const definition = definitionForResource(resource);
@@ -2016,6 +2031,7 @@ export class IntuneChatService {
           request.windowField
             ? complete ? GRAPH_CACHE_LOG_ROW_LIMIT : GRAPH_CACHE_ROW_LIMIT
             : undefined,
+          reportPacing,
         );
         // Optional properties (signInActivity needs Entra ID P1 and AuditLog.Read.All) are asked for, and
         // when Graph refuses the request for them, the refresh runs again without them; the cache schema
