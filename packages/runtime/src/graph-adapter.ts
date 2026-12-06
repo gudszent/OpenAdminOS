@@ -5,6 +5,7 @@ import { scopesFromAccessToken } from "./token-scopes.js";
 import { GraphAccessDeniedError, type GraphAccessContext } from "@openadminos/agent-sdk";
 import type {
   GraphRequestInput as SdkGraphRequestInput,
+  GraphRequestPacing,
   ManagedDeviceRecord,
   RunGraphApi,
   RunLogLevel,
@@ -287,6 +288,7 @@ export function createGraphAdapter(options: GraphAdapterOptions): RunGraphApi {
         accessContext: options.accessContext,
         writeAudit: options.writeAudit,
         unauditedWrites: options.unauditedWrites,
+        ...(input.pacing ? { pacing: input.pacing } : {}),
         ...(input.signal ? { signal: options.signal ? AbortSignal.any([options.signal, input.signal]) : input.signal } : {}),
       });
     },
@@ -348,6 +350,8 @@ interface GraphRequestInput {
    * user asked to stop rather than the network failing.
    */
   signal?: AbortSignal;
+  /** See SdkGraphRequestInput.pacing. */
+  pacing?: GraphRequestPacing;
 }
 
 /** What the requests of one call showed, for the audit result of a write. */
@@ -533,6 +537,17 @@ async function sendGraphRequest<T>(input: GraphRequestInput, exchange: GraphExch
     const token = typeof acquired === "string" ? acquired : acquired.accessToken;
     const grantedScopes = typeof acquired === "string" ? scopesFromAccessToken(token) : acquired.scopes ?? scopesFromAccessToken(token);
     if (input.signal?.aborted) throw new Error(GRAPH_REQUEST_CANCELLED);
+    // The pacer admits the attempt only now: everything from here to the
+    // fetch is synchronous, so a slow token cannot hold a slot and then
+    // send inside another caller's cooldown.
+    if (input.pacing) {
+      try {
+        await input.pacing.beforeAttempt(input.signal);
+      } catch (error) {
+        if (input.signal?.aborted) throw new Error(GRAPH_REQUEST_CANCELLED);
+        throw error;
+      }
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), input.timeoutMs);
     // Caller cancellation aborts the same controller the timeout uses;
@@ -609,7 +624,7 @@ async function sendGraphRequest<T>(input: GraphRequestInput, exchange: GraphExch
             },
           );
         }
-        await sleep(backoffMs(input.retryBackoffMs, attempt));
+        await sleep(backoffMs(input.retryBackoffMs, attempt), input.signal);
         continue;
       }
       if (input.log) {
@@ -723,9 +738,17 @@ async function sendGraphRequest<T>(input: GraphRequestInput, exchange: GraphExch
     const retryable =
       response.status === 429 ||
       (response.status >= 500 && idempotent);
+    const retryAfterHeader = response.headers.get("retry-after");
+    // With pacing the pacer owns the 429 wait: it hears the full Retry-After
+    // and holds the next attempt in beforeAttempt, so the adapter does not
+    // wait. Its own wait stays capped at MAX_RETRY_AFTER_SECONDS.
+    if (response.status === 429) {
+      input.pacing?.onThrottled((parseRetryAfter(retryAfterHeader, Infinity) ?? 2) * 1000);
+    }
     if (retryable && attempt < input.maxRetries) {
-      const retryAfter = parseRetryAfter(response.headers.get("retry-after")) ?? 2;
-      await sleep(retryAfter * 1000);
+      if (!(response.status === 429 && input.pacing)) {
+        await sleep((parseRetryAfter(retryAfterHeader) ?? 2) * 1000, input.signal);
+      }
       continue;
     }
 
@@ -917,17 +940,17 @@ function readString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
-function parseRetryAfter(value: string | null): number | undefined {
+function parseRetryAfter(value: string | null, maxSeconds = MAX_RETRY_AFTER_SECONDS): number | undefined {
   if (!value) return undefined;
   const asNumber = Number.parseFloat(value);
   if (Number.isFinite(asNumber)) {
-    return Math.min(Math.max(asNumber, 0), MAX_RETRY_AFTER_SECONDS);
+    return Math.min(Math.max(asNumber, 0), maxSeconds);
   }
   const asDate = Date.parse(value);
   if (Number.isFinite(asDate)) {
     return Math.min(
       Math.max(0, Math.ceil((asDate - Date.now()) / 1000)),
-      MAX_RETRY_AFTER_SECONDS,
+      maxSeconds,
     );
   }
   return undefined;
@@ -944,8 +967,26 @@ function backoffMs(base: number, attempt: number): number {
   return Math.min(base * 8, base * 2 ** (attempt - 1));
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
+/** Longest delay setTimeout honours; a longer one fires after 1 ms. */
+const MAX_TIMER_MS = 2_147_483_647;
+
+/** Waits `ms`; a caller abort ends the wait at once as a cancellation. */
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new Error(GRAPH_REQUEST_CANCELLED));
+  if (ms > MAX_TIMER_MS) {
+    return sleep(MAX_TIMER_MS, signal).then(() => sleep(ms - MAX_TIMER_MS, signal));
+  }
+  return new Promise((resolvePromise, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error(GRAPH_REQUEST_CANCELLED));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolvePromise();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function describe(error: unknown): string {

@@ -468,6 +468,141 @@ describe("cancellation while acquiring a Graph token", () => {
   });
 });
 
+describe("Graph throttling", () => {
+  it("reports the full 429 Retry-After to the pacing and leaves the wait to it", async () => {
+    const calls: RecordedCall[] = [];
+    const events: string[] = [];
+    const adapter = createGraphAdapter({
+      tokenProvider: async () => "t",
+      fetchImpl: mockFetch(
+        [
+          // Above the 60-second cap of the adapter's own wait.
+          new Response("slow down", { status: 429, headers: { "retry-after": "120" } }),
+          jsonResponse({ value: [] }),
+        ],
+        calls,
+      ),
+    });
+    const started = Date.now();
+    await adapter.request({
+      method: "GET",
+      path: "/auditLogs/signIns",
+      pacing: {
+        beforeAttempt: async () => { events.push("attempt"); },
+        onThrottled: (retryAfterMs) => { events.push(`throttled ${retryAfterMs}`); },
+      },
+    });
+    assert.deepEqual(events, ["attempt", "throttled 120000", "attempt"]);
+    assert.equal(calls.length, 2);
+    assert.ok(Date.now() - started < 1000, "the adapter did not wait out Retry-After itself");
+  });
+
+  it("admits an attempt only once its token is ready, so a slow token never sends inside a cooldown", async () => {
+    // A pacer like the desktop's, scaled down: two attempts per 300 ms and
+    // no attempt while a 429 cooldown runs.
+    const limit = 2;
+    const windowMs = 300;
+    const sent: number[] = [];
+    let cooldownUntil = 0;
+    const pacing = {
+      beforeAttempt: async () => {
+        for (;;) {
+          const now = Date.now();
+          while (sent.length > 0 && sent[0]! <= now - windowMs) sent.shift();
+          const wait = Math.max(cooldownUntil - now, sent.length < limit ? 0 : sent[0]! + windowMs - now);
+          if (wait <= 0) {
+            sent.push(now);
+            return;
+          }
+          await new Promise((resolve) => setTimeout(resolve, wait));
+        }
+      },
+      onThrottled: (retryAfterMs: number) => {
+        cooldownUntil = Math.max(cooldownUntil, Date.now() + retryAfterMs);
+      },
+    };
+    const fetches: Array<{ path: string; at: number; status: number }> = [];
+    let throttled = false;
+    const fetchImpl = (async (input: string | URL) => {
+      const path = new URL(String(input)).pathname;
+      const status = path.endsWith("/fast") && !throttled ? 429 : 200;
+      if (status === 429) throttled = true;
+      fetches.push({ path, at: Date.now(), status });
+      return status === 429
+        ? new Response("slow down", { status, headers: { "retry-after": "0.4" } })
+        : jsonResponse({ value: [] });
+    }) as typeof fetch;
+    let releaseToken!: () => void;
+    const tokenReady = new Promise<void>((resolve) => { releaseToken = resolve; });
+    const slow = createGraphAdapter({ tokenProvider: async () => (await tokenReady, "t"), fetchImpl });
+    const fast = createGraphAdapter({ tokenProvider: async () => "t", fetchImpl });
+
+    const slowRequest = slow.request({ method: "GET", path: "/auditLogs/slow", pacing });
+    const fastRequest = fast.request({ method: "GET", path: "/auditLogs/fast", pacing });
+    while (!throttled) await new Promise((resolve) => setTimeout(resolve, 1));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    releaseToken();
+    await Promise.all([slowRequest, fastRequest]);
+
+    const throttledAt = fetches.find((f) => f.status === 429)!.at;
+    const after = fetches.filter((f) => f.at >= throttledAt && f.status !== 429);
+    assert.equal(after.length, 2, "both callers sent after the 429");
+    for (const f of after) assert.ok(f.at >= throttledAt + 400 - 2, `${f.path} sent ${f.at - throttledAt} ms into a 400 ms cooldown`);
+    for (const f of fetches) {
+      assert.ok(fetches.filter((g) => g.at >= f.at && g.at < f.at + windowMs).length <= limit);
+    }
+  });
+
+  it("waits out a retry delay longer than one timer allows without waking early, and stops at once", async () => {
+    const warnings: Error[] = [];
+    const onWarning = (warning: Error) => warnings.push(warning);
+    process.on("warning", onWarning);
+    try {
+      let fetches = 0;
+      const controller = new AbortController();
+      const adapter = createGraphAdapter({
+        tokenProvider: async () => "t",
+        retryBackoffMs: 3_000_000_000,
+        fetchImpl: (async () => {
+          fetches += 1;
+          throw new TypeError("network down");
+        }) as typeof fetch,
+      });
+      const request = adapter.request({ method: "GET", path: "/users", signal: controller.signal });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      assert.equal(fetches, 1, "no retry before the delay ends");
+      const stoppedAt = Date.now();
+      controller.abort();
+      await assert.rejects(request, /Graph request cancelled/);
+      assert.ok(Date.now() - stoppedAt < 100);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(warnings.map((w) => w.name), []);
+    } finally {
+      process.off("warning", onWarning);
+    }
+  });
+
+  it("ends the internal 429 wait as soon as the request is stopped", async () => {
+    const calls: RecordedCall[] = [];
+    const controller = new AbortController();
+    const adapter = createGraphAdapter({
+      tokenProvider: async () => "t",
+      fetchImpl: mockFetch(
+        [new Response("slow down", { status: 429, headers: { "retry-after": "30" } })],
+        calls,
+      ),
+    });
+    const request = adapter.request({ method: "GET", path: "/auditLogs/signIns", signal: controller.signal });
+    while (calls.length === 0) await new Promise((resolve) => setTimeout(resolve, 1));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const stoppedAt = Date.now();
+    controller.abort();
+    await assert.rejects(request, /Graph request cancelled/);
+    assert.ok(Date.now() - stoppedAt < 100);
+    assert.equal(calls.length, 1);
+  });
+});
+
 describe("Graph write audit", () => {
   function recordingSink(events: unknown[], options: { failAttempted?: boolean; failResult?: boolean } = {}): GraphWriteAuditSink {
     return {

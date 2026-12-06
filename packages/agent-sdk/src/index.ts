@@ -4805,6 +4805,21 @@ export interface GraphRequestInput {
    * never mistaken for a transient network fault.
    */
   signal?: AbortSignal;
+  /**
+   * Host only; never crosses the agent sandbox. Paces every attempt of
+   * this request, retries included. With pacing, a 429 is reported to
+   * `onThrottled` and the adapter does not wait itself: the next
+   * `beforeAttempt` holds the retry until the pacer allows it.
+   */
+  pacing?: GraphRequestPacing;
+}
+
+/** Attempt boundary a host pacer puts around each Graph request attempt. */
+export interface GraphRequestPacing {
+  /** Resolves when the next attempt may be sent; rejects when `signal` aborts. */
+  beforeAttempt(signal?: AbortSignal): Promise<void>;
+  /** An attempt was answered with HTTP 429; `retryAfterMs` comes from `Retry-After`. */
+  onThrottled(retryAfterMs: number): void;
 }
 
 export interface LlmOptions {
