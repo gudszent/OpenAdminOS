@@ -1528,6 +1528,19 @@ export interface IntuneChatAgentSuggestion {
 }
 
 export interface ChatDataTable {
+  /**
+   * A heading written by code in place of the row count, for a table that is
+   * not a list of cached rows, such as a Checks table ("Failed sign-ins per
+   * user in 15 minutes · 3 findings").
+   */
+  title?: string;
+  /** Names the table within its message, so another table's rows can link to it. */
+  id?: string;
+  /**
+   * Per row, the rows of another table in the same message that support it:
+   * that table's `id` and the values of its `id` column. Null for a row with none.
+   */
+  rowLinks?: Array<{ table: string; ids: string[] } | null>;
   partial?: boolean;
   /**
    * Set when the rows were collected live from Microsoft Graph for this one

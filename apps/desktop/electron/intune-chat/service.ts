@@ -50,6 +50,7 @@ import {
   type IntuneChatInvestigationToolName,
   type IntuneChatMessage,
   type IntuneChatToolTraceEntry,
+  type ChatDataTable,
   type McpServerSummary,
   type ModelFitIssue,
   type IntuneChatProgressStep,
@@ -161,6 +162,7 @@ import {
   type FollowUpReference,
   type StructuredQuery,
 } from "./structured-question.js";
+import { answerWithChecks, checksRequests, type ChecksRequest } from "./checks-answer.js";
 import { liveCoverageText, missingValueLines, pinnedChangeLine, reReadLine } from "./count-answer.js";
 import {
   GRAPH_CACHE_RESOURCES,
@@ -2301,14 +2303,17 @@ export class IntuneChatService {
       ? ["managedDevices" as const]
       : voiceResourcesForQuestion(content);
     if (directResources && !planned.hasWriteIntent) planned.resources = directResources;
+    // A Checks question (a phrase of the closed list) is answered by code on every provider, with no model call.
+    const checks = followUp && !planned.hasWriteIntent ? checksRequests({ question: content, generatedAt: now, context: followUp.result, previousQuestion: followUp.previousQuestion, earlierShowedRows: earlierAnswerShowedRows(history), lastAnswer: lastAnswer(history) }) : undefined;
+    if (checks) planned.resources = [...new Set(checks.map((request) => request.resource))];
     // Attached workspace instructions ("exclude LAB- devices") are read by the model; code answers none of them.
     // Nor does code read a standing instruction earlier in the chat ("for the rest of this chat, exclude WIN-"):
     // once a model wrote an answer here, the conversation memory may hold one, so the model answers.
-    const structured = followUp && !planned.hasWriteIntent && !input.workspaceContext && !modelAnsweredBefore(history) ? planStructuredQuery({ question: content, generatedAt: now, ...(followUp.result ? { previous: followUp.result } : {}), store, tenantId: tenant.id, timestampLocale: this.host.timestampLocale }) : undefined;
+    const structured = !checks && followUp && !planned.hasWriteIntent && !input.workspaceContext && !modelAnsweredBefore(history) ? planStructuredQuery({ question: content, generatedAt: now, ...(followUp.result ? { previous: followUp.result } : {}), store, tenantId: tenant.id, timestampLocale: this.host.timestampLocale }) : undefined;
     if (structured) planned.resources = [structured.resource];
     // A follow-up no shape answered that points at the earlier rows ("which of these have encryption off?") is answered
     // by the loop on those rows; without kept rows the current data is re-read, and the answer says so.
-    const referenced = followUp && !structured && !planned.hasWriteIntent ? followUpReference({ question: content, generatedAt: now, ...(followUp.result ? { previous: followUp.result } : {}), ...(followUp.previousQuestion ? { previousQuestion: followUp.previousQuestion } : {}), earlierShowedRows: earlierAnswerShowedRows(history) }) : undefined;
+    const referenced = followUp && !checks && !structured && !planned.hasWriteIntent ? followUpReference({ question: content, generatedAt: now, ...(followUp.result ? { previous: followUp.result } : {}), ...(followUp.previousQuestion ? { previousQuestion: followUp.previousQuestion } : {}), earlierShowedRows: earlierAnswerShowedRows(history) }) : undefined;
     const reference = liveRowsKept(store, tenant.id, referenced);
     const pin = reference?.kind === "pin" ? reference : undefined;
     if (pin && !planned.resources.includes(pin.context.resource)) planned.resources = [...planned.resources, pin.context.resource];
@@ -2346,11 +2351,12 @@ export class IntuneChatService {
     // call, so no prose can contradict or pad the counts. The cache refreshes first, as for direct answers.
     // Always investigative keeps the loop the admin chose.
     const localCodeAnswer = provider?.isLocal === true && !roadmapQuestion && structured !== undefined && store.getChatInvestigationSettings().mode !== "always-agentic";
-    const lazyRefresh = toolsOffered && (!directResources || roadmapQuestion) && !planned.hasWriteIntent && !docsWithoutTenant && !localCodeAnswer;
+    const lazyRefresh = toolsOffered && (!directResources || roadmapQuestion) && !planned.hasWriteIntent && !docsWithoutTenant && !localCodeAnswer && !checks;
     const veto = docsWithoutTenant ? undefined : docsVeto(content, history);
     const answerPlan = await this.planAnswer({ content, planned, tenant, conversationId: conversation.id, toolsOffered, roadmapQuestion, modelClassifies: lazyRefresh, ...(veto ? { veto } : {}), ...(docsWithoutTenant ? { forceDocs: true } : {}), steps });
     const accessBlock = accessBlockTiming(restriction.blocked, answerPlan, lazyRefresh, noTenant);
-    let accessBlockedMessage = accessBlock.now;
+    // Checks gate each check on the organization's grants and licence, and say what is not evaluated and why.
+    let accessBlockedMessage = checks ? undefined : accessBlock.now;
     const provenance = new PromptProvenance();
 
     let refreshResult: GraphCacheRefreshResult | undefined;
@@ -2490,7 +2496,7 @@ export class IntuneChatService {
     // Attached workspace context is read by the model; no direct answer from the cache stands in for it.
     // Neither does one after a model answer, whose memory may hold a standing instruction code cannot apply.
     // A follow-up on pinned rows ("why are these devices noncompliant?") is answered on them, never by a direct answer over every device.
-    const directDeviceAnswer = !roadmapQuestion && !noTenant && !planned.hasWriteIntent && !accessBlockedMessage && answerPlan.sources.kind !== "docs" && !input.workspaceContext && !modelAnsweredBefore(history) && !pin
+    const directDeviceAnswer = !checks && !roadmapQuestion && !noTenant && !planned.hasWriteIntent && !accessBlockedMessage && answerPlan.sources.kind !== "docs" && !input.workspaceContext && !modelAnsweredBefore(history) && !pin
       ? codeAnswer() ?? await voiceDeviceEvidenceAnswer(content, cacheStatus, this.buildChatToolContext(tenant), answerGeneratedAt, () => {}, entry => { (toolTrace ??= []).push(entry); }, this.host.timestampLocale) ??
         voiceAppPlatformCountAnswer(
           content, cacheStatus,
@@ -2506,6 +2512,9 @@ export class IntuneChatService {
       responseModel = undefined;
     } else if (planned.hasWriteIntent) {
       assistantContent = writeIntentBlockedMessage(agentSuggestions);
+      responseModel = undefined;
+    } else if (checks) {
+      assistantContent = this.checksAnswer({ store, tenant, conversationId: conversation.id, requests: checks, steps, attach: loopAttachTable, trace: (entries) => { (toolTrace ??= []).push(...entries); } });
       responseModel = undefined;
     } else if (accessBlockedMessage) {
       assistantContent = accessBlockedMessage;
@@ -2987,15 +2996,18 @@ export class IntuneChatService {
     const planned = voiceContext?.planningQuestion ? planChatContext(voiceContext.planningQuestion) : planForFollowUp(content, followUp?.previousQuestion);
     const directResources = voiceDeviceEvidenceIntent(content) ? ["managedDevices" as const] : voiceResourcesForQuestion(content);
     if (directResources && !planned.hasWriteIntent) planned.resources = directResources;
+    // A Checks question (a phrase of the closed list) is answered by code on every provider, with no model call.
+    const checks = followUp && !planned.hasWriteIntent ? checksRequests({ question: content, generatedAt: now, context: followUp.result, previousQuestion: followUp.previousQuestion, earlierShowedRows: earlierAnswerShowedRows(history), lastAnswer: lastAnswer(history) }) : undefined;
+    if (checks) planned.resources = [...new Set(checks.map((request) => request.resource))];
     // Attached workspace instructions ("exclude LAB- devices") are read by the model; code answers none of them.
     // Nor does code read a standing instruction earlier in the chat ("for the rest of this chat, exclude WIN-"):
     // once a model wrote an answer here, the conversation memory may hold one, so the model answers.
-    const structured = followUp && !planned.hasWriteIntent && !input.workspaceContext && !modelAnsweredBefore(history) ? planStructuredQuery({ question: content, generatedAt: now, ...(followUp.result ? { previous: followUp.result } : {}), store, tenantId: tenant.id, timestampLocale: this.host.timestampLocale }) : undefined;
+    const structured = !checks && followUp && !planned.hasWriteIntent && !input.workspaceContext && !modelAnsweredBefore(history) ? planStructuredQuery({ question: content, generatedAt: now, ...(followUp.result ? { previous: followUp.result } : {}), store, tenantId: tenant.id, timestampLocale: this.host.timestampLocale }) : undefined;
     // Code answers this question exactly from one resource; nothing else is planned or refreshed for it.
     if (structured) planned.resources = [structured.resource];
     // A follow-up no shape answered that points at the earlier rows ("which of these have encryption off?") is answered
     // by the loop on those rows; without kept rows the current data is re-read, and the answer says so.
-    const referenced = followUp && !structured && !planned.hasWriteIntent ? followUpReference({ question: content, generatedAt: now, ...(followUp.result ? { previous: followUp.result } : {}), ...(followUp.previousQuestion ? { previousQuestion: followUp.previousQuestion } : {}), earlierShowedRows: earlierAnswerShowedRows(history) }) : undefined;
+    const referenced = followUp && !checks && !structured && !planned.hasWriteIntent ? followUpReference({ question: content, generatedAt: now, ...(followUp.result ? { previous: followUp.result } : {}), ...(followUp.previousQuestion ? { previousQuestion: followUp.previousQuestion } : {}), earlierShowedRows: earlierAnswerShowedRows(history) }) : undefined;
     const reference = liveRowsKept(store, tenant.id, referenced);
     const pin = reference?.kind === "pin" ? reference : undefined;
     if (pin && !planned.resources.includes(pin.context.resource)) planned.resources = [...planned.resources, pin.context.resource];
@@ -3056,14 +3068,15 @@ export class IntuneChatService {
     // call, so no prose can contradict or pad the counts. The cache refreshes first, as for direct answers.
     // Always investigative keeps the loop the admin chose.
     const localCodeAnswer = !options.voice && provider?.isLocal === true && !roadmapQuestion && structured !== undefined && store.getChatInvestigationSettings().mode !== "always-agentic";
-    const lazyRefresh = toolsOffered && (!directResources || roadmapQuestion) && !planned.hasWriteIntent && !docsWithoutTenant && !localCodeAnswer;
+    const lazyRefresh = toolsOffered && (!directResources || roadmapQuestion) && !planned.hasWriteIntent && !docsWithoutTenant && !localCodeAnswer && !checks;
     const veto = docsWithoutTenant ? undefined : docsVeto(content, history);
     // Voice keeps its own bounded tool set and no source plan; MCP tools are Chat only.
     const answerPlan = options.voice
       ? undefined
       : await this.planAnswer({ content, planned, tenant, conversationId: conversation.id, toolsOffered, roadmapQuestion, modelClassifies: lazyRefresh, ...(veto ? { veto } : {}), ...(docsWithoutTenant ? { forceDocs: true } : {}), steps });
     const accessBlock = accessBlockTiming(restriction.blocked, answerPlan, lazyRefresh, noTenant);
-    let accessBlockedMessage = accessBlock.now;
+    // Checks gate each check on the organization's grants and licence, and say what is not evaluated and why.
+    let accessBlockedMessage = checks ? undefined : accessBlock.now;
     const provenance = new PromptProvenance();
     const isCancelled = () => options.signal?.aborted === true;
     const finishCancelled = (): SendIntuneChatMessageResult => {
@@ -3396,7 +3409,7 @@ export class IntuneChatService {
     // Attached workspace context is read by the model; no direct answer from the cache stands in for it.
     // Neither does one after a model answer, whose memory may hold a standing instruction code cannot apply.
     // A follow-up on pinned rows is answered on them, never by a direct answer over every device.
-    const directVoiceAnswer = roadmapQuestion || noTenant || accessBlockedMessage || answerPlan?.sources.kind === "docs" || (!options.voice && input.workspaceContext) || modelAnsweredBefore(history) || pin
+    const directVoiceAnswer = checks || roadmapQuestion || noTenant || accessBlockedMessage || answerPlan?.sources.kind === "docs" || (!options.voice && input.workspaceContext) || modelAnsweredBefore(history) || pin
       ? undefined
       : codeAnswer() ?? await voiceDeviceEvidenceAnswer(
           content, cacheStatus, this.buildChatToolContext(tenant, options.signal), answerGeneratedAt,
@@ -3422,6 +3435,10 @@ export class IntuneChatService {
       emitDelta(assistantContent);
     } else if (planned.hasWriteIntent) {
       assistantContent = writeIntentBlockedMessage(agentSuggestions);
+      responseModel = undefined;
+      emitDelta(assistantContent);
+    } else if (checks) {
+      assistantContent = this.checksAnswer({ store, tenant, conversationId: conversation.id, requests: checks, steps, attach: loopAttachTable, trace: (entries) => { (toolTrace ??= []).push(...entries); } });
       responseModel = undefined;
       emitDelta(assistantContent);
     } else if (accessBlockedMessage) {
@@ -4012,6 +4029,31 @@ export class IntuneChatService {
   private computeStructured(store: IntelligenceSqliteStore, tenantId: string, query: StructuredQuery | undefined, generatedAt: string, rowTokenLimit?: number): ComputedResult | undefined {
     if (!query) return undefined;
     return computeStructuredResult({ store, tenantId, query, cacheStatus: store.getGraphCacheStatus(tenantId, [...GRAPH_CACHE_RESOURCES]), generatedAt, timestampLocale: this.host.timestampLocale, ...(rowTokenLimit !== undefined ? { rowTokenLimit } : {}) });
+  }
+
+  /**
+   * The code-written answer to a Checks question (checks-answer.ts): its
+   * text, with the findings as "Checks" tables the model never sees.
+   */
+  private checksAnswer(input: { store: IntelligenceSqliteStore; tenant: TenantRecord; conversationId: string; requests: readonly ChecksRequest[]; steps: ChatStepRecorder; attach: (table: ChatDataTable) => boolean; trace: (entries: IntuneChatToolTraceEntry[]) => void }): string {
+    const step = input.steps.start({ kind: "tool", title: "Running checks", origin: "device", originLabel: ON_DEVICE });
+    const answer = answerWithChecks({
+      store: input.store,
+      tenantId: input.tenant.id,
+      conversationId: input.conversationId,
+      // The recorded grants, as the service registry reads them. Only a verified P1 or P2 tier is passed: a Free or
+      // unknown one never blocks a check (owner decision 2026-12-06), as for live collection.
+      access: { grantedScopes: input.tenant.grantedScopes, ...(input.tenant.entraTier === "p1" || input.tenant.entraTier === "p2" ? { entraTier: input.tenant.entraTier } : {}) },
+      requests: input.requests,
+      timestampLocale: this.host.timestampLocale,
+    });
+    input.steps.finish(step, { detail: answer.detail });
+    input.trace(answer.trace);
+    // A table the answer's table limit leaves out is said, never dropped silently.
+    const dropped = answer.tables.filter((table) => !input.attach(table)).map((table) => table.title ?? table.filters);
+    return dropped.length
+      ? `${answer.content}\n\nChat attaches at most 3 tables to one answer, so ${dropped.length === 1 ? "this one was" : "these were"} not attached: ${dropped.join("; ")}. Ask to run checks on one of sign-ins or devices at a time to see ${dropped.length === 1 ? "it" : "them"}.`
+      : answer.content;
   }
 
   /**

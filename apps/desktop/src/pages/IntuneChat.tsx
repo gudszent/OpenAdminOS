@@ -4726,7 +4726,7 @@ function ChatMessageBubble({
         </div>
       ) : displayContent ? <AnswerBody message={message} content={displayContent} /> : null}
       {!progress && message.redaction ? <AnswerRedaction disclosure={message.redaction} /> : null}
-      {message.dataTables?.map((table, index) => <ChatAnswerTable key={index} table={table} />)}
+      {message.dataTables?.length ? <ChatAnswerTables tables={message.dataTables} /> : null}
       <AnswerSources trace={message.toolTrace ?? []} />
       {!progress && displayContent ? <SourceList message={message} content={displayContent} /> : null}
       {!progress && canBrowseCache && !multiTenant ? [...cacheSources.values()].map((source) => (
@@ -4879,17 +4879,75 @@ export function AnswerRedaction({ disclosure }: { disclosure: NonNullable<Intune
   );
 }
 
-export function ChatAnswerTable({ table }: { table: NonNullable<IntuneChatMessage["dataTables"]>[number] }) {
+type ChatTable = NonNullable<IntuneChatMessage["dataTables"]>[number];
+type ChatTableLink = NonNullable<NonNullable<ChatTable["rowLinks"]>[number]>;
+
+/**
+ * A message's tables. A row of one table can link to the rows of another
+ * that support it (a Checks finding and its evidence): the link opens that
+ * table showing those rows only.
+ */
+export function ChatAnswerTables({ tables }: { tables: ChatTable[] }) {
+  // Each click is a new request, so a finding clicked again after the table was collapsed opens it again.
+  const [linked, setLinked] = useState<{ link: ChatTableLink; request: number } | null>(null);
+  // A link opens a table of this message only; a row whose table was not attached gets no link.
+  const attached = useMemo(() => new Set(tables.flatMap((table) => (table.id ? [table.id] : []))), [tables]);
+  const open = useCallback((link: ChatTableLink) => setLinked((current) => ({ link, request: (current?.request ?? 0) + 1 })), []);
+  return (
+    <>
+      {tables.map((table, index) => (
+        <ChatAnswerTable
+          key={index}
+          table={table}
+          onRowLink={open}
+          linkTargets={attached}
+          {...(linked && table.id && linked.link.table === table.id ? { shownIds: linked.link.ids, showRequest: linked.request, onShowAll: () => setLinked(null) } : {})}
+        />
+      ))}
+    </>
+  );
+}
+
+export function ChatAnswerTable({ table, onRowLink, linkTargets: attachedTables, shownIds, showRequest, onShowAll }: { table: ChatTable; onRowLink?: (link: ChatTableLink) => void; linkTargets?: ReadonlySet<string>; shownIds?: string[]; showRequest?: number; onShowAll?: () => void }) {
   const [expanded, setExpanded] = useState(false);
   const [exportError, setExportError] = useState<string>();
+  const sectionRef = useRef<HTMLElement>(null);
   const refreshedAt = formatCacheRefreshTime(table.refreshedAt, { locale: "en-GB", timeZone: "UTC" });
   const freshness = refreshedAt === "before the last write" ? refreshedAt : `${refreshedAt ?? table.refreshedAt} UTC`;
-  // Live sign-ins were collected for this answer, not read from the cache.
-  const heading = `${table.totalCount.toLocaleString()} rows · ${table.resource} · ${table.liveCoverage ? "collected" : "cached"} ${freshness}`;
-  const columns = useMemo(() => table.columns.map((header, index) => ({
-    id: header, header, render: ({ cells }: { cells: string[] }) => cells[index],
-  })), [table.columns]);
-  const rows = useMemo(() => table.rows.slice(0, 200).map((cells, index) => ({ cells, index })), [table.rows]);
+  // Live sign-ins were collected for this answer, not read from the cache. A code-written title replaces the row count.
+  const heading = `${table.title ?? `${table.totalCount.toLocaleString()} rows · ${table.resource}`} · ${table.liveCoverage ? "collected" : "cached"} ${freshness}`;
+  const linkTargets = table.rowLinks?.map((link) => (link && attachedTables?.has(link.table) ? link : null));
+  const anyLink = linkTargets?.some(Boolean) ?? false;
+  const columns = useMemo(() => [
+    ...table.columns.map((header, index) => ({
+      id: header, header, render: ({ cells }: { cells: string[] }) => cells[index],
+    })),
+    ...(linkTargets && anyLink && onRowLink ? [{
+      id: "__rows", header: "Rows",
+      render: ({ index }: { cells: string[]; index: number }) => {
+        const link = linkTargets[index];
+        if (!link) return "";
+        const label = `Show ${link.ids.length} ${link.ids.length === 1 ? "row" : "rows"}`;
+        return (
+          <button type="button" className="text-[var(--color-accent)] underline" aria-label={`${label} behind finding ${index + 1}`} onClick={() => onRowLink(link)}>
+            {label}
+          </button>
+        );
+      },
+    }] : []),
+  ], [table.columns, linkTargets, anyLink, onRowLink]);
+  const idColumn = table.columns.indexOf("id");
+  const shown = useMemo(() => (shownIds && idColumn >= 0 ? new Set(shownIds) : undefined), [shownIds, idColumn]);
+  const rows = useMemo(() => table.rows
+    .map((cells, index) => ({ cells, index }))
+    .filter(({ cells }) => !shown || shown.has(cells[idColumn] ?? ""))
+    .slice(0, 200), [table.rows, shown, idColumn]);
+  // A link from another table opens this one on the linked rows.
+  useEffect(() => {
+    if (!shownIds) return;
+    setExpanded(true);
+    sectionRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [shownIds, showRequest]);
   const exportCsv = async () => {
     setExportError(undefined);
     try {
@@ -4906,7 +4964,7 @@ export function ChatAnswerTable({ table }: { table: NonNullable<IntuneChatMessag
     }
   };
   return (
-    <section className="my-3 min-w-0 rounded-md border border-[var(--color-border-soft)] p-3">
+    <section ref={sectionRef} className="my-3 min-w-0 rounded-md border border-[var(--color-border-soft)] p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <button type="button" className="text-left text-sm hover:underline" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
           {expanded ? "▾" : "▸"} {heading}
@@ -4922,7 +4980,12 @@ export function ChatAnswerTable({ table }: { table: NonNullable<IntuneChatMessag
       {expanded ? (
         <>
           <p className="my-2 break-words text-xs text-[var(--color-text-muted)]">{table.filters}</p>
-          {table.rows.length > rows.length ? (
+          {shown ? (
+            <p role="status" className="my-2 text-xs text-[var(--color-text-muted)]">
+              Showing the {rows.length.toLocaleString()} {rows.length === 1 ? "row" : "rows"} behind the selected finding.{" "}
+              <button type="button" className="text-[var(--color-accent)] underline" onClick={onShowAll}>Show all rows</button>
+            </p>
+          ) : table.rows.length > rows.length ? (
             <p className="my-2 text-xs text-[var(--color-text-muted)]">Showing the first 200 of {table.totalCount.toLocaleString()} rows. Export CSV for the full list.</p>
           ) : null}
           <div className="max-h-80 overflow-auto" tabIndex={0} role="region" aria-label={heading}>

@@ -783,7 +783,7 @@ describe("large results never reach a model request (sentinel)", () => {
         const first = (await store.sendIntuneChatMessage({ content: "Show the sign-ins" })).assistantMessage;
         assert.match(first.content, /^40 Sign-in logs are cached\./);
         assert.equal(prompts.length, 0);
-        const second = (await store.sendIntuneChatMessage({ content: "Analyse the sign-ins for anything unusual", conversationId: first.conversationId })).assistantMessage;
+        const second = (await store.sendIntuneChatMessage({ content: "Analyse the sign-ins for patterns", conversationId: first.conversationId })).assistantMessage;
         const third = (await store.sendIntuneChatMessage({ content: "Summarize that answer", conversationId: first.conversationId })).assistantMessage;
         assert.equal(prompts.length, 2);
         if (contextWindow > 2_000) {

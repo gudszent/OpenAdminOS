@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { Route, Routes, useLocation } from "react-router";
 
-import IntuneChat, { ChatAnswerTable, createHostedBatchProviderConsent } from "./IntuneChat";
+import IntuneChat, { ChatAnswerTable, ChatAnswerTables, createHostedBatchProviderConsent } from "./IntuneChat";
 import Agents from "./Agents";
 import { AppShell } from "../components/AppShell";
 import { ConversationWorkspaceProvider, DataBoundaryProvider, useAppState, useConversations } from "../state";
@@ -2750,6 +2750,57 @@ it("expands an attached list and exports all rows as safe CSV", async () => {
   expect(lines).toHaveLength(217);
   expect(lines[0]).toBe("id,displayName");
   expect(lines[1]).toContain("'=1+1");
+});
+
+it("heads a Checks table with its title and opens the evidence table on a finding's rows", async () => {
+  renderWithAppState(<ChatAnswerTables tables={[
+    {
+      id: "checks-signins.failures-per-user-15m", title: "Failed sign-ins per user in 15 minutes · 2 findings",
+      resource: "signIns", filters: "Checks: Failed sign-ins per user in 15 minutes (threshold: 10)", totalCount: 2,
+      columns: ["Finding", "Evidence"], refreshedAt: "2026-12-06T10:00:00.000Z",
+      rows: [["37 failed sign-ins for one user in 15 minutes (threshold: 10)", "37 rows"], ["12 failed sign-ins for one user in 15 minutes (threshold: 10)", "12 rows"]],
+      rowLinks: [{ table: "checks-evidence-signIns", ids: ["amy-01", "amy-02"] }, { table: "checks-evidence-signIns", ids: ["cara-01"] }],
+    },
+    {
+      id: "checks-evidence-signIns", title: "Evidence · 4 sign-ins", resource: "signIns", filters: "Checks evidence", totalCount: 4,
+      columns: ["id", "userPrincipalName"], refreshedAt: "2026-12-06T10:00:00.000Z",
+      rows: [["amy-01", "amy@contoso.com"], ["amy-02", "amy@contoso.com"], ["cara-01", "cara@contoso.com"], ["ok-01", "ok@contoso.com"]],
+    },
+  ]} />);
+  const checks = screen.getByRole("button", { name: /^▸ Failed sign-ins per user in 15 minutes · 2 findings · cached / });
+  expect(screen.queryByRole("button", { name: /rows · signIns/ })).not.toBeInTheDocument();
+  await userEvent.click(checks);
+  const second = screen.getByRole("button", { name: "Show 1 row behind finding 2" });
+  expect(second).toHaveTextContent("Show 1 row");
+  expect(screen.getByRole("button", { name: "Show 2 rows behind finding 1" })).toHaveTextContent("Show 2 rows");
+  await userEvent.click(second);
+  const evidence = screen.getByRole("button", { name: /Evidence · 4 sign-ins/ });
+  expect(evidence).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getByText("cara-01")).toBeVisible();
+  expect(screen.queryByText("amy-01")).not.toBeInTheDocument();
+  expect(screen.getByRole("status")).toHaveTextContent("Showing the 1 row behind the selected finding.");
+  // Collapsed by hand, the same finding opens it again.
+  await userEvent.click(evidence);
+  expect(evidence).toHaveAttribute("aria-expanded", "false");
+  await userEvent.click(second);
+  expect(evidence).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getByText("cara-01")).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Show all rows" }));
+  expect(screen.getByText("amy-01")).toBeVisible();
+  expect(screen.getByText("ok-01")).toBeVisible();
+});
+
+it("offers no row link when the linked table was not attached", async () => {
+  renderWithAppState(<ChatAnswerTables tables={[{
+    id: "checks-devices.noncompliant-by-os-version", title: "Non-compliant devices per OS and version · 1 finding",
+    resource: "managedDevices", filters: "Checks: Non-compliant devices per OS and version (threshold: 1)", totalCount: 1,
+    columns: ["Finding"], rows: [["14 non-compliant devices on Windows 10.0.19045 (threshold: 1)"]], refreshedAt: "2026-12-06T10:00:00.000Z",
+    rowLinks: [{ table: "checks-evidence-managedDevices", ids: ["w19-00"] }],
+  }]} />);
+  await userEvent.click(screen.getByRole("button", { name: /Non-compliant devices per OS and version · 1 finding/ }));
+  expect(screen.getByText("14 non-compliant devices on Windows 10.0.19045 (threshold: 1)")).toBeVisible();
+  expect(screen.queryByRole("button", { name: /^Show \d+ rows? behind/ })).not.toBeInTheDocument();
+  expect(screen.queryByRole("columnheader", { name: "Rows" })).not.toBeInTheDocument();
 });
 
 it("labels a table of live-collected sign-ins as collected and says what the collection covered", () => {
