@@ -1,6 +1,9 @@
 # Chat large results, follow-ups and Checks: implementation plan
 
-Status: plan only, nothing implemented (2026-12-06). Source of truth for the
+Status (2026-12-06, docs close-out): A0 to A5, A7, A8, A9, B0 to B4, B6 to B9 and
+the e2e fixes are implemented and committed on the branch; SPEC and CHANGELOG
+record them. Not built: B5 and B5b (agent consumers, need a published build),
+B8b (worker thread), A1 and A6 (hosted, deferred). See the Execution log at the end. Source of truth for the
 decisions: `docs/research/chat-large-results-proposals.md` ("Owner decisions"
 1-5, "D5 owner decisions" 1-4 and both review outcomes), plus the owner's
 answers to this plan's questions (below). This plan does not reopen those
@@ -460,6 +463,8 @@ not verified live. Hosted paths are covered by mocked tests only.
 
 ### A9. SPEC and CHANGELOG close-out (Arany)
 
+Status 2026-12-06: SPEC, CHANGELOG and `tasks/todo.md` written, uncommitted. `tasks/lessons.md` has no "Never load a local model" entry (checked 2026-12-06), so it was not edited.
+
 Write paths: `docs/SPEC.md`, `CHANGELOG.md` (`[Unreleased]`), `tasks/todo.md`,
 `tasks/lessons.md` (only to remove a remaining "Never load a local model on the
 maintainer's Mac" entry).
@@ -726,7 +731,57 @@ store: wall time (median of 5) and peak heap/RSS delta, on the dev Mac
 the call is chunked or moved off the main thread in a follow-up item).
 QA: `node --import tsx packages/checks/scripts/measure.ts --rows 10000,100000`.
 
+Measured 2026-12-06 (Neumann), uncommitted script, branch at c0e425f9.
+Apple Silicon (64 GB), Node 26, `node:sqlite`.
+Synthetic rows only: sign-ins of about 1.5 KB each over 7 days, N/20 users
+(at least 2,000), N/5 IPs, about 20 % failed, 1 % without `ipAddress`,
+planted bursts so findings exist; devices of about 0.8 KB on 4 OSes and
+about 240 versions, 15 % non-compliant, 1 % without `osVersion`. Median of 5
+runs, each in a fresh (cold) process; peak RSS is the largest rise over the
+post-setup baseline, sampled every 1 ms from a worker thread; heap is in use
+right after the call, before a forced GC. Store paths drain `projectRows`
+synchronously into an array, then run the checks; "longest sync" is the
+longest single synchronous call (projection, one check, or the whole
+`run-checks` step). Projection and checks run back to back without
+yielding, so the realistic uninterrupted main-thread block is the wall
+figure (up to 797 ms at 100,000 rows), not the longest single call. The
+in-memory and `run-checks` scenarios generate their rows before the
+baseline, so heap pages already committed then are reused and their RSS
+deltas are lower bounds.
+
+| Rows | Scenario | Wall ms | Longest sync ms | Peak RSS MB | Heap MB |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 10,000 | in-memory, 2 sign-in checks | 25 | 13 | +25 | +4 |
+| 10,000 | in-memory, device check | 3 | 3 | +0 | +5 |
+| 10,000 | cache projection + 2 sign-in checks | 71 | 50 (projection) | +36 | +8 |
+| 10,000 | cache projection + device check | 31 | 28 (projection) | +15 | +13 |
+| 10,000 | `chat_answer_rows` projection + 2 sign-in checks | 74 | 50 (projection) | +36 | +8 |
+| 10,000 | `run-checks` transform, 2 sign-in checks | 38 | 37 | +26 | +7 |
+| 100,000 | in-memory, 2 sign-in checks | 415 | 217 (IP check) | +90 | +89 |
+| 100,000 | in-memory, device check | 20 | 20 | +16 | +29 |
+| 100,000 | cache projection + 2 sign-in checks | 797 | 564 (projection) | +173 | +67 |
+| 100,000 | cache projection + device check | 291 | 276 (projection) | +73 | +47 |
+| 100,000 | `chat_answer_rows` projection + 2 sign-in checks | 698 | 473 (projection) | +172 | +50 |
+| 100,000 | `run-checks` transform, 2 sign-in checks | 386 | 384 | +114 | +97 |
+
+Findings were equal across in-memory, cache, answer and transform paths
+(10,000: 3 user and 2 IP findings, 249 device groups; 100,000: 25, 25, 250).
+At 100,000 rows the sign-in checks take 104-217 ms each.
+
+Result against the thresholds: 100,000 rows stay under 2 s (worst 797 ms)
+and 256 MB (worst +173 MB). The 200 ms main-thread limit is exceeded at
+100,000 rows by every sign-in path as a whole (386-797 ms wall), by the
+cache device path (291 ms wall), and by single calls: `projectRows` drained in one go (473-564 ms for sign-ins,
+276 ms for devices), the `run-checks` step (384 ms) and one in-memory
+sign-in check (217 ms). Flagged for the owner: per the rule above, chunking
+or moving projection and checks off the main thread is a follow-up item.
+Chunking the projection needs a read snapshot first, because `projectRows`
+reads the live table and must be drained with no await between rows. 10,000 rows
+stay under every limit (longest call 50 ms).
+
 ### B9. In-app verification and docs (Semmelweis, Arany)
+
+Status 2026-12-06: in-app rounds done (see the Execution log); SPEC records the results and known limits. No result is logged for item 4 (sign-ins part not granted); parity with the Sign-in failure explainer (item 2) cannot run until B5 is built. Agent READMEs are not changed because B5 and B5b are not built.
 
 In-app, same setup as A8 (local models only):
 1. "What stands out in failed sign-ins?" → Checks tables or "none in the
@@ -902,3 +957,44 @@ not blocked.
    `settings`.
 3. Copy for the re-read line when no context was kept. Default: "The earlier
    list was not kept, so this re-read the current data."
+
+## Execution log
+
+Mode: execute. Branch `chat/large-results-checks` (from 456725d0), local
+commits only, no push/PR/release (owner, 2026-12-06). Per item: Neumann (or
+Arany for docs) implements uncommitted, Fable and GPT-6.2 Astra low review the
+diff, Baross commits after approval. End-to-end in the app on the real tenant
+with the local Qwen3.5-4B only. B5/B5b stop before merge: they need a
+published build carrying B4.
+
+- 2026-12-06 planning docs committed: dea2e18d, 6df7f9fa, 52884410.
+- 2026-12-06 A0 + B0 (SPEC): in progress (Arany).
+- 2026-12-06 A0 + B0 committed 69621209 (Fable approve_with_notes, Astra object → fixed). todo.md pointer left for A9.
+- 2026-12-06 B1 committed 64db3a34 (Fable approve_with_notes, Astra object → round 2 approve).
+- 2026-12-06 A4: round 2 Astra object (restart path could delete another tenant's rows) → fixing. A2, A3, B2 in progress.
+- 2026-12-06 A2 implemented, uncommitted (Neumann). Evidence: `result-size.test.ts` (rules a-d, capped-window
+  count, sentinel test in both turns for the local 4B path and a mocked hosted path, with a hosted capture
+  control), `local-model-accuracy`, `answer-accuracy`, `chat-steps.e2e`, `agentic-loop`, `tools` unchanged in
+  result; electron typecheck clean. List-size measurement, Qwen3.5-4B Q4_K_M (unsloth GGUF), Llama app with
+  llama.cpp 1.1.1, ctx 65,536, `--split list-size`, three runs: 10/25/50 rows right 3/3, 100/200
+  wrong 3/3 (one 50-row page read). Passing 50-row reads estimated 3,251-3,801 tokens, failing 100-row reads
+  5,802+; threshold fraction 0.058 for the up-to-5B class (limit 3,801 tokens at 65,536). 6-15B and >15B
+  classes unmeasured (`TODO(ugur)`). SPEC entry left for A9.
+- 2026-12-06 A4 committed 36aa6d8a (Astra 3 rounds: tenant binding, restart ownership). B3 committed 927d8c38 (prototype-path fix). B2 committed a9008341 (Astra 4 rounds: capped lower bound, tied timestamp, asked-window filter, field check on in-window rows).
+- Waiting: A3 round-1 fixes (token before pacing, full Retry-After, one event per cooldown, wiring test); A2 (4B measurement). B4 waits for A3 (shared agent-sdk index.ts); A7/B6 wait for A2/A3 (service.ts, tools.ts).
+- 2026-12-06 A2 implemented; 4B threshold 0.058 of context. Fable round 1 object (F1 correction hints, F2 re-read leak, N1 filters form) → fixed; Astra review pending (Codex quota until 13:58). A3 round-2 Astra object (timer overflow) → fixed; Astra round 3 pending quota.
+- New items from A2 review, owner decided: A2b OpenAI-compatible/LM Studio adapter reports the context window (packages/runtime; needed for rule c in the app, before A8). A2c answer-pack path follows the large-result rule (service.ts; after A3). A2d cache schema omits values of identifying fields (cache-schema.ts). Flag 4 (computed device answers put names in content) goes to A7.
+- 2026-12-06 ~12:45 Codex quota ran out; owner: continue with Claude only. Second reviewer is now a Claude (Opus) Deák instead of Astra.
+- Committed after Fable approval: A3 2a91003a + e8532c8a, A2b 4ed2da92 (agent-run preflight stays off by owner decision), A2d 15a624b2, A2 a136b8eb (4B threshold 0.058).
+- In progress: A7 cache part (incl. A2 flag 4), B4. Next on service.ts: A2c, then A5, then A7 live part, then B6.
+- 2026-12-06 B4 committed 675c2734 + d489a129 (Opus object → fixed: run-checks only on Graph step output; hours ≤ 720). A7 cache part committed c0e425f9 (Fable+Opus, 4 rounds: pin applied flag, direct answers honour pin, pinned pack over all pinned ids, partitive "of these", log coverage wording; flag 4 fixed with rule c).
+- In progress: A2c (answer-pack follows large rule), B8 (perf). Next on service.ts: A5, then A7 live part, then B6.
+- 2026-12-06 B8 measured (see B8): limits met at 10k; at 100k time and memory met, single calls 217-564 ms exceed 200 ms. Owner: accept as a known limit now; follow-up B8b moves projectRows + checks to a worker thread after the e2e. Record in SPEC at B9/A9.
+- 2026-12-06 B8 script committed e7302b15. A2c committed 7281d136 (with the A7 not-kept-line regression fix; Fable 3 rounds + Opus 2 rounds; owner decisions on rule a for incomplete data and "these" after a large answer). A5 in progress. Then A7 live part, B6, B7, A8/B9 e2e (4B), A9/B9 docs, B8b worker thread.
+- 2026-12-06 afternoon: Codex back; owner asked Astra to re-review all items. A3 approve. Follow-ups committed: A2d IPv6 ac63b47b, B4 resource provenance f7caf10b. A5 committed 97aa6a63 (Fable + Opus + Astra, 5 Astra rounds: exactness at both ends, commit order, sub-second bound, no slack, explicit bounds kept; owner: existing Stop, keep search_text, free tier = unknown). In progress: one batch fixing Astra findings on A2 (sorted first read, grouped re-read), A2b (abort signal), A7 (ids captured at read, re-read line only after a successful read), A2c (no breakdowns for withheld, covered zero).
+- 2026-12-06 Astra follow-ups committed: 31f04d4d (A2), b3617a23 (A2b), 1089779c (A7), 020d5417 (A2c) after 3-4 rounds with Astra + Fable. Owner: department/officeLocation are categories, companyName identifying (fix in progress). Next: B6, B7, A7 live part, A8/B9 e2e (4B), A9/B9 docs, B8b.
+- 2026-12-06 committed: 2cc68228 (department/officeLocation categories), 5baf19ab (A7 live), cf0d40e9 (B6), 602eadbe (B7).
+- 2026-12-06 A8/B9 e2e on the real tenant, Qwen3.5-4B Q4_K_M, 65,536 ctx, 3 runs each: PASS live 30-day count (209 rows = recount), Stop (partials = recount), Checks (0 model calls), live "these" pins, Chat device Checks compared with the existing Compliance overview agent's output (B5b not built); no row values in 35 checked model calls. Graph /beta signIns accepts createdDateTime ge/le + $orderby desc + $top 1000; all rows isInteractive=true. FAIL: D1 "which users failed" counted rows as users (callCoverage without groupBy); D2 "list all sign-ins in 30 days" no table but answer claims one; D3 deterministic device list stores no pin context; D4 raw "status.errorCode neq 0" in copy; D5 live pin read told "7 days" window; D6 explainer reads latest 200 failures not 24 h (B5 not shipped yet). Not testable on this tenant: 500+ rows, changed-cache line. Evidence: session scratchpad e2e/.
+- 2026-12-06 committed e2e fixes 4514f90d..1df29d55 (D1–D5) and a3524df4 (one paged query instead of daily slices; 1 request for a 209-row tenant). E2E round 2 (HEAD 1df29d55, 4B, 3 runs): D1–D5 PASS; servicePrincipals 849 rows: code table, 0 row values to the model, over-500 re-read line PASS; Stop and Checks PASS. New: D6 "Summarize that answer" after a large SP list reads 25 rows with values and replaces the 849-row pin; D7 count-only live answer stores no pin, "these" reads the cache with "7 days"; S3 summarize claims 7-day coverage; W1 model quotes raw field names; U1 new chat with live collection shows nothing until reopened, leading to overlapping collections. Evidence scratchpad e2e2/.
+- 2026-12-06 committed round-2 fixes e8d3d755 (D7), 8a5d722e (D6, S3), b8f7723c (W1 labels), 45ae315b (U1 guard). E2E round 3 (HEAD 45ae315b, 4B, 3 runs): live 30-day count 16.6–35.4 s (one Graph request 11.5–15.8 s; was 56–73 s), 210 rows = recount, 0 row values in 21 model requests; D6, D7, S3, regression PASS; W1 partial (4/21 model answers still use raw names, was 16); U1 normal flow PASS in 14 new-chat runs, blank transcript only after a renderer reload mid-run (renderer stream listener lost; main completes and persists); D8 the in-flight refusal shows a raw "Error invoking remote method…" prefix. Evidence scratchpad e2e3/.
+- Follow-ups recorded: renderer re-attach to a running answer after reload (U1-reload); graph_get and voice paths bypass the large-result rules (Opus note); W1 model wording; B8b worker thread; hosted A1/A6; B5/B5b after a published build.

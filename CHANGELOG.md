@@ -13,12 +13,21 @@ All notable changes to OpenAdminOS are recorded here. Format follows [Keep a Cha
 - Chat on a local model writes count and breakdown answers in code from the cache result, so the stated number is the counted one and the answer needs one model call instead of two (about 30% less time on the Chat cache eval with Qwen3.5-4B).
 - Recorded Inkling 2 Mini llama.cpp findings on Apple Silicon in SPEC.md: `parallel = 1` cuts cold 17k-token prefill from 77.8 s to 60.4 s; upstream b12977 regressed Metal flash attention (prefill -42 to -46%, decode 33.8 to 9.1 t/s at 8k), fix pending in PR #32808; local testing stays on a pinned llama.cpp build (b12774). No app change.
 
+- Chat asks Microsoft for sign-ins past the cached 7 days by itself (for example "last 30 days"), with progress and Stop. It reads up to 100,000 entries or 5 minutes, keeps them on this device for 24 hours, and says when the result is partial, when the tenant keeps logs for less than asked, or when Microsoft is limiting requests.
+- Chat reports large or incomplete results (a long list, a capped log) with the count, window and table written in code; no row values go to the model for that report. Measured threshold for Qwen3.5-4B: lists up to 50 rows pass, 100 and 200 fail.
+- Chat follow-ups such as "which of these ..." or "the first five" use the rows the admin was shown, work on any resource and on live sign-ins, and say when the cache changed or when the current data was re-read.
+- Chat runs Checks ("what stands out", "anything unusual", "anything suspicious", "run checks"): failed sign-ins per user, failing users per IP and non-compliant devices by OS version, with fixed thresholds, evidence links, coverage and a "none in the covered window" state. No model call is made.
+- `@openadminos/checks` package and a `run-checks` agent transform; Graph steps in agent templates can take a time window in hours.
+- Chat reads the loaded context window from LM Studio and llama.cpp servers; agent-run preflight on LM Studio stays off.
+
 - Added a read-only Intune RBAC auditor and Chat access lookup for device actions, approval coverage, and hardening steps.
 
 - Added the Intune RBAC Hardener to review and confirm custom roles, scope tags, assignments, and approval policies.
 
 ### Changed
 
+- Chat's cache schema no longer lists values of identifying fields (names, e-mail addresses, ids, IP addresses, device names); department and office location stay listed as categories.
+- Chat answers "which users failed" with users and sign-ins counted separately, and words conditions and fields in plain English instead of raw property names.
 - Chat's live sign-in collection reads the whole window in one newest-first query paged through `@odata.nextLink` instead of 30 one-day slices; a small tenant is collected in one request instead of about a minute of paced requests.
 - Chat on local models: cache results carry exact per-value counts and their scope, sign-in error codes and Conditional Access status are explained in the schema, cached groups get `isMicrosoft365Group`, admin terms in a question are linked to their filters, timestamps cannot be grouped, and a rejected call is not retried unchanged (Qwen3.5-9B: 42/45 on the earlier eval, 49/50 after it grew to 50 stricter questions).
 - Chat on local models: a placeholder protocol example (models copied the concrete one), short value meanings next to listed values in the cache schema (`"Unified" (Microsoft 365 group)`, sign-in error codes), and a person's display name in a UPN filter resolved through the users cache.
@@ -30,6 +39,8 @@ All notable changes to OpenAdminOS are recorded here. Format follows [Keep a Cha
 
 ### Fixed
 
+- Chat refuses a second send while a conversation's answer is still running, so two sign-in collections no longer overlap.
+- A send while an answer is still running is refused with a plain message, and the question stays in the composer.
 - Chat on a local model writes a compared number or a negation as a filter, not as a split it reads by eye: such questions get no groupBy in the reply schema, and a numeric comparison requires a filter (Qwen4-35B on the Chat cache eval: 140 and 141 of 141, up from 136; Qwen3.5-4B unchanged at 141).
 - LM Studio, Lemonade and llama.cpp requests ask reasoning models to answer without reasoning first, keep reasoning out of the answer, and report a reply with reasoning and no answer as such instead of "returned no content" (Qwen4 on the Chat cache eval: no more out-of-budget or empty replies, 198 model calls instead of 218).
 - Chat on a local model no longer states a count for the wrong rows in a code-written answer: code writes the answer only when the call covers the whole question (every word accounted for, every filter named with the operator and value the wording gives), counts again without filters the question has no words for, and leaves unknown wording to the model. From the same review: exact text equality in cache filters, "within the last N days" ends now, timestamps sort by instant, rows with no value are never the largest group, extremes for every numeric measure, complete and granted name resolution, a category filter on the forced Secure Score sort, and Conditional Access grant controls that are only one option are said to be. The Chat cache eval scores splits as label and count pairs.

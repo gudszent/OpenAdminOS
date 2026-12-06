@@ -1,5 +1,7 @@
 # Current active plan
 
+- [ ] Chat large results, follow-ups and Checks (branch `chat/large-results-checks`, 2026-12-06). Plan, execution log and open items: `tasks/chat-large-results-checks-plan.md`; decisions: `docs/research/chat-large-results-proposals.md`; as-built spec: SPEC.md "Large results, live sign-ins and follow-ups", "Checks" and "Verification and known limits". Built and checked in the app on a 4B local model; remaining: B8b worker thread for 100,000-row checks, renderer re-attach after reload, B5 and B5b agent consumers after a published build, `graph_get` and voice coverage, hosted A1 and A6.
+
 - [ ] First-launch and Chat follow-ups from PR #204 (branch `setup/could-not-check-followups`, 2026-11-18).
 
   Acceptance criteria

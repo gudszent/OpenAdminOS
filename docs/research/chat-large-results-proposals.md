@@ -252,3 +252,27 @@ Plan: `tasks/chat-large-results-checks-plan.md`.
   list; a button and broader phrasing are deferred.
 - Over 500 pinned rows a follow-up re-reads current data and says so in one
   line (corrects the earlier "ask and offer" assumption; no such state exists).
+
+## Execution decisions (2026-12-06)
+
+- Auto mode: the answer-pack path for small local models (1-6B, which skip the
+  tool loop) follows the same large-result rule; small results are unchanged.
+- Cache schema in the system prompt never enumerates values of identifying
+  fields (names, UPNs, e-mail, ids, IPs, device names); category fields keep
+  their values for filter writing.
+- Answer pack, uncovered question on incomplete data (e.g. capped sign-in log):
+  rows may go to the model within the model's row budget, and the answer says
+  the data is incomplete; over the budget only metadata goes (same as the
+  tool loop's rule a). Decided 2026-12-06.
+- A "these" follow-up after a large code-written answer is a separate request:
+  covered → code answers on the pinned rows; not covered → pinned rows go to
+  the model only within its row budget, otherwise metadata, and the answer says
+  so. Decided 2026-12-06.
+- department and officeLocation are categories (listable in the schema up to
+  10 values, usable as group keys for large results); companyName stays
+  identifying. Decided 2026-12-06.
+- Checks: the A7 live part is built before the e2e, so "these" after a live
+  answer means exactly the rows shown. Checks tables get their own title field.
+  A detected "free" tier does not block checks (treated as unknown, as for A5).
+  Later idea (not planned yet): collect important tenant facts (licences etc.)
+  reliably instead of inferring them. Decided 2026-12-06.

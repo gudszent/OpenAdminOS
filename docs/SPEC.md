@@ -752,8 +752,10 @@ status advise re-running first. If the failure repeats, the advice is to free me
 or choose a smaller model. The run page shows this recovery in place of the
 model-fit offer, including when an app error wraps the original failure or
 the run has a saved offer.
-LM Studio reports no context limit for now because its context fields could
-not be verified.
+LM Studio and llama.cpp report the loaded context window (see "Large results,
+live sign-ins and follow-ups"); the value feeds Chat's large-result rule and
+model-fit. Agent-run preflight stays off for LM Studio by owner decision
+(2026-12-06), so an agent run there has no pre-send size check.
 
 The runtime's `estimateTokens` counts letters, digits, mixed ids,
 punctuation and line breaks separately. Calibrated against OpenAdmin 8B
@@ -959,8 +961,7 @@ are never read as all retained logs. Log snapshots cached before this decision c
 no window marker and are removed once by a store migration, so the next refresh
 collects real windows. A Chat question about sign-ins that reaches back past the
 cached 7 days does not widen this refresh: it triggers a separate live collection
-for that one answer, which never writes the cache tables (decided 2026-12-06, not
-built; see "Large results, live sign-ins and follow-ups"). Collecting every
+for that one answer, which never writes the cache tables (built 2026-12-06; see "Large results, live sign-ins and follow-ups"). Collecting every
 retained log into the cache is not possible in large tenants: the Entra reporting API allows five
 requests per ten seconds per app and tenant, and a month of sign-ins exceeds the
 memory budget. Concurrent resource requests remain bounded; overlapping refreshes
@@ -1459,7 +1460,7 @@ repairs.
 **Every agent invokes the LLM at least once.** The model is load-bearing, not optional polish. Agent Template manifests MUST declare at least one step with `format: llm`; the runtime hard-fails any LLM step that is reached without a connected provider (no silent skipping), and `startRun` preflights the active provider before queueing. This is what makes an agent an *agent* and not just a Graph query: the deterministic transforms shape the data, but the model is the part that reasons and produces the headline the admin reads.
 
 Concretely:
-- A template may run built-in Checks with the `run-checks` transform (decided 2026-12-06, not built; see "Checks"). It reads rows from an earlier step and never fetches. The LLM step still runs, and a model that reads findings gets their titles and aggregates, not rows, and does not restate counts.
+- A template may run built-in Checks with the `run-checks` transform (built 2026-12-06; see "Checks"). It reads rows from an earlier step and never fetches. The LLM step still runs, and a model that reads findings gets their titles and aggregates, not rows, and does not restate counts.
 - The agent's `result.summary` should reference the LLM step's output (e.g. `{{ summarize.output.text | default("...") }}`), not a deterministic count template. The deterministic counts belong in `result.data` for structured rendering.
 - Write agents use the LLM to *explain* the plan in plain language before the typed-confirmation prompt: they don't get a pass.
 - If a write agent produces zero actions after applying its filters, the run completes as a no-op result. Typed confirmation is required for every non-empty write plan, but an empty plan must not be reported as a failure.
@@ -2366,7 +2367,7 @@ active "New conversation" draft row until the conversation is persisted. The
 renderer keeps a transient in-flight draft so background history/cache reloads
 cannot leave a send in "Thinking" without a visible prompt and progress card.
 Live Graph refreshes triggered by chat write successful rows back into the same
-local SQLite cache used by manual and scheduled refresh. (A live sign-in collection beyond the cache window writes a temporary per-answer store instead, never the cache; decided 2026-12-06, see "Large results, live sign-ins and follow-ups".)
+local SQLite cache used by manual and scheduled refresh. (A live sign-in collection beyond the cache window writes a temporary per-answer store instead, never the cache; built 2026-12-06, see "Large results, live sign-ins and follow-ups".)
 
 Single-tenant Intune Chat can run a bounded read-only investigative loop before
 answering. The loop keeps the keyword planner as a cache-warming prefetch hint,
@@ -3932,8 +3933,7 @@ These are visible in the mockups and need to be built as proper React components
 
 The status strip and Chat composer explain where model processing happens. With a local model and no enabled public reference, the strip says "tenant data and prompts stay here" on wide windows. The note remains in the accessible name at narrower widths. With No organization and no public references, Chat privacy details say "Local model. No organization. Questions and answers stay on this device." The first-run model scan describes local prompts and responses. When a hosted model is selected, the derived trust state names its destination everywhere. When public references are enabled, show their query destinations even with a local model. Connections lists update checks, registry refresh, docs index and install counts under App traffic and links to the network calls reference.
 
-Large Chat results and live sign-in rows add no destination (decided 2026-12-06,
-not built). Chat only reports a large result: code writes its count, window and
+Large Chat results and live sign-in rows add no destination (built 2026-12-06). Chat only reports a large result: code writes its count, window and
 table, and no row value from it reaches any model request for that report, or
 through conversation memory in a later turn (a later question is judged by the
 same rule). Processing the rows happens only when the admin asks for it
@@ -4518,7 +4518,7 @@ Anyone evaluating the platform looks at the bundled catalog first. If the first 
 Three step kinds carry the bundled investigators today:
 
 - **`graph`**: load one or more Graph endpoints into named outputs.
-- **`transform`**: reshape (count-by-field, filter-by-age, group-by-field, sort-by, correlate-stale-devices). Single source per transform; multiple transforms stacked is how multi-source correlation gets expressed today (each transform reads from a prior step by id). A `run-checks` transform is decided but not built (2026-12-06, see "Checks"). Destructive stale-device plans are conservative by default: the offboarding correlation transform skips in-flight Intune devices and can exclude personal/BYOD devices before any retire action is built.
+- **`transform`**: reshape (count-by-field, filter-by-age, group-by-field, sort-by, correlate-stale-devices). Single source per transform; multiple transforms stacked is how multi-source correlation gets expressed today (each transform reads from a prior step by id). A `run-checks` transform runs the built-in Checks over an earlier Graph step's rows (built 2026-12-06, see "Checks"), and a Graph step can take a time window in hours. Destructive stale-device plans are conservative by default: the offboarding correlation transform skips in-flight Intune devices and can exclude personal/BYOD devices before any retire action is built.
 - **`llm`**: read any subset of prior step outputs via the templating engine. Multi-input reasoning is achieved through the template, not a separate `inputs:` block.
 - **`map`** *(new in v0.2)*: iterate a source array and run an inner sub-pipeline per item. This is the step that enables per-item LLM reasoning (risky-sign-in triage classifies each entry individually with shared context). The map step's output is the array of last-sub-step outputs from each iteration.
 
@@ -5611,8 +5611,7 @@ the format. Decisions:
 - Code does the counting. `count_cached {resource, where?, filters?, groupBy?,
   list?}` counts every cached row in SQL under the filters, with one breakdown
   per groupBy field, and returns the matching rows when at most 50 match (a large or incomplete result is
-  reported without rows; see "Large results, live sign-ins and follow-ups", decided
-  2026-12-06). The
+  reported without rows; see "Large results, live sign-ins and follow-ups"). The
   loop prompt sends every count and breakdown to it.
 - Device questions in a closed list of sentence shapes are computed in code:
   a count of Intune devices (optionally of one OS, of one compliance state, or
@@ -5710,14 +5709,13 @@ the format. Decisions:
   compliance values, also after a further narrowing such as "only Windows".
   What ran shows the filters of a follow-up, not the row ids. A device
   lookup stores no follow-up context, and a stopped turn clears the context. When the previous answer matched more
-  than 500 rows, no rows were kept and "of those" goes to the planner (today with
-  no line saying so; decided 2026-12-06, see "Follow-ups on pinned ids" below). Any other answer clears the context, and
+  than 500 rows, no rows were kept and "of those" goes to the planner, and the
+  answer says so in one line (built 2026-12-06, see "Follow-ups on pinned ids" below). Any other answer clears the context, and
   follow-up planning reads write intent from the current question only. Short
   follow-ups are planned with the previous question as context. The context is
-  stored only when the visible answer came from the computed result (code, or
-  a model writing from the pack), never from a loop answer that read the data
-  its own way (current behaviour; decided 2026-12-06 to store it for every
-  answer that showed rows, see "Follow-ups on pinned ids" below).
+  stored for every answer that showed rows, including a loop answer that read
+  the data its own way (built 2026-12-06; before it, only answers from the
+  computed result stored it; see "Follow-ups on pinned ids" below).
 - Questions the data cannot answer: "why is <device> not compliant" names the
   device's cached state (the device is found by its exact cached name,
   ignoring case, so "PC1" and "Front Desk" match and "my laptop" does not;
@@ -5750,7 +5748,7 @@ the format. Decisions:
   from the authoritative pack as before. Writing counts, tables and the query
   description in code for every provider is decided (2026-12-06) but deferred, so
   this stays true until a later round; the one exception is the large-result rule
-  below, which applies to every provider once built.
+  below, which applies to every provider.
 - Auto mode, local model, Chat: a compact loop budget (four iterations, one
   repair for malformed, empty, unfinished or evidence-free replies, no repair
   turn for a missing question kind, and at most four model calls). The short query-writing call of an MCP tool counts against the same
@@ -5791,91 +5789,150 @@ the format. Decisions:
   and `query_cache` refuse an `in` list of more than 20 values instead of
   cutting it, so a count is never stated as exact over a cut list.
 
-### Large results, live sign-ins and follow-ups (decided 2026-12-06)
+### Large results, live sign-ins and follow-ups (built 2026-12-06)
 
 D1 and owner decisions 1 to 4 of `docs/research/chat-large-results-proposals.md`,
-plus the owner's answers to `tasks/chat-large-results-checks-plan.md`. Decided,
-not built: nothing below describes shipped behaviour yet. This round covers local
-models; hosted providers are not run, and their paths get mocked tests only.
+plus the owner's answers to `tasks/chat-large-results-checks-plan.md`, as built on
+branch `chat/large-results-checks` and checked in the app on 2026-12-06 (see
+"Verification and known limits" below). This round covers local models; hosted
+providers were not run, and their paths have mocked tests only. Decision 3 below
+is deferred and not built.
 
-- **Large results (D1, owner decided).** For a large result, code writes the count, the
+- **Large results (D1).** For a large result, code writes the count, the
   covered window and the table. Chat only reports it: no tenant row value goes to
   any model for that report, or through conversation memory in a later turn (a
-  later question is judged by the same rule): the tool result the model sees holds only the row count,
-  whether collection was complete, the coverage, the field names and the query
-  description. The table lives in the message's table data, never in its text
-  content, so conversation memory cannot carry rows into the next turn. The
-  answer says that analysis of the rows can be asked separately; only then may
-  rows reach a model, under the redaction rules and the active provider's
-  disclosure, as for any other request. A Checks request is deterministic and
-  makes no model call with rows. "Large" is decided in this
+  later question is judged by the same rule). The tool result the model sees holds
+  only the row count, whether collection was complete, the coverage, the field
+  names and the query description. The table lives in the message's table data,
+  never in its text content, so conversation memory cannot carry rows into the
+  next turn. The answer says that analysis of the rows can be asked separately;
+  only then may rows reach a model, under the redaction rules and the active
+  provider's disclosure, as for any other request. A Checks request is
+  deterministic and makes no model call with rows. "Large" is decided in this
   order: (a) the call does not cover the question (the existing coverage check),
   so the model path runs as today; (b) the result is incomplete (capped log
   window, partial collection, partial cache), so it is large; (c) the estimated
   tokens of the rows exceed the model's threshold, so it is large; otherwise the
   result is small and behaves as today, rows included. Rules (a) and (b) run for
-  every provider. Rule (c) is local only until the hosted threshold is measured.
+  every provider. Rule (c) is local only until a hosted threshold is measured.
   The threshold is a fraction of the provider-reported context window per model
-  size class, measured on the accuracy suites with a list-size split (10 to 200
-  rows); the measured values are recorded here when A2 is done. It lives outside
-  `model-fit.ts` and hardcodes no model setting. A count over a capped log window
-  is written with the window sentence and never as "all".
-- **30-day sign-ins (owner decision 1), temporary store (owner decision 2).** A question about sign-ins whose window passes
-  the cached 7 days starts a live collection by itself, with progress and Stop.
-  Sign-ins only. It uses the existing `AuditLog.Read.All` scope and paged
-  `/beta/auditLogs/signIns` requests: no beta D30 summary and no `Reports.Read.All`.
-  One `createdDateTime` ge/le query over the whole interval, `$orderby=createdDateTime desc`,
-  `$top=1000`, followed through `@odata.nextLink`, so the covered window is contiguous
-  from the newest entry (owner decision 2026-12-06: one-day slices cost at least 30
-  paced requests, about a minute even for a tiny tenant; a tenant under 1,000
-  sign-ins is now one request). The record keeps the asked interval,
-  the known retention (Free 7 days, P1 and P2 30 days; unknown tier collects and
-  reports where entries ended) and why collection stopped. Budget per answer:
-  100,000 rows and 5 minutes. Requests share a per-tenant reporting-API pacer with
-  cache refresh (five requests per ten seconds, the Entra reporting limit above;
-  a `Retry-After` pauses every caller). Every live row goes to the temporary table
-  `chat_answer_rows`, deleted with its conversation, with the organization or
-  after 24 hours (purged at store open and hourly); the cache tables are never
-  written. Counts and lists over it use the same filter predicates as the cache.
-  Code writes every state in English: progress ("Collecting sign-ins: 12,400
-  entries back to 18 Nov"), Stop (the covered part is shown as partial), throttling
-  ("Microsoft is limiting requests; waiting 30 s"), retention shorter than asked
-  ("This tenant keeps sign-in logs for 7 days; covered 7 of the 30 days asked"),
-  licence (the existing missing-licence copy), interactive sign-ins only (every
-  count and table caption says so; to be confirmed on the tenant before shipping)
-  and partial results. A partial count is never exact and never worded as the
-  asked period's total. A live result is large whatever its size.
-- **Code writes for every provider (owner decision 3).** Decided, deferred: counts,
-  tables and the query description written in code for hosted providers as well.
-  It ships only after D1 is built and a hosted accuracy run passes; measuring a
+  size class (`electron/intune-chat/result-size.ts`, not `model-fit.ts`; no
+  model name or context size is hardcoded). A count over a capped log window is
+  written with the window sentence and never as "all". A grouped or sorted read
+  of a large result keeps row values out of its breakdowns too.
+- **Answer packs follow the same rule.** The answer-pack path used for small
+  local models (about 1 to 6B, which skip the tool loop) applies rules (a) to (c).
+  On incomplete data (for example a capped sign-in log) with an uncovered
+  question, rows go to the model only within its row budget and the answer says
+  the data is incomplete; over the budget only metadata goes. Values withheld from
+  a pack are not listed in its breakdowns, and a covered zero is stated as an exact
+  zero.
+- **Measured threshold (2026-12-06).** Qwen3.5-4B Q4_K_M (unsloth GGUF) on the Llama
+  app with llama.cpp 1.1.1, 65,536-token context, list-size split of the
+  Chat cache eval, three runs each: lists of 10, 25 and 50 rows were answered
+  correctly 3 of 3 times; lists of 100 and 200 rows failed 3 of 3 (one 50-row
+  page was read). Passing 50-row reads were estimated at 3,251 to 3,801 tokens,
+  failing 100-row reads at 5,802 or more. The fraction for the up-to-5B class is
+  0.058 of the provider-reported context window (3,801 tokens at 65,536). The 6 to
+  15B and over-15B classes are not measured and have no threshold, so rule (c)
+  does not fire for them until they are measured. This is one model, one runtime
+  and one quantisation: it is not a statement about other models of that size.
+- **Context window from local runtimes.** LM Studio reports the loaded instance's
+  context setting through its REST API; a llama.cpp server (such as the Llama app)
+  reports it as `meta.n_ctx` in its router model list or as `n_ctx` in `/props`.
+  The runtime reads the value for the model in use and never the model's training
+  limit. A model that is unloaded, not listed or reported without a size stays
+  unknown, and the configured size is never guessed. Chat's large-result rule and
+  model-fit use the value. Agent-run preflight stays off for LM Studio by owner
+  decision (2026-12-06): an agent run on LM Studio still has no pre-send size
+  check.
+- **Identifying fields are never listed in the schema.** The cache schema in
+  the system prompt lists no values of identifying fields (names, UPNs, e-mail
+  addresses, ids, IPs including every IPv6 form, device names, serial numbers,
+  phone numbers and similar); a field that holds an e-mail, IP or MAC address
+  counts whatever its name. Category fields keep their values so a model can write
+  filters. `department` and `officeLocation` are categories (listed up to 10
+  values and usable as group keys for large results); `companyName` is
+  identifying. A schema stored before this change is filtered when read.
+- **30-day sign-ins (owner decision 1), temporary store (owner decision 2).** A
+  question about sign-ins whose window passes the cached 7 days starts a live
+  collection by itself, with progress and Stop. Sign-ins only. It uses the
+  existing `AuditLog.Read.All` scope and paged `/beta/auditLogs/signIns` requests:
+  no beta D30 summary and no `Reports.Read.All`. One `createdDateTime` ge/le query
+  over the whole interval, `$orderby=createdDateTime desc`, `$top=1000`, followed
+  through `@odata.nextLink`, so the covered window is contiguous from the newest
+  entry (one-day slices cost at least 30 paced requests, about a minute even for
+  a tiny tenant; a tenant under 1,000 sign-ins is one request). The shape was
+  accepted on the real tenant on 2026-12-06, and every returned row was an
+  interactive sign-in. The record keeps the asked interval, the known retention
+  and why collection stopped. Budget per answer: 100,000 rows and 5 minutes,
+  pacer waits included. Requests share a per-tenant reporting-API pacer with cache
+  refresh (five requests per ten seconds, the Entra reporting limit above; a
+  `Retry-After` pauses every caller and Stop ends the wait). Every live row goes to
+  the temporary table `chat_answer_rows`, deleted with its conversation, with the
+  organization or after 24 hours (purged at store open and hourly); the cache
+  tables are never written. Counts and lists over it use the same filter
+  predicates as the cache. A second send while a conversation's answer runs is
+  refused, so two collections never overlap in one conversation. A live result is
+  large whatever its size.
+- **Live states.** Code writes every state in English: progress ("Collecting
+  sign-ins: 12,400 entries back to 18 Nov"), Stop (the covered part is shown as
+  partial), throttling ("Microsoft is limiting requests; waiting 30 s"), retention
+  shorter than asked ("This tenant keeps sign-in logs for 7 days; covered 7 of the
+  30 days asked"), licence (the existing missing-licence copy), a row or time
+  budget stop, a save failure on this device (with the disk-space hint) and
+  interactive sign-ins only (every count and table caption says so). A partial
+  count is never exact and never worded as the asked period's total. Retention is
+  stated only for a verified P1 or P2 tier (30 days). A Free or unknown tier is
+  treated as unknown: collection reads up to 30 days, words only what Graph
+  returned, and a 403 is never blamed on the tier.
+- **Code writes for every provider (owner decision 3).** Decided, deferred, not
+  built: counts, tables and the query description written in code for hosted
+  providers as well. It ships only after a hosted accuracy run passes; measuring a
   hosted size threshold alone does not satisfy that. Status strip copy stays. The
   line above that a hosted model writes from the authoritative pack stays true
   until then.
-- **Follow-ups on pinned ids (owner decision 4).** The stored result context becomes
+- **Follow-ups on pinned ids (owner decision 4).** The stored result context is
   version 2: any cached resource, ids in display order (cap 500), the cache
   revision and `refreshedAt` at answer time, and the filters the answer used; for
-  a live result, a reference to its `chat_answer_rows` instead of cache ids.
-  Version 1 rows still read. It is stored for every answer that showed rows, not
-  only computed ones. A "these", "those", "them", "of them" or "the first N"
-  follow-up that no sentence shape matches goes to the loop with the pinned ids
-  applied by the host to every cache call on that resource; the model never sees
-  the ids. If the cache changed since, one code-written line says how ("1 device
-  was added since that list; it is not included"). With no pinned ids, the planner
-  re-reads the current data as today and the answer always says so in one line:
-  "The earlier list had more than 500 rows, so this re-read the current data." over
-  the cap, and "The earlier list was not kept, so this re-read the current data."
-  (proposed copy) when nothing was stored. The line appears exactly when such a
-  re-read ran. A live follow-up after the 24-hour expiry re-reads and says so.
+  a live result, a reference to its `chat_answer_rows` instead of cache ids. The ids
+  are captured when the rows are read. Version 1 rows still read. It is stored for
+  every answer that showed rows, including code-computed device lists, and a count-only live
+  answer pins the rows it counted. A "these", "those", "them", "of them" or "the
+  first N" follow-up that no sentence shape matches goes to the loop with the
+  pinned ids applied by the host to every cache call on that resource; the model
+  never sees the ids. A live follow-up states the window the collection covered,
+  not the cache's 7 days. If the cache changed since, one code-written line says
+  how ("1 device was added since that list; it is not included"). With no pinned
+  ids the planner re-reads the current data and the answer says so in one line,
+  only after the re-read succeeded: "The earlier list had more than 500 rows, so
+  this re-read the current data." over the cap, "The earlier list was not kept, so
+  this re-read the current data." when nothing was stored, and "The sign-ins
+  collected for the earlier list have expired, so this re-read the current data."
+  after the 24-hour expiry. The line appears exactly when such a re-read ran.
+- **Withheld rows carry over.** A "these" follow-up after a large code-written
+  answer is a separate request. If code covers the question, it answers on the
+  pinned rows. If not, the pinned rows go to the model only within its row budget,
+  otherwise only metadata, and the answer says so. A follow-up that is not about
+  those rows (a summary, say) does not replace the earlier pin with a smaller read,
+  and does not claim the cache's 7-day window for live rows.
+- **Plain wording.** Copy and the model's labels use plain words for conditions
+  and fields ("failed sign-ins", not `status.errorCode neq 0`; field labels in
+  place of raw property names). A "which users" question counts users and sign-ins
+  separately.
 - **Constraints.** No new telemetry, no new scope and no new hosted destination.
   Tenant data still never leaves the machine with a local provider, and nothing
   here adds a write path.
 
-### Checks (decided 2026-12-06)
+### Checks (built 2026-12-06, first slice)
 
 Owner decisions of `docs/research/chat-large-results-proposals.md` (D5 1 to 4)
-and the owner's answers to `tasks/chat-large-results-checks-plan.md`. Decided, not
-built. The feature is named Checks: package `@openadminos/checks`, agent
-transform kind `run-checks`, UI label "Checks". It is code, not a model:
+and the owner's answers to `tasks/chat-large-results-checks-plan.md`. The package,
+the `run-checks` transform with the Graph-step time window, and the Chat consumer
+are built. The Sign-in failure explainer and Compliance overview consumers are
+not built: they wait for a published build carrying the transform (manifest
+release rule above). The feature is named Checks: package `@openadminos/checks`,
+agent transform kind `run-checks`, UI label "Checks". It is code, not a model:
 deterministic rules over cached or fetched rows, the same result for the same
 rows in every consumer.
 
@@ -5911,31 +5968,87 @@ rows in every consumer.
   "none" for the period.
 - **Gating.** No per-check scope lists. The service part comes from the cache
   resources each part feeds in `services.ts`; the tier from the resource's licence
-  (sign-ins need P1) compared with the detected Entra tier. A service that is not
-  connected means no run (hard constraint 3).
+  (sign-ins need P1) compared with the detected Entra tier. A detected Free tier
+  is treated as unknown and does not block a check (owner decision 2026-12-06,
+  as for live sign-ins). A service that is not connected means no run (hard
+  constraint 3). A check run on rows read from another resource is refused.
 - **Scope of the first slice.** Later audit checks are limited to a per-actor
-  burst with a plain threshold (not built now). After-hours and per-person habit
+  burst with a plain threshold (not built). After-hours and per-person habit
   checks are permanently out: they would monitor individual workers (owner
   decision D5-2). First-seen, rare-value, statistical-outlier and text-clustering
   checks are deferred, not decided against. No persistence to finding records and
   no community checks in v1.
-- **Consumers.** Chat: the closed English phrase list "what stands out", "anything
-  unusual", "anything suspicious" and "run checks", each tested, on a resource that
-  has checks, named in the question or taken from the current result. There is no
-  button, and broader phrasing is deferred. The answer is written by code for every
-  provider with no model call: a "Checks" table per check (title, key, bucket,
+- **Chat consumer (built).** The closed English phrase list "what stands out",
+  "anything unusual", "anything suspicious" and "run checks", each tested, on a
+  resource that has checks, named in the question or taken from the current result.
+  A negated or quoted use of a phrase does not trigger it. There is no button, and
+  broader phrasing is deferred. The answer is written by code for every provider
+  with no model call: a "Checks" table per check (its own title field, key, bucket,
   measure, threshold, evidence link), the coverage line and any not-evaluated
   reasons, in the table data rather than the text content. "These" reads the pinned
-  rows; otherwise the cached window is read. Sign-in failure explainer: the Graph
-  step gets a time window of 24 hours (a new graph-step setting), a `run-checks`
-  step runs the two sign-in checks, and the model receives aggregates and finding
-  titles, names findings by title and restates no counts; code shows the numbers in
-  `result.data`. Compliance overview: reads `osVersion` and runs the device check;
-  findings go to `result.data`. Both manifest changes follow the manifest release
-  rule above: the runtime ships first, then each manifest bumps its version and
-  sets `minAppVersion` to the first published build that has it.
-- **Measurements.** Run time and memory at 10,000 and 100,000 rows per check, and
-  the in-app results on the real tenant, are recorded here after the first slice
-  is built. The test tenant probably has no group above the sign-in thresholds, so
-  findings are proven by fixtures and the live round proves the "none" state and
-  parity.
+  rows (for a live answer, exactly the rows shown); otherwise the cached window is
+  read. When the pinned rows were collected live and have expired, or a read
+  stopped at its cap, the answer says so and names the recovery.
+- **Agent consumers (transform built, agents not built).** A Graph step takes a
+  time window in hours (`window`; the setting name is open, `TODO(ugur)`), and a
+  `run-checks` step reads rows only from a Graph step's output and never fetches.
+  Planned, not built: Sign-in failure explainer 1.3.0 reads 24 hours, runs the two
+  sign-in checks, and gives the model aggregates and finding titles, with the
+  model naming findings by title and restating no counts (code shows the numbers
+  in `result.data`); Compliance overview reads `osVersion` and runs the device
+  check, with findings in `result.data`. Both manifests bump their version and set
+  `minAppVersion` to the first published build that has the runtime.
+- **Parity.** Fixtures in `packages/checks` prove that the package, Chat and the
+  agent transform return the same findings for the same rows. In the first in-app round, Chat's Checks
+  answer was compared with the output of the existing Compliance overview agent
+  on the real tenant (B5b is not built, so this is not a parity run of the
+  transform); the sign-in explainer parity run waits for B5.
+
+### Verification and known limits (2026-12-06)
+
+- **Check speed and memory (Apple Silicon, Node 26, synthetic rows).** At 10,000
+  rows every path stays under the limits (longest single call 50 ms). At 100,000
+  rows time (worst 797 ms for projection plus both sign-in checks) and memory
+  (worst +173 MB RSS) are within the 2 s and 256 MB limits, but a 100,000-row run
+  blocks the main thread for up to about 0.8 s, and single calls take 217 to
+  564 ms against a 200 ms goal. Owner decision: accepted as a known limit; a
+  worker-thread follow-up (B8b) moves projection and checks off the main thread.
+  Script: `packages/checks/scripts/measure.ts`; the table is in the plan, item B8.
+- **In-app rounds (real tenant, Qwen3.5-4B Q4_K_M, 65,536 context, three runs
+  each).** Round 1 (2026-12-06, HEAD before the e2e fixes): live 30-day count (209
+  rows, equal to a recount), Stop, Checks with 0 model calls, live "these" pins and
+  the comparison of Chat's device Checks with the existing Compliance overview
+  agent's output passed, with no row values in 35 checked model
+  calls; six defects failed (users counted as rows, no table for "list all" while
+  the answer claimed one, no pin for device lists, a raw filter in copy, a live pin
+  told "7 days", the explainer window). D1 to D5 were fixed and passed in rounds 2
+  and 3; the explainer window (D6) waits for B5. Round 2 (HEAD 1df29d55): those fixes
+  passed, an 849-row servicePrincipals answer passed (code table, no row values to
+  the model, over-500 re-read line); new defects were a summary after a large list
+  replacing its pin, a count-only live answer with no pin, raw field names and
+  overlapping collections in a new chat. Round 3 (HEAD 45ae315b): those passed
+  except raw field names (4 of 21 model answers, 16 before); the live 30-day count
+  took 16.6 to 35.4 s (one Graph request 11.5 to 15.8 s; 56 to 73 s with daily
+  slices), 210 rows equal to a recount, 0 row values in 21 model requests.
+  Evidence is in the session scratchpad of the working session, not in the repo.
+- **Not verified live.** More than 500 rows pinned from the cache, the changed-cache
+  line, 429 throttling, a licence refusal, the 100,000-row budget and the
+  retention line: the tenant is too small. They are covered by unit tests with a
+  fake Graph and clock. Hosted providers were not run in any round.
+- **Known limits.**
+  - A renderer reload while a live answer runs loses the live view (the stream
+    listener is gone). The main process finishes and stores the answer, but the
+    transcript stays blank until reopened. Follow-up: re-attach to a running answer.
+  - The in-flight refusal of a second send shows a raw "Error invoking remote
+    method" prefix (D8, open).
+  - The `graph_get` tool and the voice path are not covered by the large-result
+    rules and can still put rows in a model request.
+  - Model wording: a small model still quotes a raw field name now and then (W1).
+  - Thresholds exist only for the up-to-5B class.
+  - Hosted providers keep the model-written answer path until decision 3 ships.
+- **Open follow-ups.** Worker thread for projection and checks (B8b); renderer
+  re-attach after reload; the W1 model wording and the D8 refusal prefix; `graph_get` and voice
+  coverage; measuring the 6 to 15B and over-15B classes; hosted accuracy baseline
+  and code-written answers for hosted providers (A1, A6); Sign-in failure
+  explainer and Compliance overview as Checks consumers (B5, B5b) after a
+  published build; the Graph-step window and threshold module names (`TODO(ugur)`).
