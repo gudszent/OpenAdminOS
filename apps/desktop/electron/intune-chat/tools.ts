@@ -1504,7 +1504,10 @@ function queryCache(ctx: IntuneChatToolContext, params: unknown): unknown {
         ...(availableFields ? { availableFields } : {}),
         ...(valueHint?.cachedValues.length ? { cachedValues: valueHint.cachedValues } : {}),
         ...(valueHint?.resolvedNames.length ? { resolvedNames: valueHint.resolvedNames } : {}),
-        note: `${valueHint?.text ? `${valueHint.text} ` : ''}No row matched this filter, but this ${resource} snapshot holds ${cachedRowsForResource} cached rows. Report no matches in this snapshot, not an empty tenant. The validated filter matched no cached rows. This is not proof of the current tenant-wide count; check snapshot coverage and freshness.${isGraphCacheLogResource(resource) ? ` The snapshot covers only the last ${GRAPH_CACHE_LOG_WINDOW_DAYS} days of ${resource}, so older entries are not in it.` : ""}`,
+        // An earlier answer's live rows are not the cache: their coverage is what that collection covered.
+        note: livePinned(ctx, resource)
+          ? `${valueHint?.text ? `${valueHint.text} ` : ''}No row matched this filter among the ${cachedRowsForResource} ${resource} rows of the earlier list, collected live for that answer. Report no matches in that list, not an empty tenant.${snapshot && logWindowCoverage(snapshot).coverage ? ` ${logWindowCoverage(snapshot).coverage}` : ""}`
+          : `${valueHint?.text ? `${valueHint.text} ` : ''}No row matched this filter, but this ${resource} snapshot holds ${cachedRowsForResource} cached rows. Report no matches in this snapshot, not an empty tenant. The validated filter matched no cached rows. This is not proof of the current tenant-wide count; check snapshot coverage and freshness.${isGraphCacheLogResource(resource) ? ` The snapshot covers only the last ${GRAPH_CACHE_LOG_WINDOW_DAYS} days of ${resource}, so older entries are not in it.` : ""}`,
       };
     } else {
       emptyHint = {

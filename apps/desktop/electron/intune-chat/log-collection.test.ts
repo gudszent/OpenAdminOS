@@ -845,6 +845,23 @@ describe("live sign-ins in Chat (sentinel, Stop, one collection per answer)", ()
     });
   });
 
+  it("a zero on a live answer's pinned rows describes the collected window, not the 7-day cache (e2e D5)", async () => {
+    await withChatApp(LOCAL, "always-agentic", async ({ store, prompts, script }) => {
+      script([{ kind: "tenant", sources: [], tool: "count_cached", params: failedThirtyDays }, { final: true, answer: "Model answer." }]);
+      const first = await store.sendIntuneChatMessage({ content: "Which sign-ins failed in the last 30 days?" });
+      script([
+        { kind: "tenant", sources: [], tool: "query_cache", params: { resource: "signIns", where: { "status.errorCode": 50053 }, limit: 50 } },
+        { final: true, answer: "None of them." },
+      ]);
+      const before = prompts.length;
+      await store.sendIntuneChatMessage({ content: "Which of these returned error code 50053?", conversationId: first.conversation.id });
+      const observed = prompts.slice(before).find((prompt) => prompt.includes("Observation:"));
+      assert.ok(observed, "the model read the follow-up's tool result");
+      assert.match(observed!, /No row matched this filter among the 12 signIns rows of the earlier list, collected live for that answer\. Report no matches in that list, not an empty tenant\. The earlier list of 12 sign-ins, collected live for that answer\. Interactive sign-ins collected live from/);
+      assert.doesNotMatch(observed!, /covers only the last 7 days|snapshot holds/);
+    });
+  });
+
   for (const c of [
     { name: "local provider", provider: LOCAL, stop: false },
     { name: "mocked hosted provider", provider: HOSTED, stop: false },
