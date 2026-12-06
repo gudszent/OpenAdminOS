@@ -1,11 +1,14 @@
 import { collectRedactionValues, type RedactionEntry, type RedactionValue } from "@openadminos/runtime";
-import { buildCacheSchema, withoutIdentifyingValues, type CacheSchema } from "./cache-schema.js";
+import { buildCacheSchema, HOST_BUCKETS, withoutIdentifyingValues, type CacheSchema } from "./cache-schema.js";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { collectTenantValues, TenantValueIndex } from "./tenant-values.js";
 import { GRAPH_CACHE_LOG_RESOURCES } from "@openadminos/agent-sdk";
+
+/** The bucket a breakdown gives rows with no value in the grouped field. */
+const NO_VALUE_BUCKET = "not reported";
 
 /** Cached resources whose rows describe people, groups, devices or their activity. */
 const TENANT_IDENTITY_RESOURCES = [
@@ -2678,7 +2681,8 @@ export class IntelligenceSqliteStore {
    * one resource. `groupBy` fields are each counted separately within the
    * filtered set. `ids` restricts the count to earlier matched rows, so a
    * follow-up narrows the previous result instead of starting over. With
-   * `listLimit`, the matching rows are returned too, at most that many.
+   * `listLimit`, the matching rows are returned too, at most that many, in
+   * the order of a queryGraphCache read with `sort` when one is given.
    */
   countGraphCache(input: {
     tenantId: string;
@@ -2687,9 +2691,11 @@ export class IntelligenceSqliteStore {
     groupBy?: string[];
     ids?: string[];
     listLimit?: number;
+    sort?: { field: string; direction?: "asc" | "desc" };
   }): { total: number; groups: Record<string, Record<string, number>>; missing?: Record<string, number>; rows?: unknown[] } {
     const { where, args } = graphCacheWhere(input);
-    return this.countRowsWhere("graph_resources", where, args, input.groupBy, input.listLimit, COUNT_LIST_ORDER);
+    const order = input.sort ? this.queryGraphCacheOrder(input.tenantId, input.resource, input.sort) : COUNT_LIST_ORDER;
+    return this.countRowsWhere("graph_resources", where, args, input.groupBy, input.listLimit, order);
   }
 
   /** The ORDER BY of a query_cache read: its sort, or the most recently seen first. */
@@ -2766,12 +2772,14 @@ export class IntelligenceSqliteStore {
         ? `CASE json_type(${expression.slice("json_extract(".length, -1)}) WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' ELSE CAST(${expression} AS TEXT) END`
         : `CAST(${expression} AS TEXT)`;
       const buckets = this.db
-        .prepare(`SELECT COALESCE(${bucketSql}, 'not reported') AS bucket, COUNT(*) AS count FROM ${table} WHERE ${clause} GROUP BY bucket ORDER BY count DESC, bucket ASC`)
+        .prepare(`SELECT COALESCE(${bucketSql}, '${NO_VALUE_BUCKET}') AS bucket, COUNT(*) AS count FROM ${table} WHERE ${clause} GROUP BY bucket ORDER BY count DESC, bucket ASC`)
         .all(...args) as unknown as Array<{ bucket: string; count: number }>;
       groups[field] = Object.fromEntries(buckets.map((entry) => [entry.bucket, entry.count]));
       // Rows with no value share the "not reported" bucket with a real value of that text; their own count tells them apart.
       const none = (this.db.prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE ${clause} AND (${bucketSql}) IS NULL`).get(...args) as unknown as { count: number } | undefined)?.count ?? 0;
       if (none > 0) missing[field] = none;
+      // A "not reported" bucket that holds only rows with no value is this code's own (HOST_BUCKETS), not a row value.
+      if (none > 0 && groups[field]![NO_VALUE_BUCKET] === none) Object.defineProperty(groups[field], HOST_BUCKETS, { value: new Set([NO_VALUE_BUCKET]) });
     }
     const noValue = Object.keys(missing).length ? { missing } : {};
     if (listLimit === undefined) return { total, groups, ...noValue };

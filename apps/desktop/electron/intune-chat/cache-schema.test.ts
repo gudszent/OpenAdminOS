@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import { buildCacheSchema, filterableSchemaPaths, formatCacheSchema } from "./cache-schema.js";
+import { buildCacheSchema, filterableSchemaPaths, formatCacheSchema, forwardableGroups, HOST_BUCKETS } from "./cache-schema.js";
 import { IntelligenceSqliteStore } from "./sqlite-store.js";
 
 // Shapes follow the Graph signIn resource: status is signInStatus, deviceDetail is deviceDetail.
@@ -132,5 +132,15 @@ describe("cache schema", () => {
       store.close();
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("forwardableGroups", () => {
+  it("passes listed values and the keys their builder marked, never a key judged by its text (Astra A2 round 3)", () => {
+    const schema = buildCacheSchema([{ scope: "All" }, { scope: "5e171ae1-0000-4000-8000-00000000a2a1" }, { userPrincipalName: "a@contoso.example" }]);
+    const marked = Object.defineProperty({ All: 3, "(2 other values)": 4 }, HOST_BUCKETS, { value: new Set(["(2 other values)"]) });
+    assert.deepEqual(forwardableGroups(schema, { scope: marked }), { groups: { scope: { All: 3, "(2 other values)": 4 } }, withheld: {} });
+    assert.deepEqual(forwardableGroups(schema, { scope: { All: 3, "(2 other values)": 4, "5e171ae1-0000-4000-8000-00000000a2a1": 1, "not reported": 2 } }), { groups: { scope: { All: 3 } }, withheld: { scope: 3 } });
+    assert.deepEqual(forwardableGroups(schema, { userPrincipalName: Object.defineProperty({ "a@contoso.example": 1, "(1 other values)": 1 }, HOST_BUCKETS, { value: new Set(["(1 other values)"]) }) }), { groups: {}, withheld: { userPrincipalName: 2 } });
   });
 });

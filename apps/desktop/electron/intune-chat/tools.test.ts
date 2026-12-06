@@ -1624,6 +1624,13 @@ describe("value counts in cache results", () => {
       const manyCounts = (many.result as { valueCounts: Record<string, Record<string, number>> }).valueCounts.appDisplayName!;
       assert.equal(manyCounts["Top app"], 9);
       assert.equal(manyCounts["(12 other values)"], 12);
+      // A kept value that reads exactly like the rest's label keeps its count; the label changes (Astra A2 round 4).
+      store.replaceGraphResources({ tenantId: "tenant-1", resource: "signIns", label: "Sign-ins", scopeSet: ["AuditLog.Read.All"], refreshedAt: new Date().toISOString(),
+        rows: Array.from({ length: 30 }, (_, i) => ({ id: `c${i}`, appDisplayName: i < 9 ? "(12 other values)" : `App ${i}` })) });
+      const clash = await executeIntuneChatTool(toolContext(store), "query_cache", { resource: "signIns", select: ["appDisplayName"], limit: 1 });
+      const clashCounts = (clash.result as { valueCounts: Record<string, Record<string, number>> }).valueCounts.appDisplayName!;
+      assert.equal(clashCounts["(12 other values)"], 9);
+      assert.equal(clashCounts["(12 other values, 2)"], 12);
       store.replaceGraphResources({ tenantId: "tenant-1", resource: "signIns", label: "Sign-ins", scopeSet: ["AuditLog.Read.All"], refreshedAt: new Date().toISOString(), rows });
       // Equality filters, identities and explicit groupBy get no extra counts.
       const plain = await executeIntuneChatTool(toolContext(store), "count_cached", { resource: "signIns", where: { appDisplayName: "Teams" }, groupBy: ["status.errorCode"] });

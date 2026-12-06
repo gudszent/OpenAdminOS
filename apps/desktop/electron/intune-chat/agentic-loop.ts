@@ -21,7 +21,7 @@ import type {
 import { GRAPH_CACHE_RESOURCES, asksAboutMicrosoftRoadmap, asksHowTo, pathForResource, resolveQuestionKind } from "./planner.js";
 import { buildIntuneChatSystemPrompt } from "../state-helpers.js";
 import { fenceTenantData, HostedRedactionResidueError, reasoningWithoutAnswerInChain, resolveContextWindow, stripTenantDataFences } from "@openadminos/runtime";
-import { cacheCallWhere, cacheListResult, liveSignInResult, missingOptionalFieldNote, tenantDataSourceForTool } from "./tools.js";
+import { cacheCallWhere, cacheListResult, liveSignInResult, missingOptionalFieldNote, tenantDataSourceForTool, withoutRowValues } from "./tools.js";
 import { estimateRowTokens, largeResultAnswer, largeResultObservation, resultRowTokenLimit, resultSize } from "./result-size.js";
 import { writeMcpQuery } from "./mcp-query-writer.js";
 import { writeChatDebugEntry } from "./debug-log.js";
@@ -1062,16 +1062,9 @@ export async function runAgenticChat(
       } else { invalidQueries.delete(key); failedGraphFields.delete(key); }
     }
     if (action.tool === "query_cache" || action.tool === "count_cached") {
-      const read = execution.result as { cachedValues?: Array<{ field: string }>; resolvedNames?: unknown[]; totalCount?: number; correctedCount?: number } | undefined;
+      const read = execution.result as MissedValuesRead | undefined;
       correctedCount = execution.trace.error || read?.totalCount !== 0 ? undefined : read.correctedCount;
-      // Fixed host text only: the resolved names are tenant data and stay in the fenced observation.
-      missedValues = execution.trace.error || read?.totalCount !== 0
-        ? undefined
-        : read.resolvedNames?.length
-          ? "the filter put a display name into a user principal name field. resolvedNames in that result lists the matching users' principal names: filter with them."
-          : read.cachedValues?.length ? "no cached row holds a value given in that filter. cachedValues in that result lists the values the field holds."
-            // A zero whose result already counted the corrected filter (text that is only part of the values) is not the answer either.
-            : correctedCount !== undefined ? "the filter as written matched no row. The note in that result gives the count for the corrected filter." : undefined;
+      missedValues = execution.trace.error ? undefined : missedValuesNudge(read);
     }
     // Cache reads and endpoint lookups are deterministic until a refresh; live reads and MCP calls may page or change.
     if (action.tool === "refresh_resource") { answeredCalls.clear(); answeredPages.clear(); rejectedCalls.clear(); }
@@ -1155,6 +1148,17 @@ export async function runAgenticChat(
           const answer = largeResultAnswer({ label, conditions: listed.conditions, metadata });
           return { ok: true, answer, toolTrace, iterations: iteration, ...(responseModel ? { model: responseModel } : {}), documentationSources: [], followUps: [] };
         }
+      }
+    }
+    // A count or a breakdown without list on a resource judged large in this answer: its aggregates reach the model,
+    // but not a group key or name that is a row value (a breakdown by userPrincipalName lists the principals).
+    if (!large && !listed && !live && action.tool === "count_cached" && !execution.trace.error && !input.voice) {
+      const resource = cacheToolResource(action.tool, action.params);
+      if (resource && largeReads.has(resource)) {
+        observed = withoutRowValues(input.tools, resource, observed);
+        // The nudge reads what the model reads: no pointer to names or values withheld from it.
+        missedValues = missedValuesNudge(observed as MissedValuesRead);
+        writeChatDebugEntry({ kind: "large-result", iteration, reason: "aggregate of a resource judged large earlier in this answer" });
       }
     }
     // A count or a breakdown on a local model is answered by code from the result: the model filled in the
@@ -1578,6 +1582,18 @@ export function questionWindow(question: string, resource: GraphCacheResourceKin
 }
 
 const VALIDATION_ERROR = /\b(unsupported|has no change history|counts each timestamp separately|must be|is not a|not a .* field|invalid|unknown|is a tool parameter|needs a number|takes at most|is an object)\b/i;
+
+type MissedValuesRead = { cachedValues?: Array<{ field: string }>; resolvedNames?: unknown[]; totalCount?: number; correctedCount?: number };
+
+/** Why a zero is not the answer yet, from the result the model reads. Fixed host text only: the values stay in the fenced observation. */
+function missedValuesNudge(read: MissedValuesRead | undefined): string | undefined {
+  if (read?.totalCount !== 0) return undefined;
+  return read.resolvedNames?.length
+    ? "the filter put a display name into a user principal name field. resolvedNames in that result lists the matching users' principal names: filter with them."
+    : read.cachedValues?.length ? "no cached row holds a value given in that filter. cachedValues in that result lists the values the field holds."
+      // A zero whose result already counted the corrected filter (text that is only part of the values) is not the answer either.
+      : read.correctedCount !== undefined ? "the filter as written matched no row. The note in that result gives the count for the corrected filter." : undefined;
+}
 
 /** The one cached resource a query_cache or count_cached call reads, if it names a known one. */
 function cacheToolResource(tool: string, params: unknown): GraphCacheResourceKind | undefined {

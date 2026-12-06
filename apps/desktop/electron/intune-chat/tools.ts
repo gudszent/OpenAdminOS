@@ -28,7 +28,7 @@ import { cleanMcpDescription, cleanMcpSchema, McpHostError } from "../mcp/host.j
 import { canonicalEgressText, egressResidue } from "./mcp-egress.js";
 import { canonicalMcpFilter, McpFilterItemError, McpFilterSyntaxError } from "./mcp-filter.js";
 import { collectTenantValues, TenantValueIndex, tenantValueKindForKey } from "./tenant-values.js";
-import { withValueMeaning } from "./cache-schema.js";
+import { forwardableGroups, HOST_BUCKETS, withValueMeaning, type MarkedBuckets } from "./cache-schema.js";
 import { hasMixedScriptToken, isCommonWord, normalizeTokens } from "./mcp-stopwords.js";
 import { graphCacheRequestFromNextLink, resourceStalenessMs, unwrapGraphCollectionPage } from "../state-helpers.js";
 import {
@@ -2118,7 +2118,10 @@ export interface CacheListResult {
    * rows can be written in many forms, and a wider or narrower read of the resource holds them too.
    */
   key: string;
-  /** A plain list of the whole match: no sort and no groupBy. Only such a read is judged by the size rule. */
+  /**
+   * A list of the whole match with no groupBy, in any order: only such a read is judged by the size rule. A sorted
+   * read is one too, so a sorted first read is judged like an unsorted one, and its table keeps the sort.
+   */
   plainList: boolean;
   /** The tool found another reading of the query (a corrected count, cached values, wider matches): the model reads it. */
   corrections: boolean;
@@ -2150,6 +2153,8 @@ export function cacheListResult(ctx: IntuneChatToolContext, tool: string, params
   const fieldNames = [...new Set(records.flatMap((record) => (record && typeof record === "object" && !Array.isArray(record) ? Object.keys(record) : [])))];
   let filters: GraphCacheQueryPredicate[] | undefined;
   try { filters = listItemFilters(ctx, resource, filtersParam(params)); } catch { return undefined; }
+  // The order the read asked for, which the table keeps (query_cache only; count_cached lists in its own order).
+  const sort = tool === "query_cache" ? sortParam(params) : undefined;
   const coverage = typeof read.coverage === "string" ? read.coverage
     : complete ? undefined
       : "The last refresh stopped before every row was read, so the cache holds part of this resource and counts are not tenant-wide totals.";
@@ -2160,13 +2165,13 @@ export function cacheListResult(ctx: IntuneChatToolContext, tool: string, params
     conditions: filters?.length ? describeCacheFilters(filters) : "",
     ...(where ? { where } : {}),
     key: resource,
-    plainList: call.sort === undefined && call.groupBy === undefined,
+    plainList: call.groupBy === undefined,
     corrections: ["correctedCount", "cachedValues", "resolvedNames", "widerMatches", "comparison"].some((field) => read[field] !== undefined),
     attachTable() {
       if (total === 0) return true;
       let attached = false;
       if (total <= CHAT_TABLE_ROW_CAP && ctx.attachTable) {
-        const all = ctx.store.countGraphCache({ tenantId: ctx.tenantId, resource, ...(filters ? { filters } : {}), listLimit: total }).rows ?? [];
+        const all = ctx.store.countGraphCache({ tenantId: ctx.tenantId, resource, ...(filters ? { filters } : {}), ...(sort ? { sort } : {}), listLimit: total }).rows ?? [];
         const table = chatCacheTable(resource, describeCacheFilters(filters), refreshedAt, all, !complete);
         attached = Boolean(table && ctx.attachTable(table) !== false);
       }
@@ -2176,9 +2181,80 @@ export function cacheListResult(ctx: IntuneChatToolContext, tool: string, params
         ctx.forgetListing?.(resource);
       }
       // The admin sees every matching row in the table, so a later "these" means all of them.
-      else ctx.noteListing?.({ resource, filters: filters ?? [], order: { kind: "count" } });
+      // A sorted table shows every row in the read's order: one window over the whole sorted match.
+      else ctx.noteListing?.(sort ? { resource, filters: filters ?? [], order: { kind: "query", sort }, window: { offset: 0, rows: total } } : { resource, filters: filters ?? [], order: { kind: "count" } });
       return attached;
     },
+  };
+}
+
+/**
+ * A count_cached result without list on a resource whose list this answer
+ * judged large, as the model may read it: no row value. Group keys follow
+ * forwardableGroups (cache-schema.ts): only values the stored schema lists
+ * for a non-identifying field pass, key by key, and the others are counted
+ * in withheldGroups. Names other parts of the result carry (resolved
+ * principal names, cached values that are not listed, rows with no value,
+ * the rows at a numeric extreme, policy names) are left out, and a note that
+ * pointed at them is rewritten.
+ */
+export function withoutRowValues(ctx: IntuneChatToolContext, resource: GraphCacheResourceKind, result: unknown): unknown {
+  if (!result || typeof result !== "object" || Array.isArray(result)) return result;
+  const schema = ctx.store.graphCacheSchema(ctx.tenantId, resource);
+  const { resolvedNames, ...read } = result as Record<string, unknown>;
+  const withheld: Record<string, number> = {};
+  const forward = (groups: unknown, keyOf?: (path: string, value: string | number | boolean) => string) => {
+    if (!groups || typeof groups !== "object") return groups;
+    const passed = forwardableGroups(schema, groups as Record<string, Record<string, number>>, keyOf);
+    for (const [field, count] of Object.entries(passed.withheld)) withheld[field] = Math.max(withheld[field] ?? 0, count);
+    return passed.groups;
+  };
+  if (read.groups) read.groups = forward(read.groups);
+  if (read.comparison) read.comparison = forward(read.comparison);
+  // valueCounts write a value with its meaning, as withValueMeaning does.
+  if (read.valueCounts) read.valueCounts = forward(read.valueCounts, (path, value) => withValueMeaning(path, value).replace(/^"(.*)"$/, "$1"));
+  const hadResolved = Array.isArray(resolvedNames) && resolvedNames.length > 0;
+  let droppedValues = false;
+  if (Array.isArray(read.cachedValues)) {
+    read.cachedValues = (read.cachedValues as CachedFieldValues[]).flatMap((entry) => {
+      const key = entry.field.slice(entry.field.lastIndexOf(".") + 1);
+      const values = [entry[key] ?? []].flat();
+      const kept = Object.keys(forwardableGroups(schema, { [entry.field]: Object.fromEntries(values.map((value) => [value, 0])) }).groups[entry.field] ?? {});
+      if (kept.length < values.length) droppedValues = true;
+      return kept.length ? [{ ...entry, [key]: kept }] : [];
+    });
+    if (!(read.cachedValues as unknown[]).length) delete read.cachedValues;
+  }
+  let droppedNames = false;
+  if (Array.isArray(read.missingValues)) {
+    read.missingValues = (read.missingValues as Array<{ field: string; rows: number; names?: string[] }>).map(({ field, rows, names }) => {
+      if (names?.length) droppedNames = true;
+      return { field, rows };
+    });
+  }
+  if (read.extremes && typeof read.extremes === "object") {
+    read.extremes = Object.fromEntries(Object.entries(read.extremes as Record<string, Record<string, { value: unknown; moreTied?: boolean }>>)
+      .map(([field, ends]) => [field, Object.fromEntries(Object.entries(ends).map(([end, { value }]) => [end, { value }]))]));
+    read.extremesNote = "extremes gives the highest and the lowest value of each numeric field over all matching rows; the rows holding them are withheld.";
+  }
+  if (read.grantAlternatives && typeof read.grantAlternatives === "object") {
+    const { names: _policies, ...grant } = read.grantAlternatives as Record<string, unknown>;
+    read.grantAlternatives = grant;
+  }
+  // The tool's note named what is now withheld (resolvedNames, cachedValues, missingValues.names): written again without it.
+  if (hadResolved || droppedValues || droppedNames) {
+    read.note = [
+      hadResolved ? "No row matched. The filter may give a display name where a principal name is stored; the matching principal names are withheld here." : undefined,
+      droppedValues ? (read.cachedValues ? "No row matched. cachedValues lists the values of that field that may be shown here; the others are withheld." : "No row matched. The values that field holds are withheld here.") : undefined,
+      typeof read.correctedCount === "number" ? `With the corrected filter, ${read.correctedCount} cached ${read.correctedCount === 1 ? "row matches" : "rows match"}.` : undefined,
+      missingValuesNote((read.missingValues as Array<{ field: string; rows: number }> | undefined) ?? []),
+      "Counts cover every cached row of this resource. State these numbers; do not count rows yourself.",
+    ].filter(Boolean).join(" ");
+  }
+  return {
+    ...read,
+    ...(Object.keys(withheld).length ? { withheldGroups: withheld } : {}),
+    rowValuesNote: `Earlier in this answer the ${resource} rows were judged too many or incomplete for this prompt, so no value that names a row is in this result${Object.keys(withheld).length ? `: group values that are not in the cache schema are withheld, and withheldGroups gives how many each field has` : ""}. Do not name or guess rows.`,
   };
 }
 
@@ -2285,13 +2361,29 @@ function valueCountsFor(ctx: IntuneChatToolContext, resource: GraphCacheResource
       const sorted = Object.entries(buckets).sort((a, b) => b[1] - a[1]);
       const kept = sorted.slice(0, VALUE_COUNT_BUCKETS);
       if (sorted.length > kept.length) truncated = true;
-      return [field, Object.fromEntries([
-        ...kept.map(([value, rows]) => {
-          const typed = listed.get(field)?.values?.find(candidate => String(candidate) === value) ?? value;
-          return [withValueMeaning(field, typed).replace(/^"(.*)"$/, "$1"), rows] as const;
-        }),
-        ...(sorted.length > kept.length ? [[`(${sorted.length - kept.length} other values)`, sorted.slice(kept.length).reduce((sum, [, rows]) => sum + rows, 0)] as const] : []),
-      ])];
+      const sourceHost = (buckets as MarkedBuckets)[HOST_BUCKETS];
+      const host = new Set<string>();
+      const values = kept.map(([value, rows]) => {
+        const typed = listed.get(field)?.values?.find(candidate => String(candidate) === value) ?? value;
+        const key = withValueMeaning(field, typed).replace(/^"(.*)"$/, "$1");
+        // A bucket the store marked as its own (rows with no value) stays marked.
+        if (sourceHost?.has(value)) host.add(key);
+        return [key, rows] as const;
+      });
+      // The rest is kept apart from the values until it is written: a row value can read exactly like its label, and
+      // then the label changes so that both counts stay.
+      const other = sorted.length > kept.length ? { values: sorted.length - kept.length, rows: sorted.slice(kept.length).reduce((sum, [, rows]) => sum + rows, 0) } : undefined;
+      let rest: string | undefined;
+      if (other) {
+        const taken = new Set(values.map(([key]) => key));
+        rest = `(${other.values} other values)`;
+        for (let n = 2; taken.has(rest); n += 1) rest = `(${other.values} other values, ${n})`;
+        host.add(rest);
+      }
+      const written: MarkedBuckets = Object.fromEntries([...values, ...(other && rest ? [[rest, other.rows] as const] : [])]);
+      // This code's own buckets are marked as such (cache-schema.ts HOST_BUCKETS); a row value of the same text is not.
+      if (host.size) Object.defineProperty(written, HOST_BUCKETS, { value: host });
+      return [field, written];
     }));
     return { valueCounts, valueCountsNote: `valueCounts are exact over all ${counted.total} matching rows${truncated ? ", most frequent values first" : ""}. State them; never count listed rows yourself.` };
   } catch {

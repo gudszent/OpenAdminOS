@@ -99,6 +99,48 @@ function listableValues(path: string, values: ReadonlyArray<string | number | bo
 }
 
 /**
+ * Marks the keys of a bucket object that the code building it wrote itself
+ * and that hold no row value, such as the "(N other values)" rest of a long
+ * breakdown. Only that code sets it; a key is never judged by its text, since
+ * a row can hold any text. The marker is not serialized.
+ */
+export const HOST_BUCKETS: unique symbol = Symbol("host-written bucket keys");
+
+/** A bucket object whose summary keys the code that built it marked. */
+export type MarkedBuckets = Record<string, number> & { [HOST_BUCKETS]?: ReadonlySet<string> };
+
+/**
+ * The group keys of a resource whose rows are kept from the model (judged
+ * large, or withheld from the answer pack) that may still reach it: a key
+ * passes only when the field is not identifying and the stored schema lists
+ * that exact value for it (a value the tool loop's system prompt lists in its
+ * schema; the answer pack sends no schema, so there the key is new to the
+ * model, but no more a row value than in the schema), or the bucket object
+ * marks it as host-written (HOST_BUCKETS). Everything else, "not reported"
+ * included, is withheld. The rule is per key, not per field: a field holding
+ * "All" and object ids forwards "All" and withholds the ids. `withheld`
+ * counts the values withheld per field. `keyOf` gives the key a listed value
+ * is written as, when the breakdown writes values with their meaning.
+ */
+export function forwardableGroups(
+  schema: CacheSchema | undefined,
+  groups: Readonly<Record<string, Readonly<MarkedBuckets>>>,
+  keyOf: (path: string, value: string | number | boolean) => string = (_path, value) => String(value),
+): { groups: Record<string, Record<string, number>>; withheld: Record<string, number> } {
+  const kept: Record<string, Record<string, number>> = {};
+  const withheld: Record<string, number> = {};
+  for (const [path, buckets] of Object.entries(groups)) {
+    const listed = isIdentifyingField(path) ? new Set<string>() : new Set((schema?.fields.find((field) => field.path === path)?.values ?? []).map((value) => keyOf(path, value)));
+    const entries = Object.entries(buckets ?? {});
+    const host = buckets?.[HOST_BUCKETS];
+    const passed = entries.filter(([key]) => listed.has(key) || (!isIdentifyingField(path) && host?.has(key) === true));
+    if (passed.length) kept[path] = Object.fromEntries(passed);
+    if (passed.length < entries.length) withheld[path] = entries.length - passed.length;
+  }
+  return { groups: kept, withheld };
+}
+
+/**
  * The schema without values of identifying fields. A schema stored before
  * a field counted as identifying is read through this, so its values reach
  * neither the prompt nor the tools.

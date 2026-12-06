@@ -354,8 +354,10 @@ describe("large results never reach a model request (sentinel)", () => {
     });
   });
 
-  for (const c of cases) for (const reread of [false, true]) {
-    it(`${c.name}${reread ? ", re-read in other shapes after the large verdict (review F2)" : ""}`, async () => {
+  for (const c of cases) for (const shape of ["plain", "reread", "grouped", "sorted"] as const) {
+    const reread = shape === "reread";
+    const label = { plain: "", reread: ", re-read in other shapes after the large verdict (review F2)", grouped: ", re-read as a breakdown by principal after the large verdict (Astra A2 P1)", sorted: ", sorted on the first read (Astra A2 P1)" }[shape];
+    it(`${c.name}${label}`, async () => {
       await withApp(c, async ({ store, prompts, script }) => {
         const consent = c.provider.local ? {} : { hostedProviderConsent: { tenantId: tenant.id, providerId: c.provider.id, model: c.provider.model, acknowledgedAt: new Date().toISOString() } };
         const where = c.call.where as Record<string, unknown>;
@@ -373,7 +375,17 @@ describe("large results never reach a model request (sentinel)", () => {
             { tool: "query_cache", params: { resource: c.call.resource, filters: [value && typeof value === "object" ? { field, op: Object.keys(value)[0], value: Object.values(value)[0] } : { field, op: "eq", value }], limit: 50 } },
             { final: true, answer: "Model answer." },
           ]
-          : [{ kind: "tenant", sources: [], tool: "count_cached", params: c.call }, { final: true, answer: "Model answer." }]);
+          : shape === "grouped"
+            ? [
+              { kind: "tenant", sources: [], tool: "count_cached", params: { resource: "groups", where: { nosuchfield: "x" } } },
+              { tool: "count_cached", params: c.call },
+              // A breakdown without list: its group keys would be the principals.
+              { tool: "count_cached", params: { resource: c.call.resource, where, groupBy: "userPrincipalName" } },
+              { final: true, answer: "Model answer." },
+            ]
+            : shape === "sorted"
+            ? [{ kind: "tenant", sources: [], tool: "query_cache", params: { resource: c.call.resource, where, sort: { field: "id", direction: "desc" }, limit: 50 } }, { final: true, answer: "Model answer." }]
+            : [{ kind: "tenant", sources: [], tool: "count_cached", params: c.call }, { final: true, answer: "Model answer." }]);
         const first = await store.sendIntuneChatMessage({ content: c.question, ...consent });
         const answer = first.assistantMessage;
         assert.equal(answer.status, "completed", `first turn: ${answer.content}`);
@@ -383,7 +395,21 @@ describe("large results never reach a model request (sentinel)", () => {
           assert.equal(reads.length, 6, JSON.stringify(answer.toolTrace?.map((entry) => entry.tool)));
           for (const entry of reads) assert.equal(entry.error, undefined, entry.error);
         }
+        else if (shape === "grouped") {
+          const grouped = (answer.toolTrace ?? []).filter((entry) => entry.tool === "count_cached" && (entry.params as { groupBy?: unknown }).groupBy);
+          assert.equal(grouped.length, 1);
+          assert.equal(grouped[0]!.error, undefined);
+          // The breakdown reached the model with how many principals there are, not who they are.
+          assert.ok(prompts.some((prompt) => /"withheldGroups":\{"userPrincipalName":30\}/.test(prompt)), "the grouped re-read reached the model without its keys");
+        }
         else assert.match(answer.content, c.answer);
+        if (shape === "sorted") {
+          // The table keeps the order the read asked for.
+          const table = answer.dataTables?.[0];
+          const ids = table?.rows.map((row) => row[table.columns.indexOf("id")]) ?? [];
+          assert.equal(ids.length, 30);
+          assert.deepEqual(ids, [...ids].sort().reverse());
+        }
         assert.doesNotMatch(answer.content, SENTINEL);
         assert.match(JSON.stringify(answer.dataTables), SENTINEL);
         const firstTurn = prompts.length;
@@ -398,7 +424,7 @@ describe("large results never reach a model request (sentinel)", () => {
         assert.equal(second.assistantMessage.status, "completed", second.assistantMessage.content);
         assert.ok(prompts.length > firstTurn, "the follow-up made a model request");
         // The earlier answer's text reached the follow-up as memory; no row value did, in any request of either turn.
-        if (!reread) assert.ok(prompts.slice(firstTurn).some((prompt) => prompt.includes("30 cached")), "the follow-up carried the first answer");
+        if (shape === "plain" || shape === "sorted") assert.ok(prompts.slice(firstTurn).some((prompt) => prompt.includes("30 cached")), "the follow-up carried the first answer");
         for (const prompt of prompts) assert.doesNotMatch(prompt, SENTINEL);
         const stored = (await store.getIntuneChatMessages(first.conversation.id)).find((message) => message.id === answer.id)!;
         assert.doesNotMatch(stored.content, SENTINEL);
@@ -406,6 +432,69 @@ describe("large results never reach a model request (sentinel)", () => {
       });
     });
   }
+  it("a breakdown after the large verdict forwards listed values only, key by key: 'All' passes, object ids are counted (Astra A2 round 2)", async () => {
+    const ids = ["5e171ae1-0000-4000-8000-00000000a2a1", "5e171ae1-0000-4000-8000-00000000a2a2"];
+    const rows = users().map((row, i) => ({ ...row, assignmentScope: i < 10 ? "All" : ids[i % 2] }));
+    await withApp({ ...cases[0]!, rows }, async ({ store, prompts, script }) => {
+      script([
+        { kind: "tenant", sources: [], tool: "count_cached", params: { resource: "groups", where: { nosuchfield: "x" } } },
+        { tool: "count_cached", params: cases[0]!.call },
+        { tool: "count_cached", params: { resource: "users", where: { department: "Legal" }, groupBy: "assignmentScope" } },
+        { final: true, answer: "Model answer." },
+      ]);
+      const message = (await store.sendIntuneChatMessage({ content: cases[0]!.question })).assistantMessage;
+      assert.equal(message.status, "completed", message.content);
+      const toModel = prompts.join("\n");
+      assert.match(toModel, /"groups":\{"assignmentScope":\{"All":10\}\}/);
+      assert.match(toModel, /"withheldGroups":\{"assignmentScope":2\}/);
+      for (const id of ids) assert.ok(!toModel.includes(id), `${id} reached the model`);
+      for (const prompt of prompts) assert.doesNotMatch(prompt, SENTINEL);
+    });
+  });
+
+  it("a raw value that reads like the host's summary bucket is withheld like any other (Astra A2 round 3)", async () => {
+    // Twelve scope texts: too many for the schema to list, one of them reading like "(N other values)".
+    const scopes = ["(123 other values)", ...Array.from({ length: 11 }, (_, i) => `Scope ${i}`)];
+    const rows = users().map((row, i) => ({ ...row, assignmentScope: scopes[i % scopes.length] }));
+    await withApp({ ...cases[0]!, rows }, async ({ store, prompts, script }) => {
+      script([
+        { kind: "tenant", sources: [], tool: "count_cached", params: { resource: "groups", where: { nosuchfield: "x" } } },
+        { tool: "count_cached", params: cases[0]!.call },
+        // A miss lists the values the field holds (cachedValues); a breakdown lists them as group keys.
+        { tool: "count_cached", params: { resource: "users", where: { assignmentScope: "Nowhere" } } },
+        { tool: "count_cached", params: { resource: "users", where: { department: "Legal" }, groupBy: "assignmentScope" } },
+        { final: true, answer: "Model answer." },
+      ]);
+      const message = (await store.sendIntuneChatMessage({ content: cases[0]!.question })).assistantMessage;
+      assert.equal(message.status, "completed", message.content);
+      const reads = (message.toolTrace ?? []).filter((entry) => (entry.params as { resource?: string }).resource === "users");
+      assert.equal(reads.length, 3);
+      for (const entry of reads) assert.equal(entry.error, undefined, entry.error);
+      const toModel = prompts.join("\n");
+      assert.match(toModel, /"withheldGroups":\{"assignmentScope":12\}/);
+      assert.ok(!toModel.includes("123 other values"), "the raw value reached the model");
+    });
+  });
+
+  it("after the large verdict, a breakdown keeps its no-value bucket and its comparison (Fable A2 round 4)", async () => {
+    // Three Legal users have no userType: their "not reported" bucket is the store's own, not a row value.
+    const rows = [...users(), ...Array.from({ length: 3 }, (_, i) => ({ id: `n-${i}`, displayName: `Nobody ${i}`, userPrincipalName: `nobody${i}@contoso.example`, accountEnabled: true, department: "Legal" }))];
+    await withApp({ ...cases[0]!, rows }, async ({ store, prompts, script }) => {
+      script([
+        { kind: "tenant", sources: [], tool: "count_cached", params: { resource: "groups", where: { nosuchfield: "x" } } },
+        { tool: "count_cached", params: cases[0]!.call },
+        // Filtered to one userType and grouped by it: comparison counts every userType in Legal.
+        { tool: "count_cached", params: { resource: "users", where: { department: "Legal", userType: "Member" }, groupBy: "userType" } },
+        { final: true, answer: "Model answer." },
+      ]);
+      const message = (await store.sendIntuneChatMessage({ content: cases[0]!.question })).assistantMessage;
+      assert.equal(message.status, "completed", message.content);
+      const toModel = prompts.join("\n");
+      assert.match(toModel, /"groups":\{"userType":\{"Member":30\}\},"comparison":\{"userType":\{"Member":30,"not reported":3\}\}/);
+      assert.doesNotMatch(toModel, /withheldGroups/);
+    });
+  });
+
   /**
    * The answer pack (A2c): a 1-6B local model in auto mode skips the tool
    * loop, and a hosted provider set to always use the pack does too. The same
