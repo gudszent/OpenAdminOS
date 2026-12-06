@@ -6031,11 +6031,15 @@ rows in every consumer.
 - **Check speed and memory (Apple Silicon, Node 26, synthetic rows).** At 10,000
   rows every path stays under the limits (longest single call 50 ms). At 100,000
   rows time (worst 797 ms for projection plus both sign-in checks) and memory
-  (worst +173 MB RSS) are within the 2 s and 256 MB limits, but a 100,000-row run
-  blocks the main thread for up to about 0.8 s, and single calls take 217 to
-  564 ms against a 200 ms goal. Owner decision: accepted as a known limit; a
-  worker-thread follow-up (B8b) moves projection and checks off the main thread.
-  Script: `packages/checks/scripts/measure.ts`; the table is in the plan, item B8.
+  (worst +173 MB RSS) are within the 2 s and 256 MB limits; single calls take 217
+  to 564 ms against a 200 ms goal. Script: `packages/checks/scripts/measure.ts`;
+  the table is in the plan, item B8.
+- **Checks run in a worker thread (a599e926).** The main thread is blocked for
+  1 to 2 ms at 100,000 rows. The shipped build measured about 723 ms and +188 MB
+  at 100,000 cache sign-ins (in-process: 726 ms, +173 MB). The worker opens the
+  database read-only and reuses the store's row projection; results are identical
+  to the in-process run. If the cache refreshes or expires during a run, the
+  answer says "changed while the checks ran".
 - **In-app rounds (real tenant, Qwen3.5-4B Q4_K_M, 65,536 context, three runs
   each).** Round 1 (2026-12-06, HEAD before the e2e fixes): live 30-day count (209
   rows, equal to a recount), Stop, Checks with 0 model calls, live "these" pins and
@@ -6054,6 +6058,9 @@ rows in every consumer.
   took 16.6 to 35.4 s (one Graph request 11.5 to 15.8 s; 56 to 73 s with daily
   slices), 210 rows equal to a recount, 0 row values in 21 model requests.
   Evidence is in the session scratchpad of the working session, not in the repo.
+- **In-app check (2026-12-06, after the worker change).** Re-attach after reload
+  and Checks through the worker passed on the real tenant (Haiku observer,
+  Qwen3.5-4B, two runs each).
 - **Not verified live.** More than 500 rows pinned from the cache, the changed-cache
   line, 429 throttling, a licence refusal, the 100,000-row budget and the
   retention line: the tenant is too small. They are covered by unit tests with a
@@ -6086,8 +6093,7 @@ rows in every consumer.
     none were in that window; rows kept from the model since an earlier answer
     stay kept for every read of the resource in the turn, so no page of them is
     shown as a table.
-- **Open follow-ups.** Worker thread for projection and checks (B8b); the W1 model
-  wording and the D8 refusal prefix; measuring the 6 to 15B and over-15B classes; hosted accuracy baseline
+- **Open follow-ups.** The W1 model wording and the D8 refusal prefix; measuring the 6 to 15B and over-15B classes; hosted accuracy baseline
   and code-written answers for hosted providers (A1, A6); Sign-in failure
   explainer and Compliance overview as Checks consumers (B5, B5b) after a
   published build; the Graph-step window and threshold module names (`TODO(ugur)`).

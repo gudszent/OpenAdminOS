@@ -26,6 +26,7 @@ All notable changes to OpenAdminOS are recorded here. Format follows [Keep a Cha
 
 ### Changed
 
+- Chat Checks run in a worker thread, so a large cache read no longer blocks the app's main thread (1 to 2 ms at 100,000 rows); results are unchanged.
 - Chat's cache schema no longer lists values of identifying fields (names, e-mail addresses, ids, IP addresses, device names); department and office location stay listed as categories.
 - Chat answers "which users failed" with users and sign-ins counted separately, and words conditions and fields in plain English instead of raw property names.
 - Chat's live sign-in collection reads the whole window in one newest-first query paged through `@odata.nextLink` instead of 30 one-day slices; a small tenant is collected in one request instead of about a minute of paced requests.
