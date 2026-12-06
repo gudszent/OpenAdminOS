@@ -39,6 +39,7 @@ All notable changes to OpenAdminOS are recorded here. Format follows [Keep a Cha
 
 ### Fixed
 
+- Chat keeps rows of a large or incomplete live Graph read (`graph_get`) and of large results in voice answers from the model, as for cache reads: the model gets counts and coverage, the rows go to a table.
 - Chat refuses a second send while a conversation's answer is still running, so two sign-in collections no longer overlap.
 - A send while an answer is still running is refused with a plain message, and the question stays in the composer.
 - Chat on a local model writes a compared number or a negation as a filter, not as a split it reads by eye: such questions get no groupBy in the reply schema, and a numeric comparison requires a filter (Qwen4-35B on the Chat cache eval: 140 and 141 of 141, up from 136; Qwen3.5-4B unchanged at 141).

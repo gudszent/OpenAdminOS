@@ -21,7 +21,7 @@ import type {
 import { GRAPH_CACHE_RESOURCES, asksAboutMicrosoftRoadmap, asksHowTo, pathForResource, resolveQuestionKind } from "./planner.js";
 import { buildIntuneChatSystemPrompt } from "../state-helpers.js";
 import { fenceTenantData, HostedRedactionResidueError, reasoningWithoutAnswerInChain, resolveContextWindow, stripTenantDataFences } from "@openadminos/runtime";
-import { cacheCallWhere, cacheListResult, livePinned, liveSignInResult, pinnedQuestionForms, missingOptionalFieldNote, tenantDataSourceForTool, withoutRowValues } from "./tools.js";
+import { cacheCallWhere, cacheListResult, graphListResult, livePinned, liveSignInResult, pinnedQuestionForms, missingOptionalFieldNote, tenantDataSourceForTool, withoutRowValues } from "./tools.js";
 import { estimateRowTokens, largeResultAnswer, largeResultObservation, resultRowTokenLimit, resultSize } from "./result-size.js";
 import { writeMcpQuery } from "./mcp-query-writer.js";
 import { writeChatDebugEntry } from "./debug-log.js";
@@ -477,8 +477,18 @@ export async function runAgenticChat(
   let invalidFinals = 0;
   // Rule (c)'s row token budget for this model, once looked up; tokens is undefined when the rule does not apply.
   let rowLimit: { tokens: number | undefined } | undefined;
-  // Resources a list read was judged large for in this run (see cacheListResult's key).
+  // Resources a list read was judged large for in this run (see cacheListResult's key and graphListResult's key).
   const largeReads = new Set<string>();
+  // Rule (c)'s budget, looked up once per run; Stop during a stalled lookup ends the turn there.
+  const rowTokenBudget = async (): Promise<number | undefined> => {
+    if (!rowLimit) {
+      const model = input.model ?? input.llm.defaultModel;
+      const contextWindow = await resolveContextWindow(input.llm, model, input.signal);
+      assertNotCancelled(input.signal);
+      rowLimit = { tokens: resultRowTokenLimit({ providerIsLocal: true, ...(model ? { model } : {}), ...(contextWindow ? { contextWindow } : {}) }) };
+    }
+    return rowLimit.tokens;
+  };
   const blockedAnswer = (): RunAgenticChatResult => ({
     ok: true,
     answer: 'I could not establish which records match because a data lookup failed. No verified count is available. Open What ran to inspect the failed lookup, then retry the question.',
@@ -1126,7 +1136,8 @@ export async function runAgenticChat(
       questionCheck = missing;
       input.tools.forgetListing?.("signIns");
     }
-    const listed = !live && !input.voice && !execution.trace.error ? cacheListResult(input.tools, action.tool, action.params, execution.result) : undefined;
+    // Voice follows the same rule: no row of a large result reaches its model (it reads the metadata and states counts).
+    const listed = !live && !execution.trace.error ? cacheListResult(input.tools, action.tool, action.params, execution.result) : undefined;
     if (listed) {
       // After a large verdict, no later list read of that resource in this run reaches the model with rows, in any
       // shape or with any conditions (sorted, paged, grouped, rewritten, wider or narrower).
@@ -1149,13 +1160,7 @@ export async function runAgenticChat(
           return Boolean(coverage?.covered && !coverage.drop?.length && !coverage.sameAs?.length && !coverage.rank);
         });
         // Rule (c) needs the provider's context window: looked up once per run, and only when rules (a) and (b) leave it to decide.
-        if (covered && listed.complete && input.providerIsLocal && !rowLimit) {
-          const model = input.model ?? input.llm.defaultModel;
-          const contextWindow = await resolveContextWindow(input.llm, model, input.signal);
-          // Stop during a stalled lookup ends the turn here, not after it.
-          assertNotCancelled(input.signal);
-          rowLimit = { tokens: resultRowTokenLimit({ providerIsLocal: true, ...(model ? { model } : {}), ...(contextWindow ? { contextWindow } : {}) }) };
-        }
+        if (covered && listed.complete && input.providerIsLocal) await rowTokenBudget();
         rowTokenLimit = rowLimit?.tokens;
         rowTokens = estimateRowTokens(listed.rows, listed.total);
         size = resultSize({ covered, complete: listed.complete, rowTokens, ...(rowTokenLimit !== undefined ? { rowTokenLimit } : {}) });
@@ -1179,7 +1184,8 @@ export async function runAgenticChat(
         const tableShown = carried ? false : listed.attachTable();
         observed = largeResultObservation(metadata, { table: tableShown });
         writeChatDebugEntry({ kind: "large-result", iteration, reason: earlier ? "judged large earlier in this answer" : carried ? "kept from the model since an earlier answer" : size.large ? size.reason : undefined, rowCount: listed.total, rowTokens, rowTokenLimit, tableShown });
-        if (!earlier && !carried && invalidQueries.size === 0 && [...required].every(id => attemptedServers.has(id))) {
+        // Voice keeps its own spoken answer: the model words the count from the metadata.
+        if (!input.voice && !earlier && !carried && invalidQueries.size === 0 && [...required].every(id => attemptedServers.has(id))) {
           const label = GRAPH_CACHE_RESOURCES.find(entry => entry.resource === listed.resource)?.label ?? listed.resource;
           // Rows the comparison left out for want of a value are said, without names: these rows stay with the table.
           const answer = largeResultAnswer({ label: livePin ? `${label} of the earlier list` : label, filters: listed.filters, metadata, more: missingValueLines(execution.result, { names: false }), collected: livePin });
@@ -1187,9 +1193,35 @@ export async function runAgenticChat(
         }
       }
     }
+    // A live Graph list read follows the same rule (graph_get has no coverage check, so rule (a) does not route it):
+    // incomplete (a nextLink, a count over the rows read, cut to the row or payload cap) or over a local model's row
+    // budget, the model reads metadata only and the rows go to a table when the path is a cached resource. After a
+    // large verdict on the resource in this answer, or rows of it withheld since an earlier one, no row reaches it.
+    const graphListed = !execution.trace.error ? graphListResult(input.tools, action.tool, execution.result) : undefined;
+    if (graphListed) {
+      const resource = graphListed.resource;
+      const earlier = largeReads.has(graphListed.key);
+      const carried = !earlier && Boolean(resource && (input.earlierWithheld?.has(resource) || livePinned(input.tools, resource)));
+      let size: ReturnType<typeof resultSize> = { large: false };
+      let rowTokens = 0;
+      let rowTokenLimit: number | undefined;
+      if (!earlier && !carried) {
+        if (graphListed.metadata.complete && graphListed.rows.length && input.providerIsLocal) rowTokenLimit = await rowTokenBudget();
+        rowTokens = estimateRowTokens(graphListed.rows, graphListed.rows.length);
+        size = resultSize({ covered: true, complete: graphListed.metadata.complete, rowTokens, ...(rowTokenLimit !== undefined ? { rowTokenLimit } : {}) });
+      }
+      if (earlier || carried || size.large) {
+        large = true;
+        largeReads.add(graphListed.key);
+        if (carried && resource && input.earlierWithheld?.has(resource)) input.onEarlierWithheld?.(resource);
+        const tableShown = carried ? false : graphListed.attachTable();
+        observed = largeResultObservation(graphListed.metadata, { table: tableShown });
+        writeChatDebugEntry({ kind: "large-result", iteration, reason: earlier ? "judged large earlier in this answer" : carried ? "kept from the model since an earlier answer" : size.large ? size.reason : undefined, rowCount: graphListed.metadata.rowCount, rowTokens, rowTokenLimit, tableShown, tool: "graph_get" });
+      }
+    }
     // A count or a breakdown without list on a resource judged large in this answer: its aggregates reach the model,
     // but not a group key or name that is a row value (a breakdown by userPrincipalName lists the principals).
-    if (!large && !listed && !live && action.tool === "count_cached" && !execution.trace.error && !input.voice) {
+    if (!large && !listed && !live && action.tool === "count_cached" && !execution.trace.error) {
       const resource = cacheToolResource(action.tool, action.params);
       // An earlier answer's live rows were large: their breakdowns follow the same group-key rule.
       const carried = Boolean(resource && !largeReads.has(resource) && input.earlierWithheld?.has(resource));

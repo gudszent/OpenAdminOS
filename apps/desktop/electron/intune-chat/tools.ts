@@ -2245,6 +2245,80 @@ export function cacheListResult(ctx: IntuneChatToolContext, tool: string, params
   };
 }
 
+/** A graph_get collection read, as the large-result rule (result-size.ts) reads it. */
+export interface GraphListResult {
+  /** The cached resource the path reads, when it is one: only then can a table be attached or the verdict carried. */
+  resource?: GraphCacheResourceKind;
+  /** What a large verdict covers for the rest of the run: the resource, else the path. */
+  key: string;
+  /** The rows the model would read. */
+  rows: unknown[];
+  metadata: LargeResultMetadata;
+  /** Attaches the rows the read returned as a Chat table; false when none can be (no cached resource for the path). */
+  attachTable(): boolean;
+}
+
+/** A Graph property name, never a value used as a key (an id, an address). */
+const GRAPH_PROPERTY_NAME = /^(?:@odata\.[A-Za-z]+|[a-z][A-Za-z0-9]*(?:@odata\.[A-Za-z]+)?)$/;
+
+/**
+ * A Graph path as one key, whatever its spelling: no query (its options and their order are not part of it), no
+ * version prefix, no repeated or trailing slash, lower case (Graph paths are case-insensitive), as the endpoint
+ * catalog compares them. Ids stay as written, so another object's list is another key.
+ */
+function graphPathKey(path: string): string {
+  return path.split("?")[0]!.replace(/\/{2,}/g, "/").replace(/^\/(?:v1\.0|beta)(?=\/|$)/i, "").replace(/(.)\/+$/, "$1").toLowerCase();
+}
+
+/** The cached resource a Graph path reads, as the stored answer's trace reads it (service.ts traceResource). */
+function graphPathResource(path: string): GraphCacheResourceKind | undefined {
+  const key = graphPathKey(path);
+  return GRAPH_CACHE_RESOURCES.find((definition) => graphPathKey(pathForResource(definition.resource).path) === key)?.resource;
+}
+
+/**
+ * The listed rows of a successful graph_get collection read, or undefined for
+ * any other call or a single object. Incomplete when Graph has more rows
+ * (a nextLink, a count over the rows read) or the result was cut to the row
+ * or payload cap.
+ */
+export function graphListResult(ctx: IntuneChatToolContext, tool: string, result: unknown): GraphListResult | undefined {
+  if (tool !== "graph_get" || !result || typeof result !== "object" || Array.isArray(result)) return undefined;
+  const read = result as Record<string, unknown>;
+  if (typeof read.rowCountInPage !== "number" || typeof read.path !== "string") return undefined;
+  const path = read.path;
+  const rows = Array.isArray(read.rows) ? read.rows as unknown[] : [];
+  const fetched = read.rowCountInPage;
+  const total = typeof read.totalCount === "number" ? read.totalCount : undefined;
+  const complete = read.truncated !== true && read.nextLinkPresent !== true && rows.length === fetched && (total === undefined || total <= fetched);
+  const shown = rows.length.toLocaleString("en-US");
+  // With Graph's own count ($count=true) the total is exact; only the rows are not all read.
+  const coverage = complete ? undefined
+    : total !== undefined
+      ? `Microsoft Graph reports ${total.toLocaleString("en-US")} ${total === 1 ? "row" : "rows"} in all, an exact count; this live read returned ${shown} of them, so not every row was read.`
+      : `This live read covers ${shown} ${rows.length === 1 ? "row" : "rows"}; Microsoft Graph has more that were not read, so this is not a full count.`;
+  const fieldNames = [...new Set(rows.flatMap((row) => (row && typeof row === "object" && !Array.isArray(row) ? Object.keys(row) : [])))].filter((key) => GRAPH_PROPERTY_NAME.test(key));
+  const resource = graphPathResource(path);
+  const metadata: LargeResultMetadata = {
+    rowCount: total ?? Math.max(fetched, rows.length),
+    complete,
+    ...(coverage ? { coverage } : {}),
+    fieldNames,
+    queryDescription: `graph_get on ${path}`,
+  };
+  return {
+    ...(resource ? { resource } : {}),
+    key: resource ?? `graph:${graphPathKey(path)}`,
+    rows,
+    metadata,
+    attachTable() {
+      if (!resource || !ctx.attachTable || !rows.length) return false;
+      const table = chatCacheTable(resource, "Read live from Microsoft Graph", new Date().toISOString(), rows, !complete);
+      return Boolean(table && ctx.attachTable({ ...table, liveCoverage: coverage ?? `Read live from Microsoft Graph for this answer: ${shown} ${rows.length === 1 ? "row" : "rows"}.` }) !== false);
+    },
+  };
+}
+
 /**
  * A count_cached result without list on a resource whose list this answer
  * judged large, as the model may read it: no row value. Group keys follow

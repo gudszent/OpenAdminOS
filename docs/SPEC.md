@@ -5827,6 +5827,25 @@ is deferred and not built.
   the data is incomplete; over the budget only metadata goes. Values withheld from
   a pack are not listed in its breakdowns, and a covered zero is stated as an exact
   zero.
+- **Live Graph reads and voice follow the same rule (built 2026-12-06).** A
+  `graph_get` list is large when it is incomplete (Graph returned a nextLink,
+  reports more rows than were read, or the read was cut to its row or payload
+  cap) or, on a local model, over the row budget; it has no coverage check, so
+  rule (a) does not route it. The model then reads the row count, coverage,
+  field names and the path only, and the rows go to a table when the path is a
+  cached resource (the table reads "collected"; a path with no cached resource
+  shows no table, and the note says so). With Graph's own count (`$count=true`)
+  the row count is exact and the coverage says only that not every row was read.
+  A later read of a resource judged large in the answer, or kept from the model
+  since an earlier answer, gets no rows; a path with no cached resource is
+  matched in any spelling (case, version prefix, trailing slash, query options).
+  In voice, the tool loop applies the same rule to `query_cache` and
+  `count_cached` lists, their breakdowns and `graph_get` lists; its model states
+  the counts from the metadata, and code does not write the voice answer. Known
+  limits: the voice answer pack (small local models in voice) does not apply
+  the size rule yet and sends its rows as before; and a path with no cached
+  resource is not carried to a later turn, so the next turn judges it fresh by
+  the same rule.
 - **Measured threshold (2026-12-06).** Qwen3.5-4B Q4_K_M (unsloth GGUF) on the Llama
   app with llama.cpp 1.1.1, 65,536-token context, list-size split of the
   Chat cache eval, three runs each: lists of 10, 25 and 50 rows were answered

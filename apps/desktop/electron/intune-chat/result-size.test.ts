@@ -11,7 +11,7 @@ import { runAgenticChat } from "./agentic-loop.js";
 import { estimateRowTokens, largeResultAnswer, RESULT_SIZE_CLASSES, resultRowTokenLimit, resultSize } from "./result-size.js";
 import { GRAPH_CACHE_RESOURCES } from "./planner.js";
 import { IntelligenceSqliteStore } from "./sqlite-store.js";
-import type { IntuneChatToolContext } from "./tools.js";
+import { graphListResult, type IntuneChatToolContext } from "./tools.js";
 
 const tenant: TenantRecord = { id: "tenant-1", displayName: "Contoso", username: "admin@contoso.example", homeAccountId: "home-1", addedAt: "2026-06-01T10:00:00.000Z" };
 const SENTINEL = /SENTINEL-A2/i;
@@ -75,7 +75,7 @@ describe("result size rule", () => {
 describe("large results in the agentic loop", () => {
   const listLegal = JSON.stringify({ tool: "count_cached", params: { resource: "users", where: { department: "Legal" }, list: true } });
 
-  async function run(options: { providerIsLocal: boolean; contextWindow?: number; partial?: boolean; question?: string; replies?: string[]; rows?: Array<Record<string, unknown>> }) {
+  async function run(options: { providerIsLocal: boolean; contextWindow?: number; partial?: boolean; question?: string; replies?: string[]; rows?: Array<Record<string, unknown>>; voice?: boolean; /** What graph_get returns, or what each call returns in turn. */ graph?: Record<string, unknown> | Array<Record<string, unknown>> }) {
     const dir = await mkdtemp(join(tmpdir(), "openadminos-result-size-"));
     const store = new IntelligenceSqliteStore(join(dir, "openadminos.db"));
     try {
@@ -93,9 +93,13 @@ describe("large results in the agentic loop", () => {
       };
       const tables: ChatDataTable[] = [];
       const notices: string[] = [];
+      let graphCalls = 0;
       const tools: IntuneChatToolContext = {
         tenantId: tenant.id, store, grantedScopes: new Set(DEFAULT_GRAPH_READ_SCOPE_NAMES),
-        graphForScopes: async () => { throw new Error("no Graph"); },
+        graphForScopes: async () => {
+          if (!options.graph) throw new Error("no Graph");
+          return { listManagedDevices: async () => [], retireManagedDevice: async () => { throw new Error("no writes"); }, request: async () => (Array.isArray(options.graph) ? options.graph[Math.min(graphCalls++, options.graph.length - 1)] : options.graph) };
+        },
         refreshResource: async () => { throw new Error("no refresh"); },
         attachTable: (table: ChatDataTable) => { tables.push(table); return true; },
         noteTableOmission: (note: string) => notices.push(note),
@@ -104,6 +108,7 @@ describe("large results in the agentic loop", () => {
         question: options.question ?? "Which users are in the Legal department?",
         tenant, providerId: options.providerIsLocal ? "ollama" : "anthropic", providerIsLocal: options.providerIsLocal,
         model: "qwen3.5:4b", llm, tools, plannedResources: ["users"], agentSuggestions: [], generatedAt: new Date().toISOString(), maxTokens: 900,
+        ...(options.voice ? { voice: true, observationCharBudget: 6000 } : {}),
       });
       return { result, prompts, tables, notices };
     } finally {
@@ -111,6 +116,62 @@ describe("large results in the agentic loop", () => {
       await rm(dir, { recursive: true, force: true });
     }
   }
+
+  it("voice: a large cache list, its breakdown and an incomplete graph_get reach the model as metadata only (follow-up F2)", async () => {
+    const replies = [
+      listLegal,
+      JSON.stringify({ tool: "count_cached", params: { resource: "users", where: { department: "Legal" }, groupBy: "userPrincipalName" } }),
+      JSON.stringify({ tool: "graph_get", params: { path: "/users" } }),
+      JSON.stringify({ final: true, answer: "Thirty users are in Legal; the rows are in the chat table." }),
+    ];
+    const graph = { value: users(), "@odata.nextLink": "https://graph.microsoft.com/beta/users?$skiptoken=next" };
+    for (const providerIsLocal of [false, true]) {
+      const { result, prompts, tables } = await run({ providerIsLocal, partial: true, voice: true, replies, graph });
+      assert.equal(result.ok, true);
+      // Voice keeps its spoken answer: the model words the count, code does not answer for it.
+      assert.equal(result.ok && result.answer, "Thirty users are in Legal; the rows are in the chat table.");
+      assert.equal(prompts.length, 4, "every read went back to the model");
+      for (const prompt of prompts) assert.doesNotMatch(prompt, SENTINEL);
+      assert.match(prompts[1]!, /"rowCount":30/);
+      assert.match(prompts[2]!, /"withheldGroups":\{"userPrincipalName":30\}/);
+      assert.match(prompts[3]!, /graph_get on \/users/);
+      assert.match(JSON.stringify(tables), SENTINEL, "the rows are in the tables");
+    }
+  });
+
+  it("graph_get: a read of another spelling of a path judged large keeps its rows from the model (Astra F2 review)", async () => {
+    // A path with no cached resource: its verdict is kept under the path, whatever its spelling.
+    const skus = (n: number) => Array.from({ length: n }, (_, i) => ({ skuId: `sku-${i}`, skuPartNumber: `SENTINEL-A2-SKU-${i}` }));
+    // The first read has a nextLink, so it is incomplete; the second is small and complete, under another spelling.
+    const more = { value: skus(5), "@odata.nextLink": "https://graph.microsoft.com/beta/subscribedSkus?$skiptoken=next" };
+    const { result, prompts, tables } = await run({
+      providerIsLocal: false,
+      replies: [
+        JSON.stringify({ tool: "graph_get", params: { path: "/subscribedSkus" } }),
+        JSON.stringify({ tool: "graph_get", params: { path: "/SubscribedSkus/", query: { $select: "skuPartNumber,skuId" } } }),
+        JSON.stringify({ final: true, answer: "Done." }),
+      ],
+      graph: [more, { value: skus(2) }],
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.ok(result.toolTrace.every((entry) => !entry.error), JSON.stringify(result.toolTrace.map((entry) => entry.error)));
+    assert.equal(prompts.length, 3);
+    for (const prompt of prompts) assert.doesNotMatch(prompt, SENTINEL);
+    assert.match(prompts[2]!, /"rowCount":2\b/);
+    // Not a cached resource: no table, and the metadata says none is shown.
+    assert.equal(tables.length, 0);
+    assert.match(prompts[1]!, /no table of them is shown/);
+  });
+
+  it("graph_get: with Graph's own count the row count is exact, and the coverage says only that not every row was read (Fable F2 review)", () => {
+    const read = graphListResult({} as IntuneChatToolContext, "graph_get", {
+      path: "/users", query: { $count: "true", $top: "1" }, rowCountInPage: 1, returnedRows: 1, totalCount: 500, nextLinkPresent: true, truncated: true, rows: [{ id: "u-1" }],
+    });
+    assert.equal(read?.metadata.rowCount, 500);
+    assert.equal(read?.metadata.complete, false);
+    assert.match(read?.metadata.coverage ?? "", /reports 500 rows in all, an exact count; this live read returned 1 of them, so not every row was read\./);
+    assert.doesNotMatch(read?.metadata.coverage ?? "", /not a full count/);
+  });
 
   it("rule (c): a local model's covered list over its row limit is written by code, with a table and no rows to the model", async () => {
     const { result, prompts, tables } = await run({ providerIsLocal: true, contextWindow: 2_000 });
@@ -258,7 +319,7 @@ describe("large results never reach a model request (sentinel)", () => {
     answer: RegExp;
   }
 
-  async function withApp(c: Case, run: (app: { store: AppStateStore; prompts: string[]; script: (replies: unknown[]) => void }) => Promise<void>, options: { mode?: "auto" | "always-deterministic"; contextWindow?: number; contextWindowLookup?: RunLlmApi["contextWindow"] } = {}) {
+  async function withApp(c: Case, run: (app: { store: AppStateStore; prompts: string[]; script: (replies: unknown[]) => void; /** What a live Graph read of the case's path returns; more adds a nextLink. */ graph: { rows: Array<Record<string, unknown>>; more: boolean } }) => Promise<void>, options: { mode?: "auto" | "always-deterministic"; contextWindow?: number; contextWindowLookup?: RunLlmApi["contextWindow"] } = {}) {
     const dir = await mkdtemp(join(tmpdir(), "openadminos-result-size-app-"));
     const statePath = join(dir, "state.json");
     await writeFile(statePath, JSON.stringify({
@@ -271,6 +332,7 @@ describe("large results never reach a model request (sentinel)", () => {
     let replies: string[] = [];
     let reply = 0;
     const path = c.resource === "users" ? "/users" : "/auditLogs/signIns";
+    const graph = { rows: c.rows, more: false };
     const store = new AppStateStore({
       filePath: statePath, userDataPath: dir, statsApiUrl: "",
       tokenStore: { read: async () => "", write: async () => undefined },
@@ -279,7 +341,9 @@ describe("large results never reach a model request (sentinel)", () => {
       graphFactory: () => ({
         listManagedDevices: async () => [],
         retireManagedDevice: async () => { throw new Error("no writes"); },
-        request: async (request: { path: string }) => ({ value: request.path === path ? c.rows : [] }),
+        request: async (request: { path: string }) => (request.path === path
+          ? { value: graph.rows, ...(graph.more ? { "@odata.nextLink": `https://graph.microsoft.com/beta${path}?$skiptoken=next` } : {}) }
+          : { value: [] }),
       }),
       llmFactory: () => ({
         available: true, defaultModel: c.provider.model,
@@ -304,7 +368,7 @@ describe("large results never reach a model request (sentinel)", () => {
         tenantId: tenant.id, resource: c.resource, label: c.resource, scopeSet: [...GRAPH_CACHE_RESOURCES.find((entry) => entry.resource === c.resource)!.scopes],
         refreshedAt: new Date().toISOString(), rows: c.rows, ...(c.capped ? { pageLimitReached: true } : {}),
       });
-      await run({ store, prompts, script(next) { replies = next.map((item) => (typeof item === "string" ? item : JSON.stringify(item))); reply = 0; } });
+      await run({ store, prompts, graph, script(next) { replies = next.map((item) => (typeof item === "string" ? item : JSON.stringify(item))); reply = 0; } });
     } finally {
       store.close();
       if (originalOllamaUrl === undefined) delete process.env.OPENAGENTS_OLLAMA_URL;
@@ -456,6 +520,56 @@ describe("large results never reach a model request (sentinel)", () => {
       const third = prompts.length;
       await store.streamIntuneChatMessage({ content: "How many of these are there?", conversationId: first.conversation.id, ...consent }, () => {});
       assert.ok(prompts.slice(third).some((prompt) => /"pinnedRows":30\b/.test(prompt)), "the follow-up read the 30 pinned rows");
+    });
+  });
+
+  // graph_get follows the same rule (follow-up F2): a live list over the local budget, or one Graph says has more
+  // rows, reaches the model as metadata with its rows in a table; a later turn's read of those rows gets no rows either.
+  for (const [c, rule] of [[cases[0]!, "over the 4B row limit (rule c)"], [cases[1]!, "with a nextLink (rule b)"]] as const) {
+    it(`graph_get, ${c.provider.local ? "local" : "mocked hosted"} provider, ${rule}: no row value in either turn (follow-up F2)`, async () => {
+      await withApp(c, async ({ store, prompts, script, graph }) => {
+        const consent = c.provider.local ? {} : { hostedProviderConsent: { tenantId: tenant.id, providerId: c.provider.id, model: c.provider.model, acknowledgedAt: new Date().toISOString() } };
+        const path = c.resource === "users" ? "/users" : "/auditLogs/signIns";
+        graph.more = !c.provider.local;
+        script([{ kind: "tenant", sources: [], tool: "graph_get", params: { path } }, { final: true, answer: "Model answer." }]);
+        const first = await store.sendIntuneChatMessage({ content: c.question, ...consent });
+        const answer = first.assistantMessage;
+        assert.equal(answer.status, "completed", answer.content);
+        const read = (answer.toolTrace ?? []).find((entry) => entry.tool === "graph_get");
+        assert.ok(read && !read.error, JSON.stringify(read));
+        assert.ok(prompts.some((prompt) => /"rowCount":\d+/.test(prompt) && prompt.includes(`graph_get on ${path}`)), "the model read the metadata");
+        assert.equal(prompts.some((prompt) => /"complete":false/.test(prompt)), !c.provider.local);
+        assert.match(JSON.stringify(answer.dataTables), SENTINEL, "the rows are in the table");
+        assert.ok(answer.dataTables?.every((table) => table.liveCoverage), "the table reads as collected, not cached");
+        assert.doesNotMatch(answer.content, SENTINEL);
+        const firstTurn = prompts.length;
+
+        // A small, complete read of the same rows in the next turn: the earlier answer kept them from the model.
+        graph.rows = c.rows.slice(0, 3);
+        graph.more = false;
+        script([{ kind: "tenant", sources: [], tool: "graph_get", params: { path, query: { $top: 3 } } }, { kind: "tenant", sources: [], final: true, answer: "That answer read the rows." }]);
+        const second = (await store.streamIntuneChatMessage({ content: "Summarize that answer", conversationId: first.conversation.id, ...consent }, () => {})).assistantMessage;
+        assert.equal(second.status, "completed", second.content);
+        assert.ok(prompts.length > firstTurn, "the follow-up made a model request");
+        assert.ok(prompts.slice(firstTurn).some((prompt) => /"rowCount":3\b/.test(prompt)), "the follow-up read the metadata");
+        assert.equal(second.dataTables, undefined, "no table of rows the model was kept from");
+        for (const prompt of prompts) assert.doesNotMatch(prompt, SENTINEL);
+        const stored = (await store.getIntuneChatMessages(first.conversation.id)).find((message) => message.id === answer.id)!;
+        assert.doesNotMatch(stored.content, SENTINEL);
+        assert.match(JSON.stringify(stored.dataTables), SENTINEL);
+      });
+    });
+  }
+
+  it("control: a small complete graph_get read reaches the hosted model with its rows (follow-up F2)", async () => {
+    await withApp(cases[1]!, async ({ store, prompts, script }) => {
+      const c = cases[1]!;
+      script([{ kind: "tenant", sources: [], tool: "graph_get", params: { path: "/auditLogs/signIns" } }, { final: true, answer: "Model answer." }]);
+      const consent = { hostedProviderConsent: { tenantId: tenant.id, providerId: c.provider.id, model: c.provider.model, acknowledgedAt: new Date().toISOString() } };
+      const message = (await store.sendIntuneChatMessage({ content: c.question, ...consent })).assistantMessage;
+      assert.equal(message.status, "completed", message.content);
+      assert.ok(prompts.some((prompt) => SENTINEL.test(prompt)));
+      assert.equal(message.dataTables, undefined);
     });
   });
 
