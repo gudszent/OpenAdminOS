@@ -5522,6 +5522,12 @@ and enum values (`status:"success"` on the signInStatus object, `riskState:
     calls, 84 answers after one call; its one miss stated the right number (25
     sign-ins that did not fail) by subtracting a lookup. Qwen3.5-4B 141 and 141,
     199 to 200 calls, as before.
+  - In the app on the real tenant (2026-12-06, "Always investigative", a copy
+    of the profile): 28 questions three times per model, the 25 earlier ones
+    and three for these rules ("users not guests", "apps on more than 1
+    device", "sign-ins that did not fail"). Qwen3.5-4B 84 of 84 right, 69
+    written by code, 102 model calls, 6.0 s per answer on average. Qwen4 84 of
+    84 right, 67 written by code, 101 model calls, 8.3 s per answer.
 - Inkling 2 Mini speed on llama.cpp (2026-12-04; Apple Silicon, 64 GB, build
   12774, ggml-org/Inkling-2-Mini-GGUF NVFP4; two independent models reviewed
   the plan before it was applied). The "3x faster from simple config" claim is
