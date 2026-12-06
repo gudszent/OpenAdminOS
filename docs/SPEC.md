@@ -957,8 +957,11 @@ as needing attention; Settings, Data shows the window under the row count, and C
 context (the answer pack, the cache tools and the system prompt) states it so counts
 are never read as all retained logs. Log snapshots cached before this decision carry
 no window marker and are removed once by a store migration, so the next refresh
-collects real windows. Collecting every
-retained log is not possible in large tenants: the Entra reporting API allows five
+collects real windows. A Chat question about sign-ins that reaches back past the
+cached 7 days does not widen this refresh: it triggers a separate live collection
+for that one answer, which never writes the cache tables (decided 2026-12-06, not
+built; see "Large results, live sign-ins and follow-ups"). Collecting every
+retained log into the cache is not possible in large tenants: the Entra reporting API allows five
 requests per ten seconds per app and tenant, and a month of sign-ins exceeds the
 memory budget. Concurrent resource requests remain bounded; overlapping refreshes
 are serialized to prevent older partial refreshes overwriting newer complete data.
@@ -1456,6 +1459,7 @@ repairs.
 **Every agent invokes the LLM at least once.** The model is load-bearing, not optional polish. Agent Template manifests MUST declare at least one step with `format: llm`; the runtime hard-fails any LLM step that is reached without a connected provider (no silent skipping), and `startRun` preflights the active provider before queueing. This is what makes an agent an *agent* and not just a Graph query: the deterministic transforms shape the data, but the model is the part that reasons and produces the headline the admin reads.
 
 Concretely:
+- A template may run built-in Checks with the `run-checks` transform (decided 2026-12-06, not built; see "Checks"). It reads rows from an earlier step and never fetches. The LLM step still runs, and a model that reads findings gets their titles and aggregates, not rows, and does not restate counts.
 - The agent's `result.summary` should reference the LLM step's output (e.g. `{{ summarize.output.text | default("...") }}`), not a deterministic count template. The deterministic counts belong in `result.data` for structured rendering.
 - Write agents use the LLM to *explain* the plan in plain language before the typed-confirmation prompt: they don't get a pass.
 - If a write agent produces zero actions after applying its filters, the run completes as a no-op result. Typed confirmation is required for every non-empty write plan, but an empty plan must not be reported as a failure.
@@ -2362,7 +2366,7 @@ active "New conversation" draft row until the conversation is persisted. The
 renderer keeps a transient in-flight draft so background history/cache reloads
 cannot leave a send in "Thinking" without a visible prompt and progress card.
 Live Graph refreshes triggered by chat write successful rows back into the same
-local SQLite cache used by manual and scheduled refresh.
+local SQLite cache used by manual and scheduled refresh. (A live sign-in collection beyond the cache window writes a temporary per-answer store instead, never the cache; decided 2026-12-06, see "Large results, live sign-ins and follow-ups".)
 
 Single-tenant Intune Chat can run a bounded read-only investigative loop before
 answering. The loop keeps the keyword planner as a cache-warming prefetch hint,
@@ -3748,7 +3752,7 @@ Decided 2026-11-04. OpenAdminOS connects Microsoft 365 by service, starting with
 - **Shared app.** The connect dialog requires at least one service and preselects none, except when Chat's not-connected card opens it with the parts the question needs (2026-11-09). Intune-only consent requests the baseline plus the Intune part scopes and nothing else. Add access in Settings, Tenants, or from a not-connected state, consents one service's scopes and merges them with the existing grants.
 - **Own registration.** Sign-in requests `https://graph.microsoft.com/.default` plus `offline_access`, and the granted set comes from the token (MSAL's returned scopes, or the access token's `scp` claim when only `.default` is listed). There is no picker; the services follow the grants. A missing part shows its exact permissions, a script that adds them to the existing app ID (keeping every existing entry and extending the tenant-wide grant), a `requiredResourceAccess` snippet to merge, and Check again, which forces a new token and reports when nothing changed. The create script works per service.
 - **Tenant checks.** Add access, Check again, Retry license check and every background license probe run as one operation per tenant, with a cancel and a five minute deadline that also bound token cache reads. Connect is not one of them: it has its own sign-in controller and cancel, and after it saves the new connection it stops any operation still running for the tenant's previous connection, then starts the background license probe as an operation on the new one. A token that arrives after a cancel or the deadline is not used. Grants are saved as soon as the token is verified, and a cancel never rolls them back. The license check is a separate step that only changes the Entra tier, licenses and `tierProbeWarning`; a failed, cancelled or expired check keeps the stored tier and licenses and saves the warning. Its commit point is inside the write queue, after the read and right before the write: a cancel before it saves nothing new, and a cancel after it is ignored so the check reports what it saved. `TenantRecord.connectionId` changes on every connect; a save from another connection fails with "This tenant was reconnected while the check ran. Run the check again.", and a stopped operation or an older license check saves nothing. Progress and Cancel come from the host, so every view that shows the tenant shows them.
-- **Gating.** Chat names a missing service or part ("Defender is not connected for this tenant. Add it in Settings, Tenants.") without a Graph call. Cache refresh skips resources of services that are not connected. Agents declare `services` in the manifest (schema, SDK types and the `services-cover-scopes` QA check); an agent cannot run while one of its services is not connected, and a missing part of a connected service is consented when a manual run starts. Agents and the Marketplace show service chips and filter by service. Routes that need a service show a designed not-connected panel with an Add action.
+- **Gating.** Chat names a missing service or part ("Defender is not connected for this tenant. Add it in Settings, Tenants.") without a Graph call. Cache refresh skips resources of services that are not connected. Agents declare `services` in the manifest (schema, SDK types and the `services-cover-scopes` QA check); an agent cannot run while one of its services is not connected, and a missing part of a connected service is consented when a manual run starts. Agents and the Marketplace show service chips and filter by service. Routes that need a service show a designed not-connected panel with an Add action. Checks are gated by the same registry (see "Checks"): a check runs only when the service part that feeds its resource is on and the detected Entra tier meets the resource's licence.
 - **Vendor services.** Services outside Microsoft 365 are not in this registry: they have no Graph scopes and connect per organization with their own credentials. Splashtop is the first built (2026-11-09, see "Splashtop: support assistant and Open API connection"); its module is `packages/agent-sdk/src/splashtop.ts`.
 - **Planned services.** Exchange, Teams and SharePoint are documented on `docs/gitbook/services/planned.md` with no dates. Parts of their admin surface need service-specific APIs with their own token audience, which the qualified scope model allows.
 
@@ -3927,6 +3931,16 @@ These are visible in the mockups and need to be built as proper React components
 ### Trust messaging consistency
 
 The status strip and Chat composer explain where model processing happens. With a local model and no enabled public reference, the strip says "tenant data and prompts stay here" on wide windows. The note remains in the accessible name at narrower widths. With No organization and no public references, Chat privacy details say "Local model. No organization. Questions and answers stay on this device." The first-run model scan describes local prompts and responses. When a hosted model is selected, the derived trust state names its destination everywhere. When public references are enabled, show their query destinations even with a local model. Connections lists update checks, registry refresh, docs index and install counts under App traffic and links to the network calls reference.
+
+Large Chat results and live sign-in rows add no destination (decided 2026-12-06,
+not built). Chat only reports a large result: code writes its count, window and
+table, and no row value from it reaches any model request for that report, or
+through conversation memory in a later turn (a later question is judged by the
+same rule). Processing the rows happens only when the admin asks for it
+separately; that request goes through the existing redaction rules and the active
+provider's disclosure like any other. A Checks request is deterministic and makes
+no model call with rows. Live collection uses the existing Graph connection and
+scope, and its rows stay in a local temporary store.
 
 Text requests to hosted models redact tenant identifiers by default. Settings >
 Privacy > Redaction controls application-wide categories and an organization-level
@@ -4504,7 +4518,7 @@ Anyone evaluating the platform looks at the bundled catalog first. If the first 
 Three step kinds carry the bundled investigators today:
 
 - **`graph`**: load one or more Graph endpoints into named outputs.
-- **`transform`**: reshape (count-by-field, filter-by-age, group-by-field, sort-by, correlate-stale-devices). Single source per transform; multiple transforms stacked is how multi-source correlation gets expressed today (each transform reads from a prior step by id). Destructive stale-device plans are conservative by default: the offboarding correlation transform skips in-flight Intune devices and can exclude personal/BYOD devices before any retire action is built.
+- **`transform`**: reshape (count-by-field, filter-by-age, group-by-field, sort-by, correlate-stale-devices). Single source per transform; multiple transforms stacked is how multi-source correlation gets expressed today (each transform reads from a prior step by id). A `run-checks` transform is decided but not built (2026-12-06, see "Checks"). Destructive stale-device plans are conservative by default: the offboarding correlation transform skips in-flight Intune devices and can exclude personal/BYOD devices before any retire action is built.
 - **`llm`**: read any subset of prior step outputs via the templating engine. Multi-input reasoning is achieved through the template, not a separate `inputs:` block.
 - **`map`** *(new in v0.2)*: iterate a source array and run an inner sub-pipeline per item. This is the step that enables per-item LLM reasoning (risky-sign-in triage classifies each entry individually with shared context). The map step's output is the array of last-sub-step outputs from each iteration.
 
@@ -4703,6 +4717,7 @@ These are explicitly unresolved. Don't pick a default without asking.
 - Agents for non-Microsoft platforms (AWS, GCP): possibly later, but the v1 thesis is depth-in-Microsoft, not breadth
 - Agent-authoring inside the desktop app (authors use their own editor + the SDK; the app is a runtime, not an IDE)
 - Defender for Endpoint device actions (isolate machine, live response, etc.). These use the separate `api.security.microsoft.com` API rather than Microsoft Graph. v0.5 is Graph-only; Defender is a read/report surface (alerts, incidents, Secure Score), not an action surface. Revisit if there is demand for a second non-Graph client.
+- Community-contributed Checks (decided 2026-12-06): the first slice has three built-in checks only, with no registry entry type for checks, no tenant-tunable thresholds and no persisted findings. See "Checks".
 - Third-party configuration baseline content (for example OpenIntuneBaseline). Decided 2026-08-29: OpenAdminOS ships no bundled or derived third-party baselines, ever. Baseline content is user-generated only, via own-tenant exports.
 
 ---
@@ -5098,7 +5113,7 @@ and enum values (`status:"success"` on the signInStatus object, `riskState:
     put numbers on text fields and tool parameters inside `where`. A typed
     `filters` array remains the fallback if a non-monotone three-filter question
     fails again (eval d26).
-- Inactive users (2026-12-03). The sign-in log window (7 days) cannot answer "not
+- Inactive users (2026-12-03). The sign-in log window (7 days in the cache) cannot answer "not
   signed in for N days". The users cache now also selects `signInActivity`
   (Entra keeps each user's last sign-in for the life of the account). It needs
   Entra ID P1/P2 and `AuditLog.Read.All`; when Graph refuses the request with a
@@ -5595,7 +5610,9 @@ the format. Decisions:
 
 - Code does the counting. `count_cached {resource, where?, filters?, groupBy?,
   list?}` counts every cached row in SQL under the filters, with one breakdown
-  per groupBy field, and returns the matching rows when at most 50 match. The
+  per groupBy field, and returns the matching rows when at most 50 match (a large or incomplete result is
+  reported without rows; see "Large results, live sign-ins and follow-ups", decided
+  2026-12-06). The
   loop prompt sends every count and breakdown to it.
 - Device questions in a closed list of sentence shapes are computed in code:
   a count of Intune devices (optionally of one OS, of one compliance state, or
@@ -5693,12 +5710,14 @@ the format. Decisions:
   compliance values, also after a further narrowing such as "only Windows".
   What ran shows the filters of a follow-up, not the row ids. A device
   lookup stores no follow-up context, and a stopped turn clears the context. When the previous answer matched more
-  than 500 rows, no rows were kept and "of those" goes to the planner. Any other answer clears the context, and
+  than 500 rows, no rows were kept and "of those" goes to the planner (today with
+  no line saying so; decided 2026-12-06, see "Follow-ups on pinned ids" below). Any other answer clears the context, and
   follow-up planning reads write intent from the current question only. Short
   follow-ups are planned with the previous question as context. The context is
   stored only when the visible answer came from the computed result (code, or
   a model writing from the pack), never from a loop answer that read the data
-  its own way.
+  its own way (current behaviour; decided 2026-12-06 to store it for every
+  answer that showed rows, see "Follow-ups on pinned ids" below).
 - Questions the data cannot answer: "why is <device> not compliant" names the
   device's cached state (the device is found by its exact cached name,
   ignoring case, so "PC1" and "Front Desk" match and "my laptop" does not;
@@ -5728,7 +5747,10 @@ the format. Decisions:
   missing contradictions ("4 are not compliant" next to the right list, an
   invented reason next to the right sync date), so the prose is not written.
   Always investigative mode keeps the model's loop, and a hosted model writes
-  from the authoritative pack as before.
+  from the authoritative pack as before. Writing counts, tables and the query
+  description in code for every provider is decided (2026-12-06) but deferred, so
+  this stays true until a later round; the one exception is the large-result rule
+  below, which applies to every provider once built.
 - Auto mode, local model, Chat: a compact loop budget (four iterations, one
   repair for malformed, empty, unfinished or evidence-free replies, no repair
   turn for a missing question kind, and at most four model calls). The short query-writing call of an MCP tool counts against the same
@@ -5768,3 +5790,149 @@ the format. Decisions:
   designed error. `count_cached`
   and `query_cache` refuse an `in` list of more than 20 values instead of
   cutting it, so a count is never stated as exact over a cut list.
+
+### Large results, live sign-ins and follow-ups (decided 2026-12-06)
+
+D1 and owner decisions 1 to 4 of `docs/research/chat-large-results-proposals.md`,
+plus the owner's answers to `tasks/chat-large-results-checks-plan.md`. Decided,
+not built: nothing below describes shipped behaviour yet. This round covers local
+models; hosted providers are not run, and their paths get mocked tests only.
+
+- **Large results (D1, owner decided).** For a large result, code writes the count, the
+  covered window and the table. Chat only reports it: no tenant row value goes to
+  any model for that report, or through conversation memory in a later turn (a
+  later question is judged by the same rule): the tool result the model sees holds only the row count,
+  whether collection was complete, the coverage, the field names and the query
+  description. The table lives in the message's table data, never in its text
+  content, so conversation memory cannot carry rows into the next turn. The
+  answer says that analysis of the rows can be asked separately; only then may
+  rows reach a model, under the redaction rules and the active provider's
+  disclosure, as for any other request. A Checks request is deterministic and
+  makes no model call with rows. "Large" is decided in this
+  order: (a) the call does not cover the question (the existing coverage check),
+  so the model path runs as today; (b) the result is incomplete (capped log
+  window, partial collection, partial cache), so it is large; (c) the estimated
+  tokens of the rows exceed the model's threshold, so it is large; otherwise the
+  result is small and behaves as today, rows included. Rules (a) and (b) run for
+  every provider. Rule (c) is local only until the hosted threshold is measured.
+  The threshold is a fraction of the provider-reported context window per model
+  size class, measured on the accuracy suites with a list-size split (10 to 200
+  rows); the measured values are recorded here when A2 is done. It lives outside
+  `model-fit.ts` and hardcodes no model setting. A count over a capped log window
+  is written with the window sentence and never as "all".
+- **30-day sign-ins (owner decision 1), temporary store (owner decision 2).** A question about sign-ins whose window passes
+  the cached 7 days starts a live collection by itself, with progress and Stop.
+  Sign-ins only. It uses the existing `AuditLog.Read.All` scope and paged
+  `/beta/auditLogs/signIns` requests: no beta D30 summary and no `Reports.Read.All`.
+  Slices are one-day `createdDateTime` intervals, newest first, so the covered
+  window is contiguous from the newest entry. The record keeps the asked interval,
+  the known retention (Free 7 days, P1 and P2 30 days; unknown tier collects and
+  reports where entries ended) and why collection stopped. Budget per answer:
+  100,000 rows and 5 minutes. Requests share a per-tenant reporting-API pacer with
+  cache refresh (five requests per ten seconds, the Entra reporting limit above;
+  a `Retry-After` pauses every caller). Every live row goes to the temporary table
+  `chat_answer_rows`, deleted with its conversation, with the organization or
+  after 24 hours (purged at store open and hourly); the cache tables are never
+  written. Counts and lists over it use the same filter predicates as the cache.
+  Code writes every state in English: progress ("Collecting sign-ins: 12,400
+  entries back to 18 Nov"), Stop (the covered part is shown as partial), throttling
+  ("Microsoft is limiting requests; waiting 30 s"), retention shorter than asked
+  ("This tenant keeps sign-in logs for 7 days; covered 7 of the 30 days asked"),
+  licence (the existing missing-licence copy), interactive sign-ins only (every
+  count and table caption says so; to be confirmed on the tenant before shipping)
+  and partial results. A partial count is never exact and never worded as the
+  asked period's total. A live result is large whatever its size.
+- **Code writes for every provider (owner decision 3).** Decided, deferred: counts,
+  tables and the query description written in code for hosted providers as well.
+  It ships only after D1 is built and a hosted accuracy run passes; measuring a
+  hosted size threshold alone does not satisfy that. Status strip copy stays. The
+  line above that a hosted model writes from the authoritative pack stays true
+  until then.
+- **Follow-ups on pinned ids (owner decision 4).** The stored result context becomes
+  version 2: any cached resource, ids in display order (cap 500), the cache
+  revision and `refreshedAt` at answer time, and the filters the answer used; for
+  a live result, a reference to its `chat_answer_rows` instead of cache ids.
+  Version 1 rows still read. It is stored for every answer that showed rows, not
+  only computed ones. A "these", "those", "them", "of them" or "the first N"
+  follow-up that no sentence shape matches goes to the loop with the pinned ids
+  applied by the host to every cache call on that resource; the model never sees
+  the ids. If the cache changed since, one code-written line says how ("1 device
+  was added since that list; it is not included"). With no pinned ids, the planner
+  re-reads the current data as today and the answer always says so in one line:
+  "The earlier list had more than 500 rows, so this re-read the current data." over
+  the cap, and "The earlier list was not kept, so this re-read the current data."
+  (proposed copy) when nothing was stored. The line appears exactly when such a
+  re-read ran. A live follow-up after the 24-hour expiry re-reads and says so.
+- **Constraints.** No new telemetry, no new scope and no new hosted destination.
+  Tenant data still never leaves the machine with a local provider, and nothing
+  here adds a write path.
+
+### Checks (decided 2026-12-06)
+
+Owner decisions of `docs/research/chat-large-results-proposals.md` (D5 1 to 4)
+and the owner's answers to `tasks/chat-large-results-checks-plan.md`. Decided, not
+built. The feature is named Checks: package `@openadminos/checks`, agent
+transform kind `run-checks`, UI label "Checks". It is code, not a model:
+deterministic rules over cached or fetched rows, the same result for the same
+rows in every consumer.
+
+- **One primitive.** A grouped aggregate over plain rows: field paths, a key
+  tuple, an equality, not-equal or in predicate, an optional UTC time bucket, a
+  count or a distinct count of one field, and a threshold on one measure. Each
+  group returns its key, bucket start, measures and a capped list of evidence row
+  ids with the total. Rows missing a key, bucket or measured field are counted
+  apart by field and never grouped. Order is measure descending, then key, then
+  bucket.
+- **Three built-in checks, fixed documented thresholds (D5-3).** No tenant-tunable
+  thresholds. Each is a versioned definition with its resource, required fields
+  and fixtures.
+
+  | Id | Resource | Rule | Title shape |
+  | --- | --- | --- | --- |
+  | `signins.failures-per-user-15m` | `signIns` | failed sign-ins per `userPrincipalName` in a 15-minute bucket, 10 or more | "37 failed sign-ins for one user in 15 minutes (threshold: 10)" |
+  | `signins.failing-users-per-ip-15m` | `signIns` | distinct failing `userPrincipalName` per `ipAddress` in a 15-minute bucket, 8 or more | "Failed sign-ins for 9 users from one IP in 15 minutes (threshold: 8)" |
+  | `devices.noncompliant-by-os-version` | `managedDevices` | `complianceState` `noncompliant`, grouped by `operatingSystem` and `osVersion`, every group with 1 or more, ranked | "14 non-compliant devices on Windows 10.0.19045 (threshold: 1)" |
+
+  "Failed" means `status.errorCode` is not 0, the predicate Chat already uses.
+  Sign-in findings carry the split of their rows by error code in the evidence.
+- **Wording.** Titles are factual and show the threshold. No model-written labels
+  and no "spray", "attack" or "suspicious" in a title: a shared office IP or VPN
+  produces check 2 findings that are not attacks, and the error-code evidence
+  carries that.
+- **Result states.** Each check returns `findings`; `none`, worded "none in the
+  covered window" with the window; or `not-evaluated` with the reason and its
+  recovery (service part not granted, licence below tier, required field not in
+  the data, capped or expired result where it applies). Every result carries
+  coverage: organization, service, resource, revision, window from and to, row
+  count, whether capped, and interactive-only. A capped window never reads as
+  "none" for the period.
+- **Gating.** No per-check scope lists. The service part comes from the cache
+  resources each part feeds in `services.ts`; the tier from the resource's licence
+  (sign-ins need P1) compared with the detected Entra tier. A service that is not
+  connected means no run (hard constraint 3).
+- **Scope of the first slice.** Later audit checks are limited to a per-actor
+  burst with a plain threshold (not built now). After-hours and per-person habit
+  checks are permanently out: they would monitor individual workers (owner
+  decision D5-2). First-seen, rare-value, statistical-outlier and text-clustering
+  checks are deferred, not decided against. No persistence to finding records and
+  no community checks in v1.
+- **Consumers.** Chat: the closed English phrase list "what stands out", "anything
+  unusual", "anything suspicious" and "run checks", each tested, on a resource that
+  has checks, named in the question or taken from the current result. There is no
+  button, and broader phrasing is deferred. The answer is written by code for every
+  provider with no model call: a "Checks" table per check (title, key, bucket,
+  measure, threshold, evidence link), the coverage line and any not-evaluated
+  reasons, in the table data rather than the text content. "These" reads the pinned
+  rows; otherwise the cached window is read. Sign-in failure explainer: the Graph
+  step gets a time window of 24 hours (a new graph-step setting), a `run-checks`
+  step runs the two sign-in checks, and the model receives aggregates and finding
+  titles, names findings by title and restates no counts; code shows the numbers in
+  `result.data`. Compliance overview: reads `osVersion` and runs the device check;
+  findings go to `result.data`. Both manifest changes follow the manifest release
+  rule above: the runtime ships first, then each manifest bumps its version and
+  sets `minAppVersion` to the first published build that has it.
+- **Measurements.** Run time and memory at 10,000 and 100,000 rows per check, and
+  the in-app results on the real tenant, are recorded here after the first slice
+  is built. The test tenant probably has no group above the sign-in thresholds, so
+  findings are proven by fixtures and the live round proves the "none" state and
+  parity.
