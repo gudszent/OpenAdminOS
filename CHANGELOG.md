@@ -14,7 +14,7 @@ All notable changes to OpenAdminOS are recorded here. Format follows [Keep a Cha
 - Recorded Inkling 2 Mini llama.cpp findings on Apple Silicon in SPEC.md: `parallel = 1` cuts cold 17k-token prefill from 77.8 s to 60.4 s; upstream b12977 regressed Metal flash attention (prefill -42 to -46%, decode 33.8 to 9.1 t/s at 8k), fix pending in PR #32808; local testing stays on a pinned llama.cpp build (b12774). No app change.
 
 - Chat asks Microsoft for sign-ins past the cached 7 days by itself (for example "last 30 days"), with progress and Stop. It reads up to 100,000 entries or 5 minutes, keeps them on this device for 24 hours, and says when the result is partial, when the tenant keeps logs for less than asked, or when Microsoft is limiting requests.
-- Chat reports large or incomplete results (a long list, a capped log) with the count, window and table written in code; no row values go to the model for that report. Measured threshold for Qwen3.5-4B: lists up to 50 rows pass, 100 and 200 fail.
+- Chat reports large or incomplete results (a long list, a capped log) with the count, window and table written in code; no row values go to the model for that report. Measured threshold for Qwen3.5-4B: lists of 10, 25 and 50 rows pass, 100 and 200 fail.
 - Chat follow-ups such as "which of these ..." or "the first five" use the rows the admin was shown, work on any resource and on live sign-ins, and say when the cache changed or when the current data was re-read.
 - Chat runs Checks ("what stands out", "anything unusual", "anything suspicious", "run checks"): failed sign-ins per user, failing users per IP and non-compliant devices by OS version, with fixed thresholds, evidence links, coverage and a "none in the covered window" state. No model call is made.
 - `@openadminos/checks` package and a `run-checks` agent transform; Graph steps in agent templates can take a time window in hours.
@@ -40,6 +40,10 @@ All notable changes to OpenAdminOS are recorded here. Format follows [Keep a Cha
 ### Fixed
 
 - Chat keeps rows of a large or incomplete live Graph read (`graph_get`) and of large results in voice answers from the model, as for cache reads: the model gets counts and coverage, the rows go to a table.
+- Chat re-attaches to a running answer after the window reloads: the answer so far and its later events are shown, and Stop still works.
+- Chat answers "run checks" on a resource without checks (users, apps, groups, policies) by saying Checks cover sign-ins and devices only, instead of running device checks.
+- Chat large results and live sign-ins (review fixes): no "the table below" claim without a table, date ranges with excluded ends read "after … and before …", an out-of-order sign-in page is refused before any of it counts as covered, a live count of zero keeps its window for "which of these", a summary of a withheld answer shows no table on a second page read, and the voice answer pack keeps large results from its model.
+- Chat gives the model plain-word field labels; a model-written answer may still use a raw field name, since a code rewrite of model prose was dropped as too risky.
 - Chat refuses a second send while a conversation's answer is still running, so two sign-in collections no longer overlap.
 - A send while an answer is still running is refused with a plain message, and the question stays in the composer.
 - Chat on a local model writes a compared number or a negation as a filter, not as a split it reads by eye: such questions get no groupBy in the reply schema, and a numeric comparison requires a filter (Qwen4-35B on the Chat cache eval: 140 and 141 of 141, up from 136; Qwen3.5-4B unchanged at 141).

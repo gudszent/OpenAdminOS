@@ -5899,8 +5899,9 @@ is deferred and not built.
 - **Live states.** Code writes every state in English: progress ("Collecting
   sign-ins: 12,400 entries back to 18 Nov"), Stop (the covered part is shown as
   partial), throttling ("Microsoft is limiting requests; waiting 30 s"), retention
-  shorter than asked ("This tenant keeps sign-in logs for 7 days; covered 7 of the
-  30 days asked"), licence (the existing missing-licence copy), a row or time
+  shorter than asked, for a verified P1 or P2 tier only ("This organization's
+  Microsoft Entra ID P1 or P2 licence keeps sign-in logs for 30 days; covered 30
+  of the 45 days asked"), licence (the existing missing-licence copy), a row or time
   budget stop, a save failure on this device (with the disk-space hint) and
   interactive sign-ins only (every count and table caption says so). A partial
   count is never exact and never worded as the asked period's total. Retention is
@@ -6042,8 +6043,9 @@ rows in every consumer.
   agent's output passed, with no row values in 35 checked model
   calls; six defects failed (users counted as rows, no table for "list all" while
   the answer claimed one, no pin for device lists, a raw filter in copy, a live pin
-  told "7 days", the explainer window). D1 to D5 were fixed and passed in rounds 2
-  and 3; the explainer window (D6) waits for B5. Round 2 (HEAD 1df29d55): those fixes
+  told "7 days", the explainer window). D1 to D5 were fixed and each passed
+  individually in round 2; round 3 was a general regression pass, not a
+  per-defect recheck. The explainer window (D6) waits for B5. Round 2 (HEAD 1df29d55): those fixes
   passed, an 849-row servicePrincipals answer passed (code table, no row values to
   the model, over-500 re-read line); new defects were a summary after a large list
   replacing its pin, a count-only live answer with no pin, raw field names and
@@ -6057,19 +6059,35 @@ rows in every consumer.
   retention line: the tenant is too small. They are covered by unit tests with a
   fake Graph and clock. Hosted providers were not run in any round.
 - **Known limits.**
-  - A renderer reload while a live answer runs loses the live view (the stream
-    listener is gone). The main process finishes and stores the answer, but the
-    transcript stays blank until reopened. Follow-up: re-attach to a running answer.
   - The in-flight refusal of a second send shows a raw "Error invoking remote
     method" prefix (D8, open).
-  - The `graph_get` tool and the voice path are not covered by the large-result
-    rules and can still put rows in a model request.
-  - Model wording: a small model still quotes a raw field name now and then (W1).
+  - Model wording (W1): the model gets plain-word field labels (`fieldLabels`)
+    and is told to use them, but a model-written answer may still quote a raw
+    field name. A code post-pass that rewrote field names in model prose was
+    dropped as too risky (it could change values and quoted text).
   - Thresholds exist only for the up-to-5B class.
   - Hosted providers keep the model-written answer path until decision 3 ships.
-- **Open follow-ups.** Worker thread for projection and checks (B8b); renderer
-  re-attach after reload; the W1 model wording and the D8 refusal prefix; `graph_get` and voice
-  coverage; measuring the 6 to 15B and over-15B classes; hosted accuracy baseline
+- **Built after the rounds (covered by unit and integration tests).**
+  - Re-attach after reload: a Chat send's running answer is listed from its
+    start; a reloaded window attaches to it, gets the answer so far and the later
+    events, and can Stop it. Another organization's or a deleted conversation's
+    answer cannot be attached or stopped.
+  - Checks on a resource without checks (B6-5): an explicit "run checks" on users,
+    apps, groups or policies runs no check and says "Checks cover sign-ins and
+    devices only, so no check ran", also after a device list; it never falls back
+    to the earlier result.
+  - `graph_get` and voice follow the large-result rule (see "Live Graph reads and
+    voice follow the same rule" above).
+  - Review fixes (Astra): any "the table below" sentence is removed when no table
+    is attached; a date range reads "from … to …" only when both ends count, else
+    "after … and before …"; a live page is checked for newest-first order in full
+    before it is cut to the row budget, so an omitted entry is never covered; a live
+    count of zero is pinned with no rows and its window, so "which of these" says
+    none were in that window; rows kept from the model since an earlier answer
+    stay kept for every read of the resource in the turn, so no page of them is
+    shown as a table.
+- **Open follow-ups.** Worker thread for projection and checks (B8b); the W1 model
+  wording and the D8 refusal prefix; measuring the 6 to 15B and over-15B classes; hosted accuracy baseline
   and code-written answers for hosted providers (A1, A6); Sign-in failure
   explainer and Compliance overview as Checks consumers (B5, B5b) after a
   published build; the Graph-step window and threshold module names (`TODO(ugur)`).
