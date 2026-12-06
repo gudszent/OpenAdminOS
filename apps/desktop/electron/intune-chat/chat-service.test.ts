@@ -2252,3 +2252,235 @@ describe("one turn per conversation (e2e round 2, U1)", () => {
     }
   });
 });
+
+describe("attach to a running answer (e2e round 3, U1-reload)", () => {
+  /** A store whose model writes "Partial", then waits for `release` (or the turn's abort), then may fail. */
+  async function blockingStore(fail = false, withTenants = false) {
+    const dir = await mkdtemp(join(tmpdir(), "openadminos-chat-attach-"));
+    const statePath = join(dir, "state.json");
+    const addedAt = "2026-06-01T10:00:00.000Z";
+    const tenants = withTenants
+      ? [
+          { id: "tenant-1", displayName: "Contoso", username: "admin@contoso.example", homeAccountId: "home-1", addedAt },
+          { id: "tenant-2", displayName: "Fabrikam", username: "admin@fabrikam.example", homeAccountId: "home-2", addedAt },
+        ]
+      : [];
+    await writeFile(statePath, JSON.stringify({ activeProviderId: "ollama", providerChosenByUser: true, activeModelByProviderId: { ollama: "mock-chat" }, installedAgents: [], runs: [], tenants, ...(withTenants ? { activeTenantId: "tenant-1" } : {}) }));
+    const graph = {
+      async listManagedDevices() { return []; },
+      async retireManagedDevice() { throw new Error("retireManagedDevice should not run from chat."); },
+      async request() { return { value: [] }; },
+    } as unknown as RunGraphApi;
+    let release: () => void = () => {};
+    let waiting: () => void = () => {};
+    const modelWaiting = new Promise<void>((resolve) => { waiting = resolve; });
+    const llm: RunLlmApi = {
+      available: true,
+      defaultModel: "mock-chat",
+      async complete() { return { text: "Intune manages devices.", model: "mock-chat" }; },
+      async *stream(options) {
+        yield { delta: "Partial", accumulated: "Partial", done: false, model: "mock-chat" };
+        await new Promise<void>((resolve) => {
+          release = resolve;
+          options.signal?.addEventListener("abort", () => resolve(), { once: true });
+          waiting();
+        });
+        if (fail) throw new Error("The model stopped responding.");
+        yield { delta: " answer.", accumulated: "Partial answer.", done: true, model: "mock-chat" };
+      },
+    };
+    const store = new AppStateStore({ filePath: statePath, userDataPath: dir, statsApiUrl: "", tokenStore, llmFactory: () => llm, ...(withTenants ? { graphFactory: () => graph } : {}) });
+    await store.setChatInvestigationMode("always-deterministic");
+    const controller = new AbortController();
+    let conversationId = "";
+    const first = store.streamIntuneChatMessage({ content: "What is Intune?", refreshIfStale: false }, (event) => {
+      if (event.type === "started") conversationId = event.conversation.id;
+    }, { signal: controller.signal });
+    await modelWaiting;
+    return { store, first, conversationId, release: () => release(), cleanup: async () => { store.close(); await rm(dir, { recursive: true, force: true }); } };
+  }
+
+  it("replays the answer so far, then the later events, and ends with the answer", async () => {
+    const run = await blockingStore();
+    try {
+      const events: Array<{ type: string; content?: string }> = [];
+      const attached = run.store.attachIntuneChatAnswer(run.conversationId, (event) => {
+        events.push({ type: event.type, ...(event.type === "delta" ? { content: event.content } : {}) });
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(events[0]?.type, "started");
+      assert.deepEqual(events.at(-1), { type: "delta", content: "Partial" }, "the snapshot carries the text so far");
+      assert.ok(events.every((event) => event.type !== "completed"));
+      run.release();
+      assert.equal(await attached, true);
+      assert.equal(events.at(-1)?.type, "completed");
+      assert.ok(events.some((event) => event.content === "Partial answer."));
+      assert.equal((await run.first).assistantMessage.status, "completed");
+      assert.equal(await run.store.attachIntuneChatAnswer(run.conversationId, () => assert.fail("no answer runs")), false, "cleared once it ended");
+      assert.equal((await run.store.getIntuneChatMessages(run.conversationId)).filter((message) => message.role === "user").length, 1, "no second turn");
+    } finally {
+      await run.cleanup();
+    }
+  });
+
+  it("stops the attached answer on the admin's Stop and clears it", async () => {
+    const run = await blockingStore();
+    try {
+      const types: string[] = [];
+      const attached = run.store.attachIntuneChatAnswer(run.conversationId, (event) => types.push(event.type));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(await run.store.stopIntuneChatAnswer(run.conversationId), true);
+      assert.equal(await attached, true);
+      assert.equal(types.at(-1), "cancelled");
+      assert.equal((await run.first).assistantMessage.status, "cancelled");
+      assert.equal(await run.store.stopIntuneChatAnswer(run.conversationId), false);
+      assert.equal(await run.store.attachIntuneChatAnswer(run.conversationId, () => {}), false);
+    } finally {
+      await run.cleanup();
+    }
+  });
+
+  it("clears the answer when it fails", async () => {
+    const run = await blockingStore(true);
+    try {
+      const types: string[] = [];
+      const attached = run.store.attachIntuneChatAnswer(run.conversationId, (event) => types.push(event.type));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      run.release();
+      assert.equal(await attached, true);
+      await run.first.catch(() => undefined);
+      assert.equal(types.at(-1), "failed");
+      assert.equal(await run.store.attachIntuneChatAnswer(run.conversationId, () => {}), false);
+    } finally {
+      await run.cleanup();
+    }
+  });
+
+  it("refuses attach and Stop for another organization's answer, and stops forwarding when the organization changes", async () => {
+    const run = await blockingStore(false, true);
+    try {
+      const types: string[] = [];
+      const attached = run.store.attachIntuneChatAnswer(run.conversationId, (event) => types.push(event.type));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(types[0], "started");
+      await run.store.setActiveTenant("tenant-2");
+      assert.equal(await attached, true, "the page is let go");
+      const seen = types.length;
+      await assert.rejects(run.store.attachIntuneChatAnswer(run.conversationId, () => assert.fail("another organization's answer")), /different tenant/);
+      await assert.rejects(run.store.stopIntuneChatAnswer(run.conversationId), /different tenant/);
+      run.release();
+      assert.equal((await run.first).assistantMessage.status, "completed", "the answer ran on");
+      assert.equal(types.length, seen, "no events after the switch");
+    } finally {
+      await run.cleanup();
+    }
+  });
+
+  it("refuses attach and Stop for a deleted conversation's answer, also from another organization", async () => {
+    const run = await blockingStore(false, true);
+    try {
+      const service = (run.store as unknown as { chatService: { runningChatAnswers: Map<string, unknown> } }).chatService;
+      const running = service.runningChatAnswers.get(run.conversationId);
+      await run.store.deleteIntuneChatConversation(run.conversationId);
+      // An entry left behind under the id is still never reached without the conversation check.
+      service.runningChatAnswers.set(run.conversationId, running);
+      await run.store.setActiveTenant("tenant-2");
+      assert.equal(await run.store.attachIntuneChatAnswer(run.conversationId, () => assert.fail("a deleted conversation")), false);
+      assert.equal(await run.store.stopIntuneChatAnswer(run.conversationId), false);
+      service.runningChatAnswers.delete(run.conversationId);
+      run.release();
+      await run.first.catch(() => undefined);
+    } finally {
+      await run.cleanup();
+    }
+  });
+
+  it("lets attached pages go when the conversation is deleted, so no later event of it reaches them", async () => {
+    const run = await blockingStore(false, true);
+    try {
+      const types: string[] = [];
+      const attached = run.store.attachIntuneChatAnswer(run.conversationId, (event) => types.push(event.type));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(types[0], "started");
+      await run.store.deleteIntuneChatConversation(run.conversationId);
+      assert.equal(await attached, true, "the page is let go");
+      const seen = types.length;
+      await run.store.setActiveTenant("tenant-2");
+      run.release();
+      await run.first.catch(() => undefined);
+      assert.equal(types.length, seen, "no delta or end event after the delete");
+    } finally {
+      await run.cleanup();
+    }
+  });
+
+  it("forgets the running answer when its conversation is deleted", async () => {
+    const run = await blockingStore();
+    try {
+      const service = (run.store as unknown as { chatService: { runningChatAnswers: Map<string, unknown> } }).chatService;
+      assert.equal(service.runningChatAnswers.has(run.conversationId), true);
+      await run.store.deleteIntuneChatConversation(run.conversationId);
+      assert.equal(service.runningChatAnswers.has(run.conversationId), false);
+      run.release();
+      await run.first.catch(() => undefined);
+    } finally {
+      await run.cleanup();
+    }
+  });
+
+  it("lists a turn in an existing conversation from its start, before the host reports it started", async () => {
+    const run = await blockingStore();
+    try {
+      run.release();
+      await run.first;
+      const service = (run.store as unknown as { chatService: { runningChatAnswers: Map<string, unknown> } }).chatService;
+      const second = run.store.streamIntuneChatMessage({ content: "And Entra?", conversationId: run.conversationId }, () => {}, { signal: new AbortController().signal });
+      assert.equal(service.runningChatAnswers.has(run.conversationId), true);
+      const types: string[] = [];
+      const attached = run.store.attachIntuneChatAnswer(run.conversationId, (event) => types.push(event.type));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      run.release();
+      assert.equal(await attached, true);
+      await second;
+      assert.ok(types.includes("started"));
+      assert.equal(types.at(-1), "completed");
+      assert.equal(service.runningChatAnswers.size, 0);
+    } finally {
+      await run.cleanup();
+    }
+  });
+
+  it("offers no attach for a turn without the Chat Stop, such as a Nova follow-up", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "openadminos-chat-attach-"));
+    const statePath = join(dir, "state.json");
+    await writeFile(statePath, JSON.stringify({ activeProviderId: "ollama", providerChosenByUser: true, activeModelByProviderId: { ollama: "mock-chat" }, installedAgents: [], runs: [], tenants: [] }));
+    let release: () => void = () => {};
+    const llm: RunLlmApi = {
+      available: true,
+      defaultModel: "mock-chat",
+      async complete() { return { text: "Intune manages devices.", model: "mock-chat" }; },
+      async *stream() {
+        await new Promise<void>((resolve) => { release = resolve; });
+        yield { delta: "Done.", accumulated: "Done.", done: true, model: "mock-chat" };
+      },
+    };
+    const store = new AppStateStore({ filePath: statePath, userDataPath: dir, statsApiUrl: "", tokenStore, llmFactory: () => llm });
+    try {
+      await store.setChatInvestigationMode("always-deterministic");
+      let conversationId = "";
+      let started: () => void = () => {};
+      const startedSeen = new Promise<void>((resolve) => { started = resolve; });
+      const turn = store.streamIntuneChatMessage({ content: "What is Intune?" }, (event) => {
+        if (event.type === "started") { conversationId = event.conversation.id; started(); }
+      });
+      await startedSeen;
+      assert.equal(await store.attachIntuneChatAnswer(conversationId, () => {}), false);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      release();
+      await turn;
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

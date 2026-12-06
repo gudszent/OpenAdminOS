@@ -58,6 +58,7 @@ import {
   type IntuneChatMessage,
   type ChatModelOverride,
   type ModelFitIssue,
+  type OpenAdminOSApi,
   type IntuneChatProgressStep,
   type IntuneChatStep,
   type IntuneChatSource,
@@ -96,7 +97,7 @@ import {
 } from "../shared/chat-send-state";
 import { clearChatDraft, readChatDraft, writeChatDraft } from "../shared/chat-drafts";
 import { appendOnlySteps, currentStepTitle, renumberCitations, tenantNotUsed, usedTenantEvidence } from "../shared/chat-steps";
-import { endLiveChatRun, startLiveChatRun, updateLiveChatRun, useLiveChatRuns, type ChatProgressState } from "../state/live-chat-run";
+import { endLiveChatRun, liveChatRuns, startLiveChatRun, updateLiveChatRun, useLiveChatRuns, type ChatProgressState } from "../state/live-chat-run";
 import { OPEN_NEW_CONVERSATION_EVENT } from "../shared/shortcuts";
 import { formatAgentDisplayName } from "../shared/agent-display";
 import { createPendingIntent, type PendingIntent } from "../setup/pending-intent";
@@ -281,6 +282,7 @@ function IntuneChatContent() {
   const [sendState, dispatchSend] = useReducer(chatSendReducer, initialChatSendState);
   const [failedRequest, setFailedRequest] = useState<FailedChatRequest | null>(null);
   const [errorReloadToken, setErrorReloadToken] = useState(0);
+  const [transcriptReloadToken, setTranscriptReloadToken] = useState(0);
   const handleReloadAfterError = () => {
     setError(null);
     setErrorReloadToken((current) => current + 1);
@@ -363,6 +365,8 @@ function IntuneChatContent() {
   }, []);
   const activeTenantIdRef = useRef(state.activeTenantId);
   activeTenantIdRef.current = state.activeTenantId;
+  const activeConversationIdRef = useRef(activeConversationId);
+  activeConversationIdRef.current = activeConversationId;
   const initialQuestionConsumedRef = useRef(false);
   const resumedIntentRef = useRef<string | null>(null);
   const progressClearTimerRef = useRef<number | null>(null);
@@ -588,7 +592,36 @@ function IntuneChatContent() {
       stale = true;
     };
     // An adopted run ending reloads the saved answer.
-  }, [activeConversationId, conversations, sending, errorReloadToken, state.activeTenantId, adoptedRun?.streamId]);
+  }, [activeConversationId, conversations, sending, errorReloadToken, state.activeTenantId, adoptedRun?.streamId, transcriptReloadToken]);
+
+  // After a reload this page has no live run, while the host may still be answering in the conversation. Attach to
+  // that answer: it shows as an adopted run, with its steps, Stop and, once it ends, the saved answer (U1-reload).
+  // Only a listed conversation of the organization shown now, as the transcript above.
+  const attachConversationId = activeConversationId && conversations.some((entry) =>
+    entry.id === activeConversationId && (entry.tenantId ?? undefined) === (state.activeTenantId ?? undefined))
+    ? activeConversationId
+    : null;
+  useEffect(() => {
+    // The host lets go of a page attached to another organization's answer; so does this page, at once.
+    for (const [conversationId, attached] of attachedAnswers) {
+      if (attached.tenantId === state.activeTenantId) continue;
+      attachedAnswers.delete(conversationId);
+      endLiveChatRun(attached.streamId);
+    }
+    const api = window.openAdminOS;
+    const conversationId = attachConversationId;
+    if (!api?.attachIntuneChatStream || !conversationId || sending || sendInFlightRef.current) return;
+    if (attachedAnswers.has(conversationId) || liveChatRuns().some((run) => run.conversationId === conversationId)) return;
+    attachRunningAnswer(api, conversationId, state.activeTenantId, () => activeTenantIdRef.current, () => {
+      // The answer ended before this page attached, maybe after it read the answer's placeholder: read it again.
+      if (mountedRef.current && activeConversationIdRef.current === conversationId) setTranscriptReloadToken((current) => current + 1);
+    });
+  }, [attachConversationId, sending, state.activeTenantId]);
+
+  // An adopted run that was stopped has ended: Stop is ready for the next one.
+  useEffect(() => {
+    if (!adoptedRun && !sending) setStopping(false);
+  }, [adoptedRun?.streamId, sending]);
 
   useEffect(() => {
     if (draftConversationRef.current === activeConversationId) return;
@@ -693,14 +726,16 @@ function IntuneChatContent() {
     const api = window.openAdminOS;
     if (!api || !runInProgress || stopping) return;
     setStopping(true);
-    dispatchSend({ type: "request-stop" });
+    // An adopted run was not sent from this page, so this page's send state stays idle.
+    if (sending) dispatchSend({ type: "request-stop" });
     setError(null);
     setChatProgress(createStoppedChatProgress("Stopping response."));
+    if (adoptedRun) updateLiveChatRun(adoptedRun.streamId, (run) => ({ ...run, progress: createStoppedChatProgress("Stopping response.") }));
     try {
       await api.cancelIntuneChatStream(activeStreamIdRef.current ?? adoptedRun?.streamId ?? undefined);
     } catch (caught) {
       setStopping(false);
-      dispatchSend({ type: "stop-failed" });
+      if (sending) dispatchSend({ type: "stop-failed" });
       setError(caught instanceof Error ? caught.message : String(caught));
     }
   };
@@ -4572,6 +4607,71 @@ export function createHostedBatchProviderConsent(
     providerId: preflight.providerId,
     acknowledgedAt,
   };
+}
+
+/** Conversations this renderer is attached to, so a page mounted again meanwhile does not attach twice. */
+const attachedAnswers = new Map<string, { streamId: string; tenantId: string | undefined }>();
+
+/**
+ * Follows the host's running answer in a conversation as a live run: it starts when the host replays the answer's
+ * start, and ends when the answer ends or the organization changed.
+ */
+function attachRunningAnswer(
+  api: OpenAdminOSApi,
+  conversationId: string,
+  tenantId: string | undefined,
+  activeTenantId: () => string | undefined,
+  notRunning: () => void,
+): void {
+  const streamId = window.crypto.randomUUID();
+  attachedAnswers.set(conversationId, { streamId, tenantId });
+  const updateMessages = (update: (current: IntuneChatMessage[]) => IntuneChatMessage[]) =>
+    updateLiveChatRun(streamId, (run) => ({ ...run, messages: update(run.messages) }));
+  void api.attachIntuneChatStream!(conversationId, (event) => {
+    if (activeTenantId() !== tenantId) {
+      endLiveChatRun(streamId);
+      return;
+    }
+    if (event.type === "started") {
+      startLiveChatRun({
+        streamId,
+        ...(tenantId ? { tenantId } : {}),
+        conversationId: event.conversation.id,
+        assistantMessageId: event.assistantMessage.id,
+        messages: [event.userMessage, event.assistantMessage],
+        progress: createInitialChatProgress(),
+      });
+    }
+    if (event.type === "steps") {
+      updateMessages((current) =>
+        upsertMessage(
+          current,
+          { id: event.assistantMessageId, conversationId: event.conversationId, role: "assistant", content: "", status: "streaming", createdAt: new Date().toISOString(), steps: event.steps },
+          (existing) => ({ ...existing, steps: appendOnlySteps(existing.steps, event.steps) }),
+        ),
+      );
+    }
+    if (event.type === "status") {
+      const progress = progressFromStatusEvent(event);
+      updateLiveChatRun(streamId, (run) => ({ ...run, progress }));
+    }
+    if (event.type === "delta") {
+      updateMessages((current) =>
+        upsertMessage(
+          current,
+          { id: event.assistantMessageId, conversationId: event.conversationId, role: "assistant", content: event.content, status: "streaming", createdAt: new Date().toISOString() },
+          (existing) => ({ ...existing, content: event.content }),
+        ),
+      );
+    }
+    if (event.type === "completed" || event.type === "failed" || event.type === "cancelled") endLiveChatRun(streamId);
+  }, { streamId })
+    // A failed attach leaves the page as without one: the saved transcript, and the host's refusal of a second send.
+    .then((attached) => { if (!attached) notRunning(); }, () => undefined)
+    .finally(() => {
+      if (attachedAnswers.get(conversationId)?.streamId === streamId) attachedAnswers.delete(conversationId);
+      endLiveChatRun(streamId);
+    });
 }
 
 function createInitialChatProgress(): ChatProgressState {

@@ -3763,6 +3763,16 @@ export interface OpenAdminOSApi {
     onEvent: (event: IntuneChatStreamEvent) => void,
     options?: { streamId?: string },
   ): Promise<SendIntuneChatMessageResult>;
+  /**
+   * Attaches to the answer running in a conversation, for a Chat page reloaded while it ran: `onEvent` gets the
+   * answer so far, then each later event. Resolves true once that answer ended, or false at once when none runs.
+   * `cancelIntuneChatStream(streamId)` stops the attached answer.
+   */
+  attachIntuneChatStream?(
+    conversationId: string,
+    onEvent: (event: IntuneChatStreamEvent) => void,
+    options?: { streamId?: string },
+  ): Promise<boolean>;
   /** Cancels one stream when an id is given; omitting it cancels every active stream in this renderer (legacy). */
   cancelIntuneChatStream(streamId?: string): Promise<void>;
   listTenantGroups(): Promise<TenantGroup[]>;

@@ -1,4 +1,5 @@
 import { isPlainRecord, requireBoundedString, validateSaveTextFileArgs } from "./save-text-file-args.js";
+import { requireMainWindowTopFrame } from "./main-window-sender.js";
 import { novaScreenCapture } from "./nova-screen-capture.js";
 import { createNovaScreenHandler } from "./nova-screen.js";
 import { handleNovaWindow, showMainWindow } from "./nova-window-ipc.js";
@@ -297,6 +298,8 @@ const supportIssueSources = new Set([
 ]);
 const intuneChatStreamControllers = new Map<string, AbortController>();
 const pendingIntuneChatStreamCancellations = new Set<string>();
+/** Stream ids of Chat pages attached to a running answer after a reload, to its conversation id. */
+const attachedIntuneChatStreams = new Map<string, string>();
 const multiTenantChatStreamControllers = new Map<string, AbortController>();
 const agentSlugPattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const agentCategories = new Set([
@@ -6812,12 +6815,35 @@ function registerIpcHandlers() {
     }),
   );
   ipcMain.handle(
+    "openadminos:attach-intune-chat-stream",
+    handleTrusted((event, streamId: unknown, conversationId: unknown) => {
+      requireMainWindowTopFrame(event, mainWindow?.webContents);
+      const safeStreamId = requireBoundedString(streamId, "streamId", 128);
+      const safeConversationId = requireBoundedString(conversationId, "conversationId", 256);
+      attachedIntuneChatStreams.set(safeStreamId, safeConversationId);
+      return store.attachIntuneChatAnswer(safeConversationId, (streamEvent: IntuneChatStreamEvent) => {
+        event.sender.send("openadminos:intune-chat-stream-event", {
+          streamId: safeStreamId,
+          event: streamEvent,
+        });
+      }).finally(() => {
+        attachedIntuneChatStreams.delete(safeStreamId);
+      });
+    }),
+  );
+  ipcMain.handle(
     "openadminos:cancel-intune-chat-stream",
-    handleTrusted((_event, streamId: unknown) => {
+    handleTrusted(async (event, streamId: unknown) => {
       const safeStreamId = requireBoundedString(streamId, "streamId", 128);
       const controller = intuneChatStreamControllers.get(safeStreamId);
       if (controller) {
         controller.abort();
+        return;
+      }
+      const attachedConversationId = attachedIntuneChatStreams.get(safeStreamId);
+      if (attachedConversationId) {
+        requireMainWindowTopFrame(event, mainWindow?.webContents);
+        await store.stopIntuneChatAnswer(attachedConversationId);
         return;
       }
       // The renderer exposes Stop as soon as it dispatches a stream. Its

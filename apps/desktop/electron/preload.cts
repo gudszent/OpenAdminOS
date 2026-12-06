@@ -173,6 +173,42 @@ const api: OpenAdminOSApi = {
         }
       });
   },
+  attachIntuneChatStream: (conversationId, onEvent, options) => {
+    const streamId = options?.streamId ?? crypto.randomUUID();
+    let cleanedUp = false;
+    let terminalEventSeen = false;
+    activeIntuneChatStreamIds.add(streamId);
+    const cleanup = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      activeIntuneChatStreamIds.delete(streamId);
+      ipcRenderer.removeListener("openadminos:intune-chat-stream-event", handler);
+    };
+    const handler = (
+      _event: unknown,
+      payload: { streamId: string; event: IntuneChatStreamEvent },
+    ) => {
+      if (payload.streamId === streamId) {
+        onEvent(payload.event);
+        if (
+          payload.event.type === "completed" ||
+          payload.event.type === "failed" ||
+          payload.event.type === "cancelled"
+        ) {
+          terminalEventSeen = true;
+          window.setTimeout(cleanup, 0);
+        }
+      }
+    };
+    ipcRenderer.on("openadminos:intune-chat-stream-event", handler);
+    return ipcRenderer
+      .invoke("openadminos:attach-intune-chat-stream", streamId, conversationId)
+      .finally(() => {
+        if (!terminalEventSeen) {
+          window.setTimeout(cleanup, 1000);
+        }
+      });
+  },
   cancelIntuneChatStream: async (streamId?: string) => {
     // Scope cancellation to the caller's own stream when it names one.
     // Cancelling every active stream let one surface's Stop kill an

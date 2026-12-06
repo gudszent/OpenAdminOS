@@ -2560,6 +2560,129 @@ describe("IntuneChat live run", () => {
     expect(await within(log).findByText(/Onboarding has three parts/, {}, { timeout: 4000 })).toBeInTheDocument();
     expect(await screen.findByRole("button", { name: /4 steps/ }, { timeout: 4000 })).toBeInTheDocument();
   });
+
+  it("attaches to the host's running answer after a reload: steps, Stop, then the saved answer, with no second send (U1-reload)", async () => {
+    const user = userEvent.setup();
+    const { conversation, userMessage, result, events } = liveRunFixture();
+    // The host saved the question; the answer is saved when it is done.
+    let saved: IntuneChatMessage[] = [userMessage];
+    let emit: (event: IntuneChatStreamEvent) => void = () => {};
+    let finish: () => void = () => {};
+    const bridge = makeMockBridge({
+      listIntuneChatConversations: vi.fn(async () => [conversation]),
+      getIntuneChatMessages: vi.fn(async () => saved),
+      attachIntuneChatStream: vi.fn<NonNullable<OpenAdminOSApi["attachIntuneChatStream"]>>(async (_conversationId, onEvent) => {
+        emit = onEvent;
+        // The answer so far, as the host replays it.
+        onEvent(events[0]!);
+        onEvent(events[4]!);
+        onEvent(events[3]!);
+        await new Promise<void>((resolve) => { finish = resolve; });
+        return true;
+      }),
+    });
+    renderRoute(<IntuneChat />, { path: "/chat/:conversationId?", route: `/chat/${conversation.id}`, bridge });
+    const log = await screen.findByRole("log", { name: "Conversation" });
+    await waitFor(() => expect(scopeLine(log)).toBe("Working"));
+    expect(bridge.attachIntuneChatStream).toHaveBeenCalledOnce();
+    expect(bridge.attachIntuneChatStream).toHaveBeenCalledWith(conversation.id, expect.any(Function), { streamId: expect.any(String) });
+    expect(within(within(log).getByRole("list", { name: "Steps" })).getAllByRole("listitem").map((row) => row.textContent)).toEqual([
+      expect.stringContaining("Read the question"),
+      expect.stringContaining("Working"),
+    ]);
+
+    await user.click(screen.getByRole("button", { name: "Stop" }));
+    const { streamId } = vi.mocked(bridge.attachIntuneChatStream!).mock.calls[0]![2]!;
+    expect(bridge.cancelIntuneChatStream).toHaveBeenCalledWith(streamId);
+
+    act(() => events.slice(5, -1).forEach((event) => emit(event)));
+    saved = [userMessage, result.assistantMessage];
+    act(() => emit(events.at(-1)!));
+    await act(async () => { finish(); });
+    expect(await within(log).findByText(/Onboarding has three parts/, {}, { timeout: 4000 })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Send" })).toBeInTheDocument();
+    expect(bridge.streamIntuneChatMessage).not.toHaveBeenCalled();
+    expect(bridge.attachIntuneChatStream).toHaveBeenCalledOnce();
+  });
+
+  it("reads the transcript again when the answer ended before the page attached", async () => {
+    const { conversation, userMessage, result } = liveRunFixture();
+    const placeholder: IntuneChatMessage = { ...result.assistantMessage, status: "streaming", content: "", steps: [] };
+    let saved: IntuneChatMessage[] = [userMessage, placeholder];
+    const bridge = makeMockBridge({
+      listIntuneChatConversations: vi.fn(async () => [conversation]),
+      getIntuneChatMessages: vi.fn(async () => saved),
+      attachIntuneChatStream: vi.fn(async () => {
+        // The answer ended and was saved after the page read its placeholder.
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        saved = [userMessage, result.assistantMessage];
+        return false;
+      }),
+    });
+    renderRoute(<IntuneChat />, { path: "/chat/:conversationId?", route: `/chat/${conversation.id}`, bridge });
+    const log = await screen.findByRole("log", { name: "Conversation" });
+    expect(await within(log).findByText(/Onboarding has three parts/)).toBeInTheDocument();
+    expect(bridge.attachIntuneChatStream).toHaveBeenCalledOnce();
+  });
+
+  it("attaches again after the organization changed away and back during the answer", async () => {
+    const user = userEvent.setup();
+    const { conversation, userMessage, result, events } = liveRunFixture();
+    let saved: IntuneChatMessage[] = [userMessage];
+    const emits: Array<(event: IntuneChatStreamEvent) => void> = [];
+    let finish: (attached: boolean) => void = () => {};
+    function SwitchProbe() {
+      const { setActiveTenant } = useAppState();
+      return (
+        <>
+          <button type="button" onClick={() => void setActiveTenant("tenant-2")}>Switch away</button>
+          <button type="button" onClick={() => void setActiveTenant("tenant-1")}>Switch back</button>
+        </>
+      );
+    }
+    const bridge = makeMockBridge({
+      listIntuneChatConversations: vi.fn(async () => [conversation]),
+      getIntuneChatMessages: vi.fn(async () => saved),
+      attachIntuneChatStream: vi.fn<NonNullable<OpenAdminOSApi["attachIntuneChatStream"]>>(async (_conversationId, onEvent) => {
+        emits.push(onEvent);
+        onEvent(events[0]!);
+        onEvent(events[4]!);
+        onEvent(events[3]!);
+        return new Promise<boolean>((resolve) => { finish = resolve; });
+      }),
+    });
+    renderRoute(<><SwitchProbe /><IntuneChat /></>, { path: "/chat/:conversationId?", route: `/chat/${conversation.id}`, bridge });
+    const log = await screen.findByRole("log", { name: "Conversation" });
+    await waitFor(() => expect(scopeLine(log)).toBe("Working"));
+
+    await user.click(screen.getByRole("button", { name: "Switch away" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Stop" })).toBeNull());
+    await user.click(screen.getByRole("button", { name: "Switch back" }));
+    await waitFor(() => expect(bridge.attachIntuneChatStream).toHaveBeenCalledTimes(2));
+    const log2 = await screen.findByRole("log", { name: "Conversation" });
+    await waitFor(() => expect(scopeLine(log2)).toBe("Working"));
+    expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
+
+    saved = [userMessage, result.assistantMessage];
+    act(() => emits[1]!(events.at(-1)!));
+    await act(async () => { finish(true); });
+    expect(await within(log2).findByText(/Onboarding has three parts/, {}, { timeout: 4000 })).toBeInTheDocument();
+    expect(bridge.streamIntuneChatMessage).not.toHaveBeenCalled();
+  });
+
+  it("shows the saved conversation when no answer runs in it", async () => {
+    const { conversation, userMessage, result } = liveRunFixture();
+    const bridge = makeMockBridge({
+      listIntuneChatConversations: vi.fn(async () => [conversation]),
+      getIntuneChatMessages: vi.fn(async () => [userMessage, result.assistantMessage]),
+      attachIntuneChatStream: vi.fn(async () => false),
+    });
+    renderRoute(<IntuneChat />, { path: "/chat/:conversationId?", route: `/chat/${conversation.id}`, bridge });
+    const log = await screen.findByRole("log", { name: "Conversation" });
+    expect(await within(log).findByText(/Onboarding has three parts/)).toBeInTheDocument();
+    await waitFor(() => expect(bridge.attachIntuneChatStream).toHaveBeenCalledWith(conversation.id, expect.any(Function), { streamId: expect.any(String) }));
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+  });
 });
 
 describe("IntuneChat edit while a send is finishing (review round 4)", () => {

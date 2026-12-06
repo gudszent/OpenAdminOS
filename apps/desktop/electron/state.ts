@@ -5555,6 +5555,14 @@ export class AppStateStore {
     return this.chatService.streamIntuneChatMessage(input, onEvent, options);
   }
 
+  attachIntuneChatAnswer(conversationId: string, onEvent: (event: IntuneChatStreamEvent) => void): Promise<boolean> {
+    return this.chatService.attachIntuneChatAnswer(conversationId, onEvent);
+  }
+
+  stopIntuneChatAnswer(conversationId: string): Promise<boolean> {
+    return this.chatService.stopIntuneChatAnswer(conversationId);
+  }
+
   async getSelfTrainingSettings(): Promise<SelfTrainingSettings> {
     return this.chatService.getSelfTrainingSettings();
   }
@@ -10847,6 +10855,8 @@ Return ONLY the YAML manifest. Do not include any commentary, headings, or markd
       });
       this.writeGeneration += 1;
       this.lastReadSnapshot = state;
+      // A page attached to a running Chat answer of the organization left stops getting its events.
+      if (previous?.activeTenantId !== state.activeTenantId) this.chatService?.activeTenantChanged(state.activeTenantId);
       this.recordAuditLogSafely(state);
       if (this.migrationAuditInFlight) {
         this.migrationAuditInFlight = undefined;

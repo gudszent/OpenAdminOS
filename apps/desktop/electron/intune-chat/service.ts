@@ -610,6 +610,8 @@ export class IntuneChatService {
   private readonly modelFitOffers = new ModelFitOffers();
   /** Conversations with a turn running: a second send to one is refused (e2e round 2, U1: overlapping collections). */
   private readonly runningChatTurns = new Set<string>();
+  /** Chat answers running now, by conversation: a reloaded Chat page attaches to one (e2e round 3, U1-reload). */
+  private readonly runningChatAnswers = new Map<string, RunningChatAnswer>();
   private readonly preloadJobs = new Map<
     string,
     {
@@ -1012,6 +1014,10 @@ export class IntuneChatService {
     }
     await this.requireConversationAccess(conversationId);
     this.host.requireIntelligenceStore().deleteConversation(conversationId);
+    // Its running answer can no longer be attached to or stopped by its id, and the pages attached to it are let
+    // go: out of the list, an organization change would not reach them. The answer itself may still finish.
+    this.runningChatAnswers.get(conversationId)?.detachAll();
+    this.runningChatAnswers.delete(conversationId);
   }
 
   async getIntuneChatMessages(conversationId: string): Promise<IntuneChatMessage[]> {
@@ -2852,12 +2858,77 @@ export class IntuneChatService {
     if (!content) {
       throw new Error("Chat message must not be empty.");
     }
-    const turnClaim = this.claimChatTurn(input.conversationId);
+    let turnClaim = this.claimChatTurn(input.conversationId);
+    // Only the renderer's Chat send has a Stop: that answer can be attached to again after a reload.
+    const attachable = Boolean(options.signal) && !options.voice && !options.scope && !options.scheduledConsent;
+    const running = attachable ? new RunningChatAnswer() : undefined;
+    if (running) {
+      options = { ...options, signal: AbortSignal.any([options.signal!, running.stop.signal]) };
+      const send = onEvent;
+      onEvent = (event) => {
+        running.record(event);
+        send(event);
+      };
+      // Listed from the turn's start, so a page reloaded before the host reported the start attaches too.
+      if (input.conversationId) this.runningChatAnswers.set(input.conversationId, running);
+      const claim = turnClaim;
+      turnClaim = {
+        bind: (id) => {
+          claim.bind(id);
+          this.runningChatAnswers.set(id, running);
+        },
+        release: () => claim.release(),
+      };
+    }
     try {
       return await this.streamIntuneChatTurn(input, content, onEvent, options, turnClaim);
     } finally {
       turnClaim.release();
+      if (running) {
+        for (const [id, entry] of this.runningChatAnswers) if (entry === running) this.runningChatAnswers.delete(id);
+        running.end();
+      }
     }
+  }
+
+  /**
+   * Attaches to the Chat answer running in a conversation, for a Chat page reloaded while it ran: `onEvent` gets
+   * the answer so far (its start, latest steps, status and text), then each later event. Resolves once the answer
+   * ended, or at once with false when none runs.
+   */
+  async attachIntuneChatAnswer(conversationId: string, onEvent: (event: IntuneChatStreamEvent) => void): Promise<boolean> {
+    const access = await this.runningAnswerAccess(conversationId);
+    const running = access && this.runningChatAnswers.get(conversationId);
+    if (!running) return false;
+    await running.attach(onEvent, access.tenantId);
+    return true;
+  }
+
+  /** The admin's Stop on an attached answer; false when none runs in the conversation. */
+  async stopIntuneChatAnswer(conversationId: string): Promise<boolean> {
+    const access = await this.runningAnswerAccess(conversationId);
+    const running = access && this.runningChatAnswers.get(conversationId);
+    running?.stop.abort();
+    return Boolean(running);
+  }
+
+  /**
+   * The active organization changed: pages attached to an answer of another organization stop getting its events,
+   * as a page that sent the question stops showing them. The answer itself runs on.
+   */
+  activeTenantChanged(tenantId: string | undefined): void {
+    for (const running of new Set(this.runningChatAnswers.values())) running.detachOutside(tenantId);
+  }
+
+  /**
+   * Refuses another organization's conversation, as reading its messages does, and gives its tenant, if it has one.
+   * Undefined when the conversation is gone: a running entry left under its id is never reached without the check.
+   */
+  private async runningAnswerAccess(conversationId: string): Promise<{ tenantId: string | undefined } | undefined> {
+    const conversation = this.host.requireIntelligenceStore().getConversation(conversationId);
+    if (!conversation) return undefined;
+    assertConversationAccess(conversation, await this.activeTenantId());
+    return { tenantId: conversation.scopeKind === "multi-tenant" ? undefined : conversation.tenantId ?? undefined };
   }
 
   private async streamIntuneChatTurn(input: SendIntuneChatMessageInput, content: string, onEvent: (event: IntuneChatStreamEvent) => void, options: IntuneChatStreamOptions, turnClaim: ChatTurnClaim): Promise<SendIntuneChatMessageResult> {
@@ -5399,6 +5470,56 @@ function packRowTokenLimit(providerIsLocal: boolean, llm: RunLlmApi, selectedMod
     const contextWindow = await resolveContextWindow(llm, model, signal);
     return resultRowTokenLimit({ providerIsLocal: true, ...(model ? { model } : {}), ...(contextWindow ? { contextWindow } : {}) });
   })());
+}
+
+/**
+ * One running Chat answer: the latest of each event that carries the whole state so far, and the pages attached
+ * to it. Tool step events are passed on live only; the steps event carries the timeline they change.
+ */
+class RunningChatAnswer {
+  readonly stop = new AbortController();
+  private readonly latest = new Map<"started" | "steps" | "status" | "delta", IntuneChatStreamEvent>();
+  /** Each attached page, with the tenant of the conversation it attached to and how to let it go. */
+  private readonly listeners = new Map<(event: IntuneChatStreamEvent) => void, { tenantId: string | undefined; done: () => void }>();
+  private ended = false;
+
+  record(event: IntuneChatStreamEvent): void {
+    if (event.type === "started" || event.type === "steps" || event.type === "status" || event.type === "delta") this.latest.set(event.type, event);
+    for (const [listener, entry] of this.listeners) {
+      // A page that went away must not end the answer.
+      try { listener(event); } catch { this.detach(listener, entry); }
+    }
+  }
+
+  /** Resolves once the answer ended or the page was let go. */
+  attach(onEvent: (event: IntuneChatStreamEvent) => void, tenantId: string | undefined): Promise<void> {
+    if (this.ended) return Promise.resolve();
+    for (const type of ["started", "steps", "status", "delta"] as const) {
+      const event = this.latest.get(type);
+      if (event) onEvent(event);
+    }
+    return new Promise((done) => this.listeners.set(onEvent, { tenantId, done }));
+  }
+
+  /** Lets go of the pages attached to a conversation of another tenant than `tenantId`. */
+  detachOutside(tenantId: string | undefined): void {
+    for (const [listener, entry] of this.listeners) if (entry.tenantId !== undefined && entry.tenantId !== tenantId) this.detach(listener, entry);
+  }
+
+  /** Lets go of every attached page; the answer runs on. */
+  detachAll(): void {
+    for (const [listener, entry] of this.listeners) this.detach(listener, entry);
+  }
+
+  end(): void {
+    this.ended = true;
+    this.detachAll();
+  }
+
+  private detach(listener: (event: IntuneChatStreamEvent) => void, entry: { done: () => void }): void {
+    this.listeners.delete(listener);
+    entry.done();
+  }
 }
 
 interface ChatTurnClaim {
