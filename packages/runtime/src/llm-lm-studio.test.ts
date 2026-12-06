@@ -8,7 +8,13 @@ import {
   createLmStudioLlm,
   parseLmStudioContextOverflow,
   probeLmStudioLlm,
+  readLmStudioLoadedContextWindow,
 } from "./llm-lm-studio.js";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { AgentSummary } from "@openadminos/agent-sdk";
+import { createQueuedRun, executeRun } from "./index.js";
 
 describe("classifyLmStudioEndpoint", () => {
   it("treats loopback endpoints as local", () => {
@@ -762,5 +768,171 @@ describe("parseLmStudioContextOverflow", () => {
     assert.deepEqual(parseLmStudioContextOverflow("Reached context length of 4096 tokens with model (arch: qwen3vlmoe) that does not currently support mid-generation context overflow."), { loaded: 4096 });
     assert.deepEqual(parseLmStudioContextOverflow("request (106724 tokens) exceeds the available context size (104192 tokens), try increasing it"), { requested: 106724, loaded: 104192 });
     assert.equal(parseLmStudioContextOverflow("Invalid model identifier"), undefined);
+  });
+});
+
+describe("createLmStudioLlm contextWindow", () => {
+  const notFound = (res: ServerResponse) => sendJson(res, 404, { error: { message: "File Not Found", type: "not_found_error", code: 404 } });
+
+  it("reads the loaded LM Studio context length", async () => {
+    const server = await fakeLmStudio((req, res) => (req.url === "/api/v1/models" ? sendJson(res, 200, v1Models("qwen3-8b", 8192, 32768)) : notFound(res)));
+    try {
+      assert.equal(await createLmStudioLlm({ endpoint: server.endpoint, defaultModel: "qwen3-8b" }).contextWindow?.(), 8192);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("reads a llama.cpp router's runtime n_ctx, not the model's training limit, and nothing for an unloaded model", async () => {
+    // Shape of `llama serve` b12977 (the Llama app), trimmed.
+    const listing = {
+      data: [
+        { id: "qwen-4b", status: { value: "loaded" }, context_length: 262144, meta: { n_ctx: 65536, n_ctx_train: 262144 } },
+        { id: "qwen-9b", status: { value: "unloaded" }, context_length: 262144, memory: { max: { n_ctx: 65536 } } },
+      ],
+    };
+    const server = await fakeLmStudio((req, res) => {
+      if (req.url === "/v1/models") return sendJson(res, 200, listing);
+      if (req.url === "/props") return sendJson(res, 200, { role: "router", default_generation_settings: { n_ctx: 0 } });
+      notFound(res);
+    });
+    try {
+      const llm = createLmStudioLlm({ endpoint: server.endpoint });
+      assert.equal(await llm.contextWindow?.("qwen-4b"), 65536);
+      assert.equal(await llm.contextWindow?.("qwen-9b"), undefined);
+      assert.equal(await llm.contextWindow?.("missing"), undefined);
+      assert.equal(server.requests.some((r) => r.url === "/props"), false);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("matches a llama.cpp alias, and leaves a loaded router model without meta.n_ctx unknown", async () => {
+    const listing = {
+      data: [
+        { id: "qwen-4b", aliases: ["qwen"], status: { value: "loaded" }, meta: { n_ctx: 32768 } },
+        { id: "bare", status: { value: "loaded" }, context_length: 262144, meta: { n_ctx_train: 262144 } },
+      ],
+    };
+    const server = await fakeLmStudio((req, res) => {
+      if (req.url === "/v1/models") return sendJson(res, 200, listing);
+      if (req.url === "/props") return sendJson(res, 200, { default_generation_settings: { n_ctx: 4096 } });
+      notFound(res);
+    });
+    try {
+      const llm = createLmStudioLlm({ endpoint: server.endpoint });
+      assert.equal(await llm.contextWindow?.("qwen"), 32768);
+      assert.equal(await llm.contextWindow?.("bare"), undefined);
+      assert.equal(server.requests.some((r) => r.url === "/props"), false);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("does not follow a redirected llama.cpp model list", async () => {
+    const server = await fakeLmStudio((req, res) => {
+      if (req.url === "/v1/models") {
+        res.writeHead(307, { location: "/elsewhere/models" });
+        res.end();
+        return;
+      }
+      if (req.url === "/elsewhere/models") return sendJson(res, 200, { data: [{ id: "m", meta: { n_ctx: 8192 } }] });
+      notFound(res);
+    });
+    try {
+      assert.equal(await createLmStudioLlm({ endpoint: server.endpoint }).contextWindow?.("m"), undefined);
+      assert.equal(server.requests.some((r) => r.url === "/elsewhere/models"), false);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("gives both lookups one deadline and stops when the caller aborts", async () => {
+    // Every request hangs; the LM Studio lookup must not leave the llama.cpp one its own 3 s.
+    const server = await fakeLmStudio(() => undefined);
+    try {
+      const started = Date.now();
+      assert.equal(await readLmStudioLoadedContextWindow(server.endpoint, "m"), undefined);
+      const elapsed = Date.now() - started;
+      assert.ok(elapsed >= 2900 && elapsed < 4500, `took ${elapsed} ms`);
+      assert.equal(server.requests.some((r) => r.url === "/v1/models"), false);
+
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(), 50);
+      const aborted = Date.now();
+      assert.equal(await readLmStudioLoadedContextWindow(server.endpoint, "m", controller.signal), undefined);
+      assert.ok(Date.now() - aborted < 1000);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("is not used by the agent-run size check, which stays off for LM Studio", async () => {
+    // The loaded window (64) is far below any prompt plus answer room, so a
+    // size check would refuse the run before sending it.
+    const server = await fakeLmStudio((req, res) => {
+      if (req.url === "/v1/models") return sendJson(res, 200, { data: [{ id: "m", status: { value: "loaded" }, meta: { n_ctx: 64 } }] });
+      if (req.url === "/v1/chat/completions") {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end('data: {"model":"m","choices":[{"delta":{"content":"Report"}}]}\n\ndata: [DONE]\n\n');
+        return;
+      }
+      notFound(res);
+    });
+    const dir = await mkdtemp(join(tmpdir(), "openadminos-lmstudio-window-"));
+    try {
+      const llm = createLmStudioLlm({ endpoint: server.endpoint, defaultModel: "m" });
+      assert.equal(await llm.contextWindow?.(), 64);
+      const agent: AgentSummary = {
+        id: "window-run", slug: "window-run", name: "Window run", description: "Fixture.",
+        mode: "read", category: "devices", tier: "agent", requiresEntraTier: "free", scopes: [],
+        author: { name: "OpenAdminOS", verified: true }, version: "1.0.0", installedAt: new Date().toISOString(), registryPath: dir,
+      };
+      await writeFile(join(dir, "manifest.yaml"), `descriptor:
+  id: window-run
+  name: Window run
+  description: Fixture.
+  version: 1.0.0
+  author:
+    name: OpenAdminOS
+  category: devices
+  mode: read
+skills:
+  - id: first
+    format: llm
+    label: First pass
+    settings:
+      prompt: Summarise the managed devices in one paragraph for the administrator.
+definition:
+  result:
+    summary: "{{ first.output.text }}"
+`);
+      const before = server.requests.length;
+      const result = await executeRun({
+        run: createQueuedRun({ agent, providerId: "lm-studio", model: "m" }),
+        agent, providerId: "lm-studio", model: "m", llm,
+        createGraph: () => ({ listManagedDevices: async () => [], retireManagedDevice: async () => undefined, request: async () => { throw new Error("This fixture does not read tenant data."); } }),
+        onProgress: () => undefined,
+      });
+      assert.equal(result.status, "completed", result.error);
+      const runRequests = server.requests.slice(before).map((r) => `${r.method} ${r.url}`);
+      assert.deepEqual(runRequests.filter((r) => r !== "POST /v1/chat/completions"), []);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+      await server.close();
+    }
+  });
+
+  it("reads a single-model llama-server's n_ctx from /props", async () => {
+    const server = await fakeLmStudio((req, res) => {
+      if (req.url === "/v1/models") return sendJson(res, 200, { data: [{ id: "model.gguf", meta: { n_ctx_train: 131072 } }] });
+      if (req.url === "/props") return sendJson(res, 200, { default_generation_settings: { n_ctx: 16384 } });
+      notFound(res);
+    });
+    try {
+      assert.equal(await createLmStudioLlm({ endpoint: server.endpoint, defaultModel: "model.gguf" }).contextWindow?.(), 16384);
+    } finally {
+      await server.close();
+    }
   });
 });

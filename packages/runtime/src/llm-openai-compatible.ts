@@ -59,6 +59,11 @@ export interface OpenAiCompatibleServer {
    * the request for either server. Defaults to false.
    */
   stringErrors?: boolean;
+  /**
+   * The context window, in tokens, the server runs `model` with, or
+   * undefined when it does not say. Becomes the adapter's `contextWindow`.
+   */
+  contextWindow?: (endpoint: string, model: string) => Promise<number | undefined>;
 }
 
 export interface OpenAiCompatibleFailure {
@@ -230,10 +235,17 @@ export function createOpenAiCompatibleLlm(
     ? `${name} stopped "${model}" at the token limit while it was still reasoning, so there is no answer. Turn off thinking for this model in its server settings, raise the token limit, or pick a model that answers without reasoning.`
     : `${name} returned only reasoning from "${model}" and no answer. Turn off thinking for this model in its server settings, retry, or pick a model that answers without reasoning.`);
 
+  const readContextWindow = server.contextWindow;
   return {
     available: true,
     defaultModel,
     streamsIncrementally: true,
+    ...(readContextWindow ? {
+      contextWindow: async (model?: string) => {
+        const name = model ?? defaultModel;
+        return name ? readContextWindow(endpoint, name) : undefined;
+      },
+    } : {}),
     async complete(opts: LlmOptions): Promise<LlmCompletion> {
       const model = opts.model ?? defaultModel;
       if (!model) {

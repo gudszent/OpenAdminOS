@@ -40,7 +40,7 @@ export { TENANT_DATA_INSTRUCTIONS, fenceTenantData, stripTenantDataFences,
   withTenantDataInstructions, withTenantDataOutputFilter } from "./tenant-data.js";
 import { accumulateRunUsage } from "./run-usage.js";
 import { contextTooSmallFromError, graphAccessDenialFromError } from "@openadminos/agent-sdk";
-import { assertPromptFits, resolveContextWindow } from "./prompt-fit.js";
+import { assertPromptFits, inAgentRunLookup, resolveContextWindow } from "./prompt-fit.js";
 export {
   assertPromptFits,
   checkPromptFit,
@@ -887,7 +887,7 @@ function wrapLlmWithThinking(base: RunLlmApi, hooks: ThinkingHooks, signal?: Abo
     const key = model ?? "";
     let window = windows.get(key);
     if (!window) {
-      window = resolveContextWindow(base, model);
+      window = inAgentRunLookup(() => resolveContextWindow(base, model));
       windows.set(key, window);
     }
     return window;

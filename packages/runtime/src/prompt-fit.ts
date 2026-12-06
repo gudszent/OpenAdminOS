@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+
 import {
   ContextTooSmallError,
   type ContextTooSmallFailure,
@@ -125,6 +127,23 @@ export async function resolveContextWindow(llm: RunLlmApi, model?: string): Prom
   } catch {
     return undefined;
   }
+}
+
+const agentRunLookup = new AsyncLocalStorage<true>();
+
+/**
+ * Runs an agent run's context window lookup. An adapter whose window serves
+ * Chat only (LM Studio and other OpenAI-compatible servers) answers unknown
+ * inside it, so runs on it keep no size check. The scope follows the call
+ * through any wrapper that forwards `contextWindow`.
+ */
+export function inAgentRunLookup<T>(lookup: () => Promise<T>): Promise<T> {
+  return agentRunLookup.run(true, lookup);
+}
+
+/** Whether the current call is an agent run's context window lookup. */
+export function isAgentRunLookup(): boolean {
+  return agentRunLookup.getStore() === true;
 }
 
 /** Throw a typed `ContextTooSmallError` when the request cannot fit. */

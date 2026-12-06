@@ -13,6 +13,7 @@ import {
   type OpenAiCompatibleProviderOptions,
   type OpenAiCompatibleServer,
 } from "./llm-openai-compatible.js";
+import { isAgentRunLookup } from "./prompt-fit.js";
 
 export { fetchLocal, isConnectionRefused, isRefusedRedirect, modelServerRedirect, redirectRefusedDetail } from "./llm-openai-compatible.js";
 
@@ -31,6 +32,9 @@ const LM_STUDIO: OpenAiCompatibleServer = {
   noModelsDetail: "LM Studio server is running but no models are loaded.",
   contextOverflowMessage: lmStudioContextOverflowMessage,
   stringErrors: true,
+  // Owner decision (2026-12-06): this window feeds Chat's large-result rule
+  // only. Agent runs on LM Studio keep no pre-send size check, as before.
+  contextWindow: (endpoint, model) => (isAgentRunLookup() ? Promise.resolve(undefined) : readLmStudioLoadedContextWindow(endpoint, model)),
 };
 
 /** Room left for the answer when the caller sets no token limit. */
@@ -141,9 +145,55 @@ async function readLmStudioContext(endpoint: string, model: string, signal?: Abo
   }
 }
 
-/** The active context setting, which is only known for a loaded instance. */
-export async function readLmStudioLoadedContextWindow(endpoint: string, model: string): Promise<number | undefined> {
-  return (await readLmStudioContext(endpoint, model)).loaded;
+/**
+ * The active context setting, which is only known for a loaded instance.
+ * LM Studio reports it through its REST API; a llama.cpp server on the same
+ * endpoint (such as the Llama app) through its model list or /props. Both
+ * lookups share one deadline and stop when `signal` aborts; either way the
+ * size is unknown.
+ */
+export async function readLmStudioLoadedContextWindow(endpoint: string, model: string, signal?: AbortSignal): Promise<number | undefined> {
+  const deadline = AbortSignal.timeout(LM_STUDIO_LOOKUP_TIMEOUT_MS);
+  const lookup = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  const loaded = (await readLmStudioContext(endpoint, model, lookup)).loaded;
+  if (loaded !== undefined || lookup.aborted) return loaded;
+  return readLlamaCppContextWindow(endpoint, model, lookup);
+}
+
+/**
+ * The context size a llama.cpp server runs `model` with. In router mode
+ * (`llama serve` with several models) GET {endpoint}/models lists each model
+ * and, while it is loaded, its runtime `meta.n_ctx`. A single-model
+ * `llama-server` lists its one model without that field, and GET /props gives
+ * `default_generation_settings.n_ctx`. A model that is not listed, not loaded
+ * or reported without a size stays unknown: the configured size is never
+ * guessed. The router's own /props reports `n_ctx: 0` and is ignored.
+ */
+async function readLlamaCppContextWindow(endpoint: string, model: string, signal: AbortSignal): Promise<number | undefined> {
+  const trimmed = endpoint.trim().replace(/\/+$/, "");
+  if (!/\/v1$/i.test(trimmed)) return undefined;
+  const getJson = async (url: string): Promise<unknown> => {
+    try {
+      const response = await fetchLocal(url, { signal });
+      if (isRefusedRedirect(response, url) || !response.ok) return undefined;
+      return (await response.json()) as unknown;
+    } catch {
+      return undefined;
+    }
+  };
+  const list = await getJson(`${trimmed}/models`);
+  const entries = isRecord(list) && Array.isArray(list.data) ? list.data.filter(isRecord) : [];
+  const entry = entries.find((item) => item.id === model || (Array.isArray(item.aliases) && item.aliases.includes(model)));
+  if (!entry) return undefined;
+  const state = isRecord(entry.status) ? entry.status.value : undefined;
+  if (state !== undefined && state !== "loaded") return undefined;
+  const listed = tokenCount("n", isRecord(entry.meta) ? entry.meta.n_ctx : undefined).n;
+  // A router model without the field has no /props of its own to ask.
+  if (listed !== undefined || state !== undefined) return listed;
+  const props = await getJson(`${trimmed.slice(0, -"/v1".length)}/props`);
+  if (!isRecord(props) || props.role === "router") return undefined;
+  const settings = isRecord(props.default_generation_settings) ? props.default_generation_settings : undefined;
+  return tokenCount("n", settings?.n_ctx).n;
 }
 
 function tokenCount<K extends string>(key: K, value: unknown): Partial<Record<K, number>> {
