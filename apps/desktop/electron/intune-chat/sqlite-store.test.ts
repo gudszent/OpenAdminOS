@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, mock } from "node:test";
+import { DatabaseSync } from "node:sqlite";
 
 import { IntelligenceSqliteStore } from "./sqlite-store.js";
 import {
@@ -23,6 +24,40 @@ import type {
 } from "@openadminos/agent-sdk";
 
 describe("Intune Chat SQLite store", () => {
+  it("reads a schema stored under an older rule without the values of identifying fields", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "openadminos-stale-schema-"));
+    const dbPath = join(dir, "openadminos.db");
+    try {
+      const store = new IntelligenceSqliteStore(dbPath);
+      store.replaceGraphResources({
+        tenantId: "tenant-1", resource: "managedDevices", label: "Managed devices", scopeSet: ["DeviceManagementManagedDevices.Read.All"],
+        refreshedAt: "2026-12-01T10:00:00.000Z", rows: [{ id: "d1", deviceName: "LAPTOP-0", operatingSystem: "Windows" }],
+      });
+      // The schema an older build stored: deviceName and ipAddress with their values.
+      const stale = {
+        rows: 1,
+        fields: [
+          { path: "deviceName", types: ["text"], filled: 1, values: ["LAPTOP-0"], counts: [1] },
+          { path: "ipAddress", types: ["text"], filled: 1, values: ["10.0.0.1"], counts: [1] },
+          { path: "operatingSystem", types: ["text"], filled: 1, values: ["Windows"], counts: [1] },
+          { path: "tags", types: ["list"], filled: 1, values: ["00000000-1111-2222-3333-444444444444", "All"], counts: [1, 2] },
+        ],
+      };
+      const db = new DatabaseSync(dbPath);
+      db.prepare("UPDATE graph_cache_schemas SET schema_json = ? WHERE tenant_id = ? AND resource = ?").run(JSON.stringify(stale), "tenant-1", "managedDevices");
+      db.close();
+
+      const fields = new Map(store.graphCacheSchema("tenant-1", "managedDevices")?.fields.map(field => [field.path, field]));
+      assert.deepEqual(fields.get("deviceName"), { path: "deviceName", types: ["text"], filled: 1 });
+      assert.deepEqual(fields.get("ipAddress"), { path: "ipAddress", types: ["text"], filled: 1 });
+      assert.deepEqual(fields.get("operatingSystem")?.values, ["Windows"]);
+      assert.deepEqual([fields.get("tags")?.values, fields.get("tags")?.counts], [["All"], [2]]);
+      store.close();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("does not infer removals from a capped Graph cache window", async () => {
     const dir = await mkdtemp(join(tmpdir(), "openadminos-capped-drift-"));
     try {

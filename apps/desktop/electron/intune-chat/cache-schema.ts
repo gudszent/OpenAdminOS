@@ -15,13 +15,15 @@ export interface CacheSchemaField {
   /** Rows with a non-null value. */
   filled: number;
   /**
-   * Every distinct value, when there are at most MAX_VALUES and the field
-   * does not identify a person, device or group. List fields hold their
-   * items' values.
+   * Every distinct value except object IDs, when there are at most
+   * MAX_VALUES and the field identifies nothing (see listableValues). List
+   * fields hold their items' values.
    */
   values?: Array<string | number | boolean>;
   /** Rows (or list items) holding each value, in the order of values. */
   counts?: number[];
+  /** Object IDs were among the listed values; they are left out of values. */
+  hasObjectIds?: true;
 }
 
 export type CacheSchemaType = "text" | "number" | "boolean" | "datetime" | "object" | "list";
@@ -34,6 +36,84 @@ export interface CacheSchema {
 const MAX_VALUES = 10;
 const MAX_DEPTH = 3;
 const ISO_DATETIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/;
+
+/**
+ * Fields whose names end like an identifying field (Name, DisplayName) but
+ * hold categories: an app, an API, an audit operation or a device
+ * category. Local models need their values to write filters.
+ */
+const CATEGORY_KEYS = new Set([
+  "appDisplayName", "applicationDisplayName", "resourceDisplayName", "activityDisplayName",
+  "componentName", "deviceCategoryDisplayName", "servicePlanName",
+]);
+
+/**
+ * Key endings of identifying fields the tenant value index does not name:
+ * names (surname, servicePrincipalName, enrollmentProfileName), e-mail,
+ * addresses (ipAddress, wiFiMacAddress, streetAddress), hardware ids
+ * (serialNumber, imei), security identifiers (sid, onPremisesSid), phone
+ * and fax numbers, people a record points to (owner, manager), a dynamic
+ * group rule (it can name a UPN) and a location's coordinates.
+ */
+const IDENTIFYING_KEY = /(?:names?|mails?|address(?:es)?|serialnumbers?|imei|meid|udid|iccid|phones?|phonenumbers?|faxnumbers?|guids?|identifiers?|sids?|owners?|managers?|membershiprule|latitude|longitude|altitude)$/i;
+/** IPs (ip, clientIP, ipv6) and MACs (mac, wifiMac). Case-sensitive, so ownership, membership and stomach do not match. */
+const ADDRESS_KEY = /(?:^ip|[a-z0-9](?:Ip|IP)|^ipv6|[a-z0-9]Ipv6|^mac|[a-z0-9](?:Mac|MAC))s?$/;
+/** A four-part version (1.409.123.0) reads like an IPv4 address. */
+const VERSION_KEY = /version$/i;
+
+const EMAIL_VALUE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const IPV4_VALUE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+/** At least three colon-separated groups with a "::" or a group of three or more hex digits, so a time (10:30:00) does not match. */
+const IPV6_VALUE = /^(?=.*(?:::|[0-9a-f]{3}))(?:[0-9a-f]{0,4}:){2,7}[0-9a-f.]*$/i;
+const MAC_VALUE = /^[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5}$/i;
+const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Whether a field identifies a person, device, group or object (names,
+ * UPNs, e-mail, ids, IPs, device names, hardware ids). Its values are
+ * never listed in the schema, which goes into the prompt; its path and
+ * type still are. Category fields (OS, compliance state, error codes,
+ * app names) keep their values.
+ */
+export function isIdentifyingField(path: string): boolean {
+  const key = path.slice(path.lastIndexOf(".") + 1);
+  if (CATEGORY_KEYS.has(key)) return false;
+  return tenantValueKindForKey(key) !== undefined || IDENTIFYING_KEY.test(key) || ADDRESS_KEY.test(key);
+}
+
+/**
+ * The values of a field that may be listed, with their counts: none for an
+ * identifying field or one holding an e-mail, IP or MAC address, whatever
+ * its name. Object IDs (the users and groups a policy names) are left out
+ * of any field; values such as "All" next to them stay.
+ */
+function listableValues(path: string, values: ReadonlyArray<string | number | boolean>, counts: readonly number[]): Pick<CacheSchemaField, "values" | "counts" | "hasObjectIds"> {
+  if (isIdentifyingField(path)) return {};
+  const versionKey = VERSION_KEY.test(path.slice(path.lastIndexOf(".") + 1));
+  const address = (value: string) => EMAIL_VALUE.test(value) || IPV6_VALUE.test(value) || MAC_VALUE.test(value) || (!versionKey && IPV4_VALUE.test(value));
+  if (values.some(value => typeof value === "string" && address(value))) return {};
+  const kept = values.flatMap((value, index) => (typeof value === "string" && GUID.test(value) ? [] : [index]));
+  return {
+    ...(kept.length ? { values: kept.map(index => values[index]!), counts: kept.map(index => counts[index]!) } : {}),
+    ...(kept.length < values.length ? { hasObjectIds: true as const } : {}),
+  };
+}
+
+/**
+ * The schema without values of identifying fields. A schema stored before
+ * a field counted as identifying is read through this, so its values reach
+ * neither the prompt nor the tools.
+ */
+export function withoutIdentifyingValues(schema: CacheSchema): CacheSchema {
+  return {
+    ...schema,
+    fields: schema.fields.map(field => {
+      if (!field.values?.length) return field;
+      const { values: _values, counts: _counts, ...rest } = field;
+      return { ...rest, ...listableValues(field.path, field.values, field.counts ?? []) };
+    }),
+  };
+}
 
 interface Accumulator {
   types: Set<CacheSchemaType>;
@@ -92,18 +172,14 @@ export function buildCacheSchema(rows: readonly unknown[]): CacheSchema {
   return {
     rows: rows.length,
     fields: [...fields.entries()].map(([path, entry]) => {
-      const key = path.slice(path.lastIndexOf(".") + 1);
       // Names and identifiers are never listed: the schema goes into the
       // prompt, and a value list there would spread them.
-      const listValues = !entry.overflow && entry.values.size > 0 && tenantValueKindForKey(key) === undefined;
+      const keys = entry.overflow ? [] : [...entry.values.keys()].sort((a, b) => String(entry.values.get(a)).localeCompare(String(entry.values.get(b))));
       return {
         path,
         types: [...entry.types].sort(),
         filled: entry.filled,
-        ...(listValues ? (() => {
-          const keys = [...entry.values.keys()].sort((a, b) => String(entry.values.get(a)).localeCompare(String(entry.values.get(b))));
-          return { values: keys.map(k => entry.values.get(k)!), counts: keys.map(k => entry.counts.get(k)!) };
-        })() : {}),
+        ...listableValues(path, keys.map(k => entry.values.get(k)!), keys.map(k => entry.counts.get(k)!)),
       };
     }),
   };
@@ -179,8 +255,6 @@ export function withValueMeaning(path: string, value: string | number | boolean)
   return meaning ? `${text} (${meaning})` : text;
 }
 
-const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 /**
  * The schema as one compact line per field, for the prompt:
  *     status.errorCode: number, values 0 (success) | 50126 (invalid username or password)
@@ -202,13 +276,10 @@ export function formatCacheSchema(resource: string, schema: CacheSchema): string
     // OData annotations such as authenticationStrength@odata.context are response metadata, not tenant state.
     if (/@odata\.(?!type$)/.test(field.path)) continue;
     const type = field.types.join(" or ");
-    // Object IDs (users, groups, apps a policy names) are not values a question filters by name; they are left out.
-    const listed = field.values?.filter(value => typeof value !== "string" || !GUID.test(value)) ?? [];
-    const ids = (field.values?.length ?? 0) > listed.length ? (listed.length ? " and object IDs" : ", values are object IDs") : "";
-    const values = field.values?.length
-      // Counts stay out of the prompt: a number there could be stated without a lookup.
-      ? `${listed.length ? `, values ${listed.map(value => withValueMeaning(field.path, value)).join(" | ")}` : ""}${ids}`
-      : "";
+    // Counts stay out of the prompt: a number there could be stated without a lookup.
+    const values = `${field.values?.length ? `, values ${field.values.map(value => withValueMeaning(field.path, value)).join(" | ")}` : ""}`
+      // Object IDs (users, groups, apps a policy names) are not values a question filters by name; only their presence is told.
+      + (field.hasObjectIds ? (field.values?.length ? " and object IDs" : ", values are object IDs") : "");
     lines.push(`  ${field.path}: ${type}${values}${FIELD_MEANINGS[field.path] ? `. ${FIELD_MEANINGS[field.path]}` : ""}`);
   }
   return [

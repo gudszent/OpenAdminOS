@@ -1,5 +1,5 @@
 import { collectRedactionValues, type RedactionEntry, type RedactionValue } from "@openadminos/runtime";
-import { buildCacheSchema, type CacheSchema } from "./cache-schema.js";
+import { buildCacheSchema, withoutIdentifyingValues, type CacheSchema } from "./cache-schema.js";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, statSync } from "node:fs";
@@ -2443,7 +2443,8 @@ export class IntelligenceSqliteStore {
   graphCacheSchema(tenantId: string, resource: GraphCacheResourceKind): CacheSchema | undefined {
     const stored = this.db.prepare(`SELECT schema_json FROM graph_cache_schemas WHERE tenant_id = ? AND resource = ?`)
       .get(tenantId, resource) as { schema_json: string } | undefined;
-    if (stored) return JSON.parse(stored.schema_json) as CacheSchema;
+    // A schema stored under an older rule can hold values of identifying fields; they are dropped on read.
+    if (stored) return withoutIdentifyingValues(JSON.parse(stored.schema_json) as CacheSchema);
     const rows = (this.db.prepare(`SELECT raw_json, refreshed_at FROM graph_resources WHERE tenant_id = ? AND resource = ?`)
       .all(tenantId, resource) as unknown as Array<{ raw_json: string; refreshed_at: string }>);
     if (!rows.length) return undefined;

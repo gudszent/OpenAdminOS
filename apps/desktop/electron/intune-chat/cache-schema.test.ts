@@ -49,6 +49,60 @@ describe("cache schema", () => {
     assert.doesNotMatch(card, /anna@contoso\.example/);
   });
 
+  it("never lists values of identifying fields, and keeps category values", () => {
+    const row = (n: number) => ({
+      deviceName: `LAPTOP-${n}`, givenName: `Anna${n}`, surname: `Kovacs${n}`, ipAddress: `10.0.0.${n}`,
+      wiFiMacAddress: `00:11:22:33:44:5${n}`, serialNumber: `SN${n}`, imei: `35${n}`, azureADDeviceId: `dev-${n}`,
+      enrollmentProfileName: `Profile ${n}`, contact: `user${n}@contoso.example`, origin: `192.168.1.${n}`,
+      initiatedBy: { user: { userPrincipalName: `u${n}@contoso.example`, clientIP: `10.1.1.${n}` }, app: { servicePrincipalName: `App ${n}` } },
+      operatingSystem: n ? "Windows" : "iOS", complianceState: "compliant", ownership: "corporate",
+      appDisplayName: "Microsoft Teams", activityDisplayName: "Delete user", status: { errorCode: 50126 },
+    });
+    const schema = buildCacheSchema([row(0), row(1)]);
+    const byPath = new Map(schema.fields.map(field => [field.path, field]));
+    for (const path of ["deviceName", "givenName", "surname", "ipAddress", "wiFiMacAddress", "serialNumber", "imei", "azureADDeviceId",
+      "enrollmentProfileName", "contact", "origin", "initiatedBy.user.userPrincipalName", "initiatedBy.user.clientIP", "initiatedBy.app.servicePrincipalName"]) {
+      assert.equal(byPath.get(path)?.values, undefined, path);
+      assert.deepEqual(byPath.get(path)?.types, ["text"], path);
+    }
+    assert.deepEqual(byPath.get("operatingSystem")?.values, ["iOS", "Windows"]);
+    assert.deepEqual(byPath.get("complianceState")?.values, ["compliant"]);
+    assert.deepEqual(byPath.get("ownership")?.values, ["corporate"]);
+    assert.deepEqual(byPath.get("appDisplayName")?.values, ["Microsoft Teams"]);
+    assert.deepEqual(byPath.get("activityDisplayName")?.values, ["Delete user"]);
+    assert.deepEqual(byPath.get("status.errorCode")?.values, [50126]);
+  });
+
+  it("keeps IPv6, MAC, people references, coordinates and object IDs out of value lists", () => {
+    const guid = (n: number) => `0000000${n}-1111-2222-3333-444444444444`;
+    const row = (n: number) => ({
+      ipAddressFromResourceProvider: `2001:db8::${n}`, origin: `fe80::1:${n}`,
+      hardwareInformation: { wifiMac: `00:1a:2b:3c:4d:5${n}`, port: `AA-BB-CC-DD-EE-0${n}` },
+      owner: `Owner ${n}`, manager: { displayName: `Boss ${n}` }, deviceOwner: `Person ${n}`, onPremisesSid: `S-1-5-21-${n}`,
+      membershipRule: `(user.userPrincipalName -eq "u${n}@contoso.example")`, faxNumber: `+36 1 ${n}`,
+      location: { geoCoordinates: { latitude: 47.5 + n, longitude: 19 + n, altitude: n } },
+      conditions: { users: { includeUsers: n ? [guid(n), "All"] : [guid(n)], excludeUsers: [guid(n)] } },
+      agentVersion: `1.409.12${n}.0`, startTime: `10:3${n}:00`,
+    });
+    const byPath = new Map(buildCacheSchema([row(0), row(1)]).fields.map(field => [field.path, field]));
+    for (const path of ["ipAddressFromResourceProvider", "origin", "hardwareInformation.wifiMac", "hardwareInformation.port", "owner", "deviceOwner",
+      "onPremisesSid", "membershipRule", "faxNumber", "location.geoCoordinates.latitude", "location.geoCoordinates.longitude",
+      "location.geoCoordinates.altitude", "conditions.users.excludeUsers"]) {
+      assert.equal(byPath.get(path)?.values, undefined, path);
+    }
+    assert.equal(byPath.get("manager")?.types[0], "object");
+    // "All" stays next to the object IDs, which are dropped; four-part versions and times are not addresses.
+    assert.deepEqual(byPath.get("conditions.users.includeUsers")?.values, ["All"]);
+    assert.deepEqual(byPath.get("conditions.users.includeUsers")?.counts, [1]);
+    assert.equal(byPath.get("conditions.users.includeUsers")?.hasObjectIds, true);
+    const card = formatCacheSchema("conditionalAccessPolicies", buildCacheSchema([row(0), row(1)]));
+    assert.match(card, /^  conditions\.users\.includeUsers: list, values "All" and object IDs$/m);
+    assert.match(card, /^  conditions\.users\.excludeUsers: list, values are object IDs$/m);
+    assert.doesNotMatch(card, /0000000\d-1111/);
+    assert.deepEqual(byPath.get("agentVersion")?.values, ["1.409.120.0", "1.409.121.0"]);
+    assert.deepEqual(byPath.get("startTime")?.values, ["10:30:00", "10:31:00"]);
+  });
+
   it("puts value meanings next to listed values and leaves objects out", () => {
     const card = formatCacheSchema("groups", buildCacheSchema([{ id: "1", securityEnabled: true, groupTypes: ["Unified"] }]));
     assert.match(card, /groupTypes: list, values "Unified" \(Microsoft 365 group\)$/m);
