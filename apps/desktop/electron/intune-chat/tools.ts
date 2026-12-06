@@ -1964,9 +1964,11 @@ async function liveSignInRead(ctx: IntuneChatToolContext, tool: "query_cache" | 
   // The read is checked as the cache tool checks it, with nothing attached, noted or pinned.
   const { attachTable: _attach, noteCacheList: _list, noteListing: _listing, forgetListing: _forget, noteTableOmission: _omission, liveSignIns: _live, ...quiet } = ctx;
   if (tool === "count_cached") countCached(quiet, params); else queryCache(quiet, params);
+  // The read's relative window ("last 14 days") is resolved at the ask time, as the collection's own interval is, not
+  // after the collection ran: a read that started late would count from a later instant than the one asked.
+  const filters = listItemFilters(ctx, "signIns", filtersParam(params));
   const collection = await ctx.liveSignIns!.collect(asked);
   const record = params as Record<string, unknown>;
-  const filters = listItemFilters(ctx, "signIns", filtersParam(params));
   const groupBy = tool !== "count_cached" || record.groupBy === undefined ? [] : typeof record.groupBy === "string" ? [record.groupBy] : record.groupBy as string[];
   const covered = collection.record.coveredInterval;
   const { lower, upper } = readWindow(filters);

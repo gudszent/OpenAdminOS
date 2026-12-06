@@ -521,6 +521,22 @@ describe("live sign-ins in the cache tools", () => {
     });
   });
 
+  it("resolves the read's window at the ask time, not after the collection ran (e2e minor)", async () => {
+    await withTools(async (ctx, asks) => {
+      const collect = ctx.liveSignIns!.collect;
+      const realNow = Date.now;
+      // The collection takes a minute: the clock is a minute later when it returns.
+      ctx.liveSignIns!.collect = async (asked) => { const done = await collect(asked); const later = realNow() + 60_000; Date.now = () => later; return done; };
+      try {
+        const execution = await executeIntuneChatTool(ctx, "count_cached", { resource: "signIns", where: { createdDateTime: { withinLastDays: 14 } } });
+        const description = (execution.result as { queryDescription: string }).queryDescription;
+        const start = Date.parse(/ from (\S+) up to /.exec(description)![1]!);
+        assert.ok(start - Date.parse(asks[0]!.start) < 5_000, `${description} starts at the ask time`);
+        assert.equal((execution.result as { exact: boolean }).exact, true);
+      } finally { Date.now = realNow; }
+    });
+  });
+
   it("counts and words the read's own 10 days when the question asked 30 (review F1)", async () => {
     await withTools(async (ctx) => {
       const params = { resource: "signIns", where: { createdDateTime: { withinLastDays: 10 } } };
