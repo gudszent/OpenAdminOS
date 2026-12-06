@@ -1158,14 +1158,11 @@ function executeToolUnchecked(
       return Promise.resolve(listCachedResources(ctx, params));
     case "query_cache":
     case "count_cached": {
+      // A list read, cached or collected live: an answer that then claims a table no read attached is corrected.
+      if (tool === "query_cache" || (params as { list?: unknown } | null)?.list === true) ctx.noteCacheList?.();
       const asked = liveSignInAsk(ctx, params);
       if (asked) return liveSignInRead(ctx, tool, params, asked);
-      if (tool === "query_cache") {
-        ctx.noteCacheList?.();
-        return Promise.resolve(queryCache(ctx, params));
-      }
-      if ((params as { list?: unknown } | null)?.list === true) ctx.noteCacheList?.();
-      return Promise.resolve(countCached(ctx, params));
+      return Promise.resolve(tool === "query_cache" ? queryCache(ctx, params) : countCached(ctx, params));
     }
     case "find_graph_endpoint":
       return Promise.resolve(findGraphEndpoint(ctx, params));

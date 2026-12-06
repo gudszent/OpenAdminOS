@@ -62,6 +62,15 @@ describe("whether a count covers the question", () => {
     assert.equal(cover("Which users have not signed in for 90 days?", "signIns", { where: { createdDateTime: { olderThanDays: 90 } }, groupBy: ["userPrincipalName"] }).covered, false);
   });
 
+  it("takes a listing verb and 'all' at the start as asking for the rows (e2e D2)", () => {
+    assert.deepEqual(cover("List all sign-ins in the last 30 days", "signIns", { where: { createdDateTime: { withinLastDays: 30 } } }), { covered: true });
+    assert.deepEqual(cover("Show me all failed sign-ins", "signIns", { where: { "status.errorCode": { neq: 0 } } }), { covered: true });
+    assert.deepEqual(cover("List the sign-ins that failed", "signIns", { where: { "status.errorCode": { neq: 0 } } }), { covered: true });
+    // Elsewhere "all" is not a listing word, and a listing verb still needs every condition.
+    assert.equal(cover("How many sign-ins came from all of Budapest?", "signIns", { where: { "location.city": "Budapest" } }).covered, false);
+    assert.equal(cover("List all failed sign-ins", "signIns", {}).covered, false);
+  });
+
   it("reads the ranking from the wording, for the field the question ranks", () => {
     assert.deepEqual(cover("Which city saw the most failed sign-ins?", "signIns", { where: { "status.errorCode": { neq: 0 } }, groupBy: ["location.city"] }), { covered: true, rank: "most" });
     assert.deepEqual(cover("Which application had the most sign-ins?", "signIns", { groupBy: ["appDisplayName"] }), { covered: true, rank: "most" });

@@ -1106,7 +1106,8 @@ export async function runAgenticChat(
         // Code writes the answer and attaches its tables only when the turn ends with it.
         return { ok: true, answer: live.answer(), toolTrace, iterations: iteration, ...(responseModel ? { model: responseModel } : {}), documentationSources: [], followUps: [] };
       }
-      // The model answers: it reads the metadata, and no table of these rows is shown.
+      // The model answers: it reads the metadata, and no table of these rows is shown, which its note says.
+      observed = largeResultObservation(live.metadata, { table: false });
       // What the host knows this read got wrong is said first, as for a cached count: a read of "which users failed"
       // that is not grouped by user counts sign-ins, not users. A final answer on it is sent back once.
       const missing = coverage && !coverage.covered && coverage.note
@@ -1161,8 +1162,8 @@ export async function runAgenticChat(
           fieldNames: listed.fieldNames,
           queryDescription: `${action.tool} on ${listed.resource}${listed.conditions ? ` where ${listed.conditions}` : ", no filter"}`,
         };
-        observed = largeResultObservation(metadata);
         const tableShown = listed.attachTable();
+        observed = largeResultObservation(metadata, { table: tableShown });
         writeChatDebugEntry({ kind: "large-result", iteration, reason: earlier ? "judged large earlier in this answer" : size.large ? size.reason : undefined, rowCount: listed.total, rowTokens, rowTokenLimit, tableShown });
         if (!earlier && invalidQueries.size === 0 && [...required].every(id => attemptedServers.has(id))) {
           const label = GRAPH_CACHE_RESOURCES.find(entry => entry.resource === listed.resource)?.label ?? listed.resource;

@@ -100,10 +100,12 @@ export interface LargeResultMetadata {
 }
 
 /** The tool result the model sees for a large result. */
-export function largeResultObservation(metadata: LargeResultMetadata): Record<string, unknown> {
+export function largeResultObservation(metadata: LargeResultMetadata, options: { /** False when no table of these rows is attached: the note must not say one is. */ table?: boolean } = {}): Record<string, unknown> {
   return {
     ...metadata,
-    note: "The host shows these rows to the admin in a table; they are not in this prompt. State rowCount and the coverage, and do not name or describe rows.",
+    note: options.table === false
+      ? "These rows are not in this prompt, and no table of them is shown to the admin. State rowCount and the coverage, do not name or describe rows, and do not say a table or list is attached."
+      : "The host shows these rows to the admin in a table; they are not in this prompt. State rowCount and the coverage, and do not name or describe rows.",
     ...(metadata.distinctValues ? { distinctValuesNote: "rowCount counts rows, one per event, not the different values of a grouped field. distinctValues gives how many different values each grouped field has: a count of users, apps or addresses is that number, never rowCount." } : {}),
   };
 }

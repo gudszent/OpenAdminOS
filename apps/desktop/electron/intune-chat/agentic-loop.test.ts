@@ -1477,6 +1477,18 @@ it("only removes explicit attachment claims from cache list answers without tabl
   assert.equal(cacheTableAnswer(answer, 0, new Set(), true), valid);
   assert.equal(cacheTableAnswer(answer, 0, new Set(), false), answer);
   assert.equal(cacheTableAnswer(claims[0]!, 0, new Set(), true), claims[0]);
+  // e2e D2: a list answer with no table that says the list is in "the attached table".
+  const live = "There are 209 sign-ins in the last 30 days. The data covers interactive sign-ins collected live from November 6 to December 6, 2026.";
+  assert.equal(cacheTableAnswer(`${live} The full list of 209 sign-ins is available in the attached table.`, 0, new Set(), true), live);
+  assert.equal(cacheTableAnswer(`${live} See the attached list for details.`, 0, new Set(), true), live);
+  // Nor a table "below" that no read attached (review D2), unless the answer writes its own table.
+  assert.equal(cacheTableAnswer(`${live} They are shown in the table below.`, 0, new Set(), true), live);
+  assert.equal(cacheTableAnswer(`${live} See the table below for each sign-in.`, 0, new Set(), true), live);
+  assert.equal(cacheTableAnswer(`${live} The 209 sign-ins are listed in the table.`, 0, new Set(), true), live);
+  const own = `${live} They are shown in the table below.\n\n| App | Sign-ins |\n| --- | --- |\n| Teams | 209 |`;
+  assert.equal(cacheTableAnswer(own, 0, new Set(), true), own);
+  // With a table attached the sentence is true and stays.
+  assert.match(cacheTableAnswer(`${live} The full list is in the attached table.`, 1, new Set(), true), /attached table\./);
 });
 
 it("resolves incomplete expanded app assignments through beta continuation pages", async () => {

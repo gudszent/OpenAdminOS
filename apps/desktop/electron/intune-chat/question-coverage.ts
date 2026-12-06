@@ -194,6 +194,11 @@ export function questionCoverage(input: CoverageInput): Coverage {
   // Once a filter or grouping is tied to the question, the other words of its field path are its own too ("ownership type").
   const usePathWords = (field: string) => { for (const token of tokens) if (!token.used && pathWords(field, true, true).some(word => alike(token.text, word))) token.used = true; };
 
+  // "List all sign-ins", "Show me all ...": a listing verb at the start asks for the matching rows, which the call's
+  // count and table are. Only there: "all" elsewhere may qualify something else.
+  const listing = /^\s*(?:please\s+)?(?:list|show(?:\s+me)?|display|give\s+me)(?:\s+all(?:\s+of)?)?\b/i.exec(question);
+  if (listing) useSpan(0, listing[0].length);
+
   // What is counted: a noun for the call's resource has to be in the question.
   let named = false;
   let mentions = 0;

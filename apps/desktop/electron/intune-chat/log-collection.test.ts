@@ -457,6 +457,38 @@ describe("live sign-ins in the cache tools", () => {
     }, { questionDays: 14, live });
   });
 
+  it("'list all sign-ins in the last 30 days' is answered by code with the table; a model answer is told no table is shown (e2e D2)", async () => {
+    await withTools(async (ctx, _asks, tables) => {
+      let listReads = 0;
+      ctx.noteCacheList = () => { listReads += 1; };
+      const run = async (question: string, call: Record<string, unknown>, final: string) => {
+        const prompts: string[] = [];
+        const llm = {
+          available: true, defaultModel: "qwen3.5:4b",
+          async complete(options: { prompt: string }) { prompts.push(options.prompt); return { text: prompts.length === 1 ? JSON.stringify(call) : final, model: "qwen3.5:4b" }; },
+          async *stream() { yield { delta: "", accumulated: "", done: true, model: "qwen3.5:4b" }; },
+        };
+        const result = await runAgenticChat({
+          question, tenant: { id: "tenant-1", displayName: "Contoso", username: "admin@contoso.example", homeAccountId: "home-1", addedAt: iso(NOW) },
+          providerId: "ollama", providerIsLocal: true, model: "qwen3.5:4b", llm, tools: ctx, plannedResources: ["signIns"], agentSuggestions: [],
+          generatedAt: iso(Date.now()), maxTokens: 900,
+        });
+        return { answer: result.ok ? result.answer : "", prompts };
+      };
+      const listed = await run("List all sign-ins in the last 30 days", { tool: "query_cache", params: { resource: "signIns", where: { createdDateTime: { withinLastDays: 30 } } } }, "unused");
+      assert.equal(listed.prompts.length, 1, "code wrote the answer");
+      assert.match(listed.answer, /^300 interactive sign-ins from .+\n\n.+\n\nThe table lists them\./, listed.answer);
+      assert.equal(tables.at(-1)?.totalCount, 300);
+      assert.equal(listReads, 1, "a live list read is a list read for the attachment guard");
+      // A call that does not cover the question reaches the model, whose note says no table is shown.
+      const before = tables.length;
+      const uncovered = await run("List all sign-ins from Budapest in the last 30 days", { tool: "query_cache", params: { resource: "signIns", where: { createdDateTime: { withinLastDays: 30 } } } }, "There are 300 sign-ins.");
+      assert.equal(tables.length, before, "no table");
+      assert.match(uncovered.prompts[1]!, /no table of them is shown to the admin/);
+      assert.doesNotMatch(uncovered.prompts[1]!, /shows these rows to the admin in a table/);
+    }, { questionDays: 30 });
+  });
+
   it("a read of 'which users failed' not grouped by user tells the model it counts sign-ins, not users, and sends its answer back once (review D1)", async () => {
     await withTools(async (ctx) => {
       const call = { tool: "count_cached", params: { resource: "signIns", where: { "status.errorCode": { neq: 0 }, createdDateTime: { withinLastDays: 14 } } } };
