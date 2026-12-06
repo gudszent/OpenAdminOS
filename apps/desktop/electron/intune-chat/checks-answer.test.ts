@@ -5,11 +5,11 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import { providerCatalog, type AgentTemplate, type IntuneChatMessage, type ProviderId, type RunContext, type TenantRecord } from "@openadminos/agent-sdk";
-import type { CheckResult } from "@openadminos/checks";
+import { runChecks, type AggregateRow, type CheckResult } from "@openadminos/checks";
 import { parseAgentTemplate, runAgentTemplate } from "@openadminos/runtime";
 
 import { deviceFixture } from "@openadminos/checks/fixtures/devices";
-import { normalSignIns, sharedIpSignIns } from "@openadminos/checks/fixtures/signins";
+import { CAPPED_ASKED_WINDOW, LARGE_ROWS, bucketEdgeSignIns, cappedSignIns, largeSignIns, missingKeySignIns, normalSignIns, sharedIpSignIns } from "@openadminos/checks/fixtures/signins";
 import { AppStateStore } from "../state.js";
 import { answerWithChecks, CHECKS_TRIGGER_PHRASES, checksRequests, isChecksQuestion } from "./checks-answer.js";
 import { GRAPH_CACHE_RESOURCES } from "./planner.js";
@@ -96,7 +96,7 @@ async function withApp(
   }
 }
 
-function seedSignIns(rows = signInRows(), extra: { pageLimitReached?: boolean } = {}) {
+function seedSignIns(rows = signInRows(), extra: { pageLimitReached?: boolean; refreshedAt?: string } = {}) {
   return (cache: IntelligenceSqliteStore) => cache.replaceGraphResources({ tenantId: tenant.id, resource: "signIns", label: "Sign-in logs", scopeSet: scopesOf("signIns"), refreshedAt: REFRESHED_AT, rows, ...extra });
 }
 
@@ -199,6 +199,122 @@ describe("Checks parity: Chat and the run-checks step give the same findings on 
         "3 non-compliant devices on macOS 14.6 (threshold: 1)",
         "1 non-compliant device on Windows 10.0.22631 (threshold: 1)",
       ]);
+    });
+  });
+});
+
+/**
+ * B7: the same fixture through the package (runChecks), the runtime's
+ * run-checks step and Chat's cache answer (store projection in SQL). Chat and
+ * the package get the same coverage input, so their results are equal in
+ * full; the runtime reads one complete, uncapped read whose window is its
+ * rows' own times, so it is compared on states, findings, rows set apart and
+ * counts.
+ */
+describe("Checks parity (B7): package, run-checks step and Chat on the same fixtures", () => {
+  const signIns: [string, () => AggregateRow[]][] = [
+    ["normal", normalSignIns],
+    ["shared IP", sharedIpSignIns],
+    ["missing keys", missingKeySignIns],
+    ["no ipAddress field", () => normalSignIns().map(({ ipAddress: _ip, ...rest }) => rest)],
+    ["more than 10,000 rows", largeSignIns],
+    ["bucket edges and time zones", bucketEdgeSignIns],
+  ];
+  const access = { grantedScopes: tenant.grantedScopes, entraTier: "p1" as const };
+  const chatOn = (cache: IntelligenceSqliteStore) =>
+    answerWithChecks({ store: cache, tenantId: tenant.id, conversationId: "none", access, requests: [{ resource: "signIns", source: { kind: "cache" } }], timestampLocale: { locale: "en-GB", timeZone: "Asia/Kathmandu" } });
+  const packageOn = (rows: AggregateRow[], chat: readonly CheckResult[], capped = false) =>
+    runChecks(SIGN_IN_CHECKS, { rows, coverage: { organization: tenant.id, revision: chat[0]!.coverage.revision, window: chat[0]!.coverage.askedWindow!, capped }, access });
+  const counts = (results: readonly CheckResult[]) => results.map((result) => [result.coverage.rows, result.coverage.rowsRead]);
+
+  for (const [label, fixture] of signIns) {
+    it(`sign-ins: ${label}`, async () => {
+      const rows = fixture();
+      await withApp({ seed: seedSignIns(rows as Array<Record<string, unknown>>) }, async ({ cache }) => {
+        const chat = chatOn(cache);
+        const agent = await runtimeChecks({ path: "/auditLogs/signIns", scopes: ["AuditLog.Read.All"], services: ["entra"], tier: "p1", checks: SIGN_IN_CHECKS, rows });
+        assert.deepEqual(chat.results, packageOn(rows, chat.results));
+        assert.deepEqual(verdicts(chat.results), verdicts(agent));
+        assert.deepEqual(counts(chat.results), counts(agent));
+        assert.deepEqual(counts(agent), agent.map(() => [rows.length, rows.length]));
+      });
+    });
+  }
+
+  it("states and counts per fixture are the decided ones", () => {
+    const expected: Record<string, unknown> = {
+      normal: [["findings", 1, []], ["none", 0, []]],
+      "shared IP": [["none", 0, []], ["findings", 1, []]],
+      "missing keys": [["findings", 1, [{ field: "userPrincipalName", rows: 12 }]], ["none", 0, [{ field: "ipAddress", rows: 3 }, { field: "userPrincipalName", rows: 12 }]]],
+      "no ipAddress field": [["findings", 1, []], ["not-evaluated", 0, []]],
+      "more than 10,000 rows": [["findings", 1, [{ field: "userPrincipalName", rows: 5 }]], ["findings", 1, [{ field: "ipAddress", rows: 4 }, { field: "userPrincipalName", rows: 5 }]]],
+      "bucket edges and time zones": [["findings", 1, []], ["none", 0, []]],
+    };
+    for (const [label, fixture] of signIns) {
+      const results = runChecks(SIGN_IN_CHECKS, { rows: fixture(), coverage: { organization: tenant.id, revision: "r", capped: false }, access: {} });
+      assert.deepEqual(verdicts(results).map((entry) => [entry.state, entry.findings.length, entry.setApart]), expected[label], label);
+    }
+    assert.equal(largeSignIns().length, LARGE_ROWS);
+  });
+
+  it("shared-IP false positive: factual title and the error-code split, in every consumer, no attack wording", async () => {
+    const rows = sharedIpSignIns();
+    await withApp({ seed: seedSignIns(rows as Array<Record<string, unknown>>) }, async ({ cache }) => {
+      const chat = chatOn(cache);
+      const agent = await runtimeChecks({ path: "/auditLogs/signIns", scopes: ["AuditLog.Read.All"], services: ["entra"], tier: "p1", checks: SIGN_IN_CHECKS, rows });
+      const title = "Failed sign-ins for 9 users from one IP in 15 minutes (threshold: 8)";
+      for (const results of [chat.results, agent, packageOn(rows, chat.results)]) {
+        const perIp = results[1]!;
+        assert.equal(perIp.state, "findings");
+        if (perIp.state !== "findings") continue;
+        assert.deepEqual(perIp.findings.map((finding) => finding.title), [title]);
+        assert.deepEqual(perIp.findings[0]!.evidence.split, { field: "status.errorCode", values: [{ value: 50074, rows: 9 }, { value: 50076, rows: 4 }] });
+      }
+      assert.match(chat.content, new RegExp(`: 1 finding\\. ${title.replace(/[()]/g, "\\$&")}\\.`));
+      assert.match(JSON.stringify(chat.tables.find((table) => table.id === "checks-signins.failing-users-per-ip-15m")!.rows[0]), /9 users from one IP.*error code 50074 \(9\), 50076 \(4\)/);
+      assert.doesNotMatch(`${chat.content}\n${JSON.stringify(chat.tables)}`, /spray|attack|suspicious/i);
+    });
+  });
+
+  it("cap-truncated window: Chat equals the package on the capped read and says none for the covered window only", async () => {
+    const rows = cappedSignIns();
+    await withApp({ seed: seedSignIns(rows as Array<Record<string, unknown>>, { pageLimitReached: true, refreshedAt: CAPPED_ASKED_WINDOW.to }) }, async ({ cache }) => {
+      const chat = chatOn(cache);
+      assert.deepEqual(chat.results[0]!.coverage.askedWindow, CAPPED_ASKED_WINDOW);
+      assert.deepEqual(chat.results, packageOn(rows, chat.results, true));
+      for (const result of chat.results) {
+        assert.equal(result.state, "none");
+        assert.deepEqual(result.coverage.window, { from: "2026-11-24T01:30:00.000Z", to: CAPPED_ASKED_WINDOW.to });
+        assert.deepEqual([result.coverage.rows, result.coverage.rowsRead, result.coverage.capped], [9_990, 10_000, true]);
+        assert.match(result.state === "none" ? result.message : "", /^None in the covered window \(2026-11-24T01:30:00\.000Z to 2026-12-01T00:00:00\.000Z\)\. The read was capped at 10000 rows/);
+      }
+      assert.match(chat.content, /per user in 15 minutes \(threshold: 10\): none in the covered window\./);
+      assert.match(chat.content, /Covered window: 24 Nov 2026, 07:15 to 1 Dec 2026, 05:45, 9,990 sign-ins checked, interactive sign-ins only\. The read stopped at 10,000 rows, so the asked window \(24 Nov 2026, 05:45 to 1 Dec 2026, 05:45\) is covered only from 24 Nov 2026, 07:15; nothing before that was checked\./);
+      // A run-checks read is never capped (it pages fully or fails), so the runtime checks all 10,000 rows: same states, findings and rows set apart.
+      const agent = await runtimeChecks({ path: "/auditLogs/signIns", scopes: ["AuditLog.Read.All"], services: ["entra"], tier: "p1", checks: SIGN_IN_CHECKS, rows });
+      assert.deepEqual(verdicts(chat.results), verdicts(agent));
+      assert.deepEqual(agent.map((result) => [result.coverage.rows, result.coverage.capped]), [[10_000, false], [10_000, false]]);
+    });
+  });
+
+  it("bucket edges: UTC buckets in the results, shown in the device time zone in Chat", async () => {
+    await withApp({ seed: seedSignIns(bucketEdgeSignIns() as Array<Record<string, unknown>>) }, async ({ cache }) => {
+      const chat = chatOn(cache);
+      const finding = chat.results[0]!.state === "findings" ? chat.results[0]!.findings[0]! : undefined;
+      assert.deepEqual(finding?.bucket, { from: "2026-12-01T10:15:00.000Z", to: "2026-12-01T10:30:00.000Z" });
+      assert.equal(chat.tables.find((table) => table.id === "checks-signins.failures-per-user-15m")!.rows[0]![2], "1 Dec 2026, 16:00 to 1 Dec 2026, 16:15");
+    });
+  });
+
+  it("devices: same findings and rows set apart in all three", async () => {
+    await withApp({ seed: seedDevices }, async ({ cache }) => {
+      const chat = answerWithChecks({ store: cache, tenantId: tenant.id, conversationId: "none", access: {}, requests: [{ resource: "managedDevices", source: { kind: "cache" } }] });
+      const agent = await runtimeChecks({ path: "/deviceManagement/managedDevices", scopes: ["DeviceManagementManagedDevices.Read.All"], services: ["intune"], tier: "free", checks: ["devices.noncompliant-by-os-version"], rows: deviceFixture() });
+      const direct = runChecks(["devices.noncompliant-by-os-version"], { rows: deviceFixture(), coverage: { organization: tenant.id, revision: chat.results[0]!.coverage.revision, capped: false }, access: {} });
+      assert.deepEqual(chat.results, direct);
+      assert.deepEqual(verdicts(chat.results), verdicts(agent));
+      assert.deepEqual(counts(chat.results), counts(agent));
+      assert.deepEqual(verdicts(direct)[0]!.setApart, [{ field: "osVersion", rows: 2 }]);
     });
   });
 });

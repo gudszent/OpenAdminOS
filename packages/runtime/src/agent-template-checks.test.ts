@@ -3,7 +3,9 @@ import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 
 import type { AgentTemplate, RunContext } from "@openadminos/agent-sdk";
-import { BUILT_IN_CHECKS, runChecks } from "@openadminos/checks";
+import { BUILT_IN_CHECKS, runChecks, type AggregateRow } from "@openadminos/checks";
+import { deviceFixture } from "@openadminos/checks/fixtures/devices";
+import { bucketEdgeSignIns, cappedSignIns, largeSignIns, missingKeySignIns, normalSignIns, sharedIpSignIns } from "@openadminos/checks/fixtures/signins";
 
 import { ManifestValidationError, parseAgentTemplate, runAgentTemplate, type RunChecksOutput } from "./agent-template.js";
 
@@ -140,6 +142,42 @@ describe("run-checks transform", () => {
     const schema = JSON.parse(readFileSync(new URL("../../../schemas/agent-template.schema.json", import.meta.url), "utf8"));
     const ids = schema.$defs.transformSkill.allOf[1].properties.settings.properties.checks.items.enum;
     assert.deepEqual(ids, BUILT_IN_CHECKS.map((check) => check.id));
+  });
+});
+
+describe("run-checks parity with @openadminos/checks on the B7 fixtures", () => {
+  const signIns: [string, () => AggregateRow[]][] = [
+    ["normal", normalSignIns],
+    ["shared IP", sharedIpSignIns],
+    ["missing keys", missingKeySignIns],
+    ["no ipAddress field", () => normalSignIns().map(({ ipAddress: _ip, ...rest }) => rest)],
+    // A run-checks read is never capped (it pages fully or fails), so these rows are one complete read.
+    ["10,000 rows of a longer period", cappedSignIns],
+    ["more than 10,000 rows", largeSignIns],
+    ["bucket edges and time zones", bucketEdgeSignIns],
+  ];
+  const checks = ["signins.failures-per-user-15m", "signins.failing-users-per-ip-15m"];
+  for (const [label, fixture] of signIns) {
+    it(`sign-ins: ${label}`, async () => {
+      const rows = fixture();
+      const { output } = await run(parseAgentTemplate(manifest({})), rows);
+      const direct = runChecks(checks, { rows, coverage: { organization: "tenant-a", revision: output.results[0]!.coverage.revision, capped: false }, access: {} });
+      assert.deepEqual(output.results, direct);
+      assert.deepEqual(output.titles.map((entry) => entry.state), direct.map((result) => result.state));
+    });
+  }
+
+  it("devices", async () => {
+    const template = JSON.parse(manifest({ services: ["intune"], checks: ["devices.noncompliant-by-os-version"], tier: "free" }));
+    template.skills[0].settings = {
+      method: "GET", path: "/deviceManagement/managedDevices", scopes: ["DeviceManagementManagedDevices.Read.All"],
+      select: ["id", "deviceName", "complianceState", "operatingSystem", "osVersion"],
+    };
+    const rows = deviceFixture();
+    const { output } = await run(parseAgentTemplate(JSON.stringify(template)), rows);
+    const direct = runChecks(["devices.noncompliant-by-os-version"], { rows, coverage: { organization: "tenant-a", revision: output.results[0]!.coverage.revision, capped: false }, access: {} });
+    assert.deepEqual(output.results, direct);
+    assert.equal(direct[0]!.state, "findings");
   });
 });
 

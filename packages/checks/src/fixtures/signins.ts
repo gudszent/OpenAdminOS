@@ -111,3 +111,76 @@ export function cappedSignIns(): AggregateRow[] {
   }
   return rows as unknown as AggregateRow[];
 }
+
+/** A failed sign-in without one of its key fields at all (absent, not null), as Graph omits a property. */
+function withoutField(row: SignInFixtureRow, field: "userPrincipalName" | "ipAddress"): SignInFixtureRow {
+  const { [field]: _omitted, ...rest } = row;
+  return rest as SignInFixtureRow;
+}
+
+/** Rows in the more-than-10,000 fixture. */
+export const LARGE_ROWS = 12_000;
+/** The newest background row of the large fixture; every row lies within 7 days before it. */
+export const LARGE_END = "2026-12-01T23:00:00.000Z";
+
+/**
+ * More than 10,000 rows (12,000), uncapped. Background: one row every 30
+ * seconds back from LARGE_END, every other one failed, from rotating users
+ * (50) and IPs (200), so no group meets either threshold. Planted, exact:
+ * - failures per user: lee, 12 in the 06:00 bucket (8 x 50126, 4 x 50053).
+ * - failing users per IP: 8 users fail 50074 from 198.51.100.20 in the 07:00 bucket.
+ * - 5 failures with no userPrincipalName field and 4 with no ipAddress field,
+ *   set apart.
+ */
+export function largeSignIns(): AggregateRow[] {
+  const planted: SignInFixtureRow[] = [];
+  for (let index = 0; index < 12; index += 1) {
+    planted.push(signInRow(`lee-${String(index).padStart(2, "0")}`, "lee@contoso.com", at("2026-12-01T06:00:00Z", index * 20), index % 3 === 0 ? 50053 : 50126, "203.0.113.250"));
+  }
+  for (let user = 0; user < 8; user += 1) {
+    planted.push(signInRow(`office-${user}`, `office${user}@contoso.com`, at("2026-12-01T07:00:00Z", user * 60), 50074, "198.51.100.20"));
+  }
+  for (let index = 0; index < 5; index += 1) {
+    planted.push(withoutField(signInRow(`anon-${index}`, null, at("2026-12-01T08:00:00Z", index * 10), 50126, "203.0.113.251"), "userPrincipalName"));
+  }
+  for (let index = 0; index < 4; index += 1) {
+    planted.push(withoutField(signInRow(`mia-${index}`, "mia@contoso.com", at("2026-12-01T09:00:00Z", index * 10), 50126), "ipAddress"));
+  }
+  const end = Date.parse(LARGE_END);
+  const rows: SignInFixtureRow[] = [];
+  for (let index = 0; index < LARGE_ROWS - planted.length; index += 1) {
+    rows.push(
+      signInRow(
+        `bg-${String(index).padStart(5, "0")}`,
+        `bg${index % 50}@contoso.com`,
+        new Date(end - index * 30_000).toISOString(),
+        index % 2 === 0 ? 50126 : 0,
+        `203.0.113.${index % 200}`,
+      ),
+    );
+  }
+  return [...rows, ...planted] as unknown as AggregateRow[];
+}
+
+/**
+ * Bucket edges and time zones. Buckets are UTC 15-minute intervals, start
+ * inclusive and end exclusive, whatever offset a timestamp is written in.
+ * - edge: 5 failures at 10:14:59.999Z (written +01:00) and 5 at 10:15:00.000Z,
+ *   10 in all but in two buckets, so no finding.
+ * - zone: 10 failures from 10:15:00Z to 10:29:59.999Z written +05:45 (16:00
+ *   to 16:14 in Kathmandu), and one at 10:30:00Z that belongs to the next
+ *   bucket. One finding: 10 in 10:15 to 10:30 UTC.
+ */
+export function bucketEdgeSignIns(): AggregateRow[] {
+  const rows: SignInFixtureRow[] = [];
+  for (let index = 0; index < 5; index += 1) {
+    rows.push(signInRow(`edge-a${index}`, "edge@contoso.com", "2026-12-01T11:14:59.999+01:00", 50126, "203.0.113.80"));
+    rows.push(signInRow(`edge-b${index}`, "edge@contoso.com", "2026-12-01T10:15:00.000Z", 50126, "203.0.113.80"));
+  }
+  for (let index = 0; index < 9; index += 1) {
+    rows.push(signInRow(`zone-${index}`, "zone@contoso.com", `2026-12-01T16:${String(index).padStart(2, "0")}:00+05:45`, 50126, "203.0.113.81"));
+  }
+  rows.push(signInRow("zone-9", "zone@contoso.com", "2026-12-01T16:14:59.999+05:45", 50126, "203.0.113.81"));
+  rows.push(signInRow("zone-next", "zone@contoso.com", "2026-12-01T16:15:00+05:45", 50126, "203.0.113.81"));
+  return rows as unknown as AggregateRow[];
+}

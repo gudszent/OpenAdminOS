@@ -12,9 +12,12 @@ import { deviceFixture } from "./fixtures/devices.js";
 import {
   CAP_ROWS,
   CAPPED_ASKED_WINDOW,
+  LARGE_ROWS,
   NORMAL_WINDOW,
   SHARED_IP,
+  bucketEdgeSignIns,
   cappedSignIns,
+  largeSignIns,
   missingKeySignIns,
   normalSignIns,
   sharedIpSignIns,
@@ -174,6 +177,42 @@ describe("missing keys", () => {
       { field: "ipAddress", rows: 3 },
       { field: "userPrincipalName", rows: 12 },
     ]);
+  });
+});
+
+describe("more than 10,000 rows", () => {
+  it("finds exactly the planted groups in 12,000 rows and sets absent key fields apart", () => {
+    const rows = largeSignIns();
+    assert.equal(rows.length, LARGE_ROWS);
+    const [perUser, perIp] = runChecks([SIGNINS_FAILURES_PER_USER_15M, SIGNINS_FAILING_USERS_PER_IP_15M], input(rows, { window: undefined }));
+    assert.deepEqual(findings(perUser!).map((finding) => [finding.title, finding.key, finding.bucket?.from, finding.evidence.split?.values]), [
+      ["12 failed sign-ins for one user in 15 minutes (threshold: 10)", { userPrincipalName: "lee@contoso.com" }, "2026-12-01T06:00:00.000Z", [{ value: 50126, rows: 8 }, { value: 50053, rows: 4 }]],
+    ]);
+    assert.deepEqual(perUser!.state === "findings" ? perUser!.setApart : [], [{ field: "userPrincipalName", rows: 5 }]);
+    assert.deepEqual(findings(perIp!).map((finding) => [finding.title, finding.key, finding.bucket?.from, finding.measures]), [
+      ["Failed sign-ins for 8 users from one IP in 15 minutes (threshold: 8)", { ipAddress: "198.51.100.20" }, "2026-12-01T07:00:00.000Z", { failingUsers: 8, failedSignIns: 8 }],
+    ]);
+    assert.deepEqual(perIp!.state === "findings" ? perIp!.setApart : [], [
+      { field: "ipAddress", rows: 4 },
+      { field: "userPrincipalName", rows: 5 },
+    ]);
+    for (const result of [perUser!, perIp!]) {
+      assert.equal(result.coverage.rows, LARGE_ROWS);
+      assert.equal(result.coverage.rowsRead, LARGE_ROWS);
+      assert.equal(result.coverage.capped, false);
+    }
+  });
+});
+
+describe("bucket edges and time zones", () => {
+  it("buckets in UTC, start inclusive and end exclusive, whatever offset a timestamp is written in", () => {
+    const result = runCheck(SIGNINS_FAILURES_PER_USER_15M, input(bucketEdgeSignIns()));
+    const [finding, ...rest] = findings(result);
+    assert.equal(rest.length, 0, "edge's 10 failures straddle 10:15 and are not one group");
+    assert.deepEqual(finding?.key, { userPrincipalName: "zone@contoso.com" });
+    assert.deepEqual(finding?.bucket, { from: "2026-12-01T10:15:00.000Z", to: "2026-12-01T10:30:00.000Z" });
+    assert.equal(finding?.measure.value, 10);
+    assert.ok(!finding?.evidence.ids.includes("zone-next"));
   });
 });
 
