@@ -1,5 +1,5 @@
 import { resolveIntuneAccess } from "./rbac-access.js";
-import { CHAT_TABLE_ROW_CAP, COUNT_CACHED_LIST_CAP, chatCacheTable, cacheListLimitNotice, chatTableNote, describeCacheFilters, compactValue, listedCacheRow } from "./cache-table.js";
+import { CHAT_TABLE_ROW_CAP, COUNT_CACHED_LIST_CAP, cacheTableCaption, chatCacheTable, cacheListLimitNotice, chatTableNote, describeCacheFilters, compactValue, listedCacheRow } from "./cache-table.js";
 import { isSophosReadTool, SOPHOS_READ_TOOLS, type SophosReadTool } from "../sophos/reads.js";
 import { formatCacheRefreshTime, type ChatDateTimeLocale } from "../../src/shared/chat-date-time.js";
 import type { WebSearch, WebSearchResult } from "./web-search.js";
@@ -45,7 +45,7 @@ import {
   type IntelligenceSqliteStore,
 } from "./sqlite-store.js";
 import { CONTEXT_ID_LIMIT, type ChatListing, type ChatResultLive } from "./structured-question.js";
-import { distinctValueCounts, liveCountAnswer, liveCoverageText, liveDay, type LiveReadGap } from "./count-answer.js";
+import { conditionPhrase, distinctValueCounts, fieldWords, liveCountAnswer, liveCoverageText, liveDay, type LiveReadGap } from "./count-answer.js";
 import { LONGEST_SIGN_IN_RETENTION_DAYS, type LiveSignInCollection } from "./log-collection.js";
 import type { LargeResultMetadata } from "./result-size.js";
 
@@ -1844,7 +1844,7 @@ function countCached(ctx: IntuneChatToolContext, params: unknown): unknown {
   let attached = false;
   if (needsTable && counted.total <= CHAT_TABLE_ROW_CAP && attachTable) {
     const rows = ctx.store.countGraphCache({ tenantId: ctx.tenantId, resource, filters, listLimit: counted.total }).rows ?? [];
-    const table = chatCacheTable(resource, describeCacheFilters(filters), snapshot.refreshedAt, rows, Boolean(snapshot.pageLimitReached || (snapshot.tenantTotal !== undefined && snapshot.rows < snapshot.tenantTotal)));
+    const table = chatCacheTable(resource, cacheTableCaption(filters), snapshot.refreshedAt, rows, Boolean(snapshot.pageLimitReached || (snapshot.tenantTotal !== undefined && snapshot.rows < snapshot.tenantTotal)));
     attached = Boolean(table && attachTable(table) !== false);
   }
   const note = needsTable ? chatTableNote(counted.total, attached, Boolean(attachTable)) : undefined;
@@ -2023,13 +2023,13 @@ export function liveSignInResult(ctx: IntuneChatToolContext, tool: string, param
   const collection = read.live;
   let filters: GraphCacheQueryPredicate[] | undefined;
   try { filters = listItemFilters(ctx, "signIns", filtersParam(params)); } catch { return undefined; }
-  // The time window is said as the span ("from 6 Nov to 6 Dec"), not as raw timestamps.
+  // The time window is said as the span ("from 6 Nov to 6 Dec"), not as raw timestamps; the filters in plain words.
   const worded = filters?.filter((filter) => filter.field !== "createdDateTime") ?? [];
-  const conditions = worded.length ? describeCacheFilters(worded) : "";
+  const conditions = conditionPhrase(worded);
   const metadata: LargeResultMetadata = { rowCount: read.totalCount, complete: read.exact, coverage: read.coverage, fieldNames: read.fieldNames, queryDescription: read.queryDescription, ...(read.distinctValues ? { distinctValues: read.distinctValues } : {}) };
   const source = { tenantId: ctx.tenantId, conversationId: collection.conversationId, messageId: collection.messageId, filters: collection.countFilters };
   const span = collection.span;
-  const caption = `Interactive sign-ins${conditions ? ` where ${conditions}` : ""}${span ? `, ${liveDay(span.start)} to ${liveDay(span.end)}` : ""}`;
+  const caption = `Interactive sign-ins${conditions ? ` that ${conditions}` : ""}${span ? `, ${liveDay(span.start)} to ${liveDay(span.end)}` : ""}`;
   const table = (built: ChatDataTable | undefined): boolean => Boolean(built && ctx.attachTable?.({ ...built, partial: !read.exact, liveCoverage: read.coverage }) !== false);
   return {
     metadata,
@@ -2053,9 +2053,9 @@ export function liveSignInResult(ctx: IntuneChatToolContext, tool: string, param
         const counted = ctx.store.countChatAnswerRows({ ...source, groupBy: collection.groupBy });
         const shown = collection.groupBy.filter((field) => {
           const buckets = Object.entries(counted?.groups[field] ?? {}).sort((a, b) => b[1] - a[1]);
-          return table({ resource: "signIns", filters: `${caption}, by ${field}`, refreshedAt: collection.collectedAt, totalCount: buckets.length, columns: [field, "Sign-ins"], rows: buckets.map(([value, rows]) => [value, String(rows)]) });
+          return table({ resource: "signIns", filters: `${caption}, by ${fieldWords(field)}`, refreshedAt: collection.collectedAt, totalCount: buckets.length, columns: [field, "Sign-ins"], rows: buckets.map(([value, rows]) => [value, String(rows)]) });
         });
-        if (shown.length) tableLine = [tableLine, `The breakdown by ${shown.join(" and by ")} is in the table${shown.length > 1 ? "s" : ""}.`].filter(Boolean).join(" ");
+        if (shown.length) tableLine = [tableLine, `The breakdown by ${shown.map(fieldWords).join(" and by ")} is in the table${shown.length > 1 ? "s" : ""}.`].filter(Boolean).join(" ");
       }
       // The rows were never shown to the model. A listed table pins its rows in the answer's temporary store, so a
       // later "these" means them; without one, a later "these" re-reads.
@@ -2066,7 +2066,7 @@ export function liveSignInResult(ctx: IntuneChatToolContext, tool: string, param
         const coverage = `The earlier list of ${total.toLocaleString("en-US")} ${total === 1 ? "sign-in" : "sign-ins"}, collected live for that answer. ${read.coverage}`;
         ctx.noteListing({ resource: "signIns", filters: collection.countFilters, order: { kind: "count" }, live: { ...answerRows, collectedAt: collection.collectedAt, coverage, exact: read.exact }, ids, total, revision: {} });
       }
-      return liveCountAnswer({ collection, conditions, total, span, exact: read.exact, cutoff: collection.cutoff, ...(collection.missing ? { missing: collection.missing } : {}), ...(tableLine ? { tableLine } : {}), ...(read.distinctValues ? { distinct: read.distinctValues } : {}) });
+      return liveCountAnswer({ collection, filters: worded, total, span, exact: read.exact, cutoff: collection.cutoff, ...(collection.missing ? { missing: collection.missing } : {}), ...(tableLine ? { tableLine } : {}), ...(read.distinctValues ? { distinct: read.distinctValues } : {}) });
     },
   };
 }
@@ -2156,6 +2156,8 @@ export interface CacheListResult {
   fieldNames: string[];
   /** The filters in words, "" for none. */
   conditions: string;
+  /** The read's filters, for copy that words them (conditionPhrase). */
+  filters: GraphCacheQueryPredicate[];
   /**
    * The call's conditions as one where map, whichever form it used (where, the filters array or both); undefined
    * when the two forms disagree on a field or the call uses a form this does not read.
@@ -2211,6 +2213,7 @@ export function cacheListResult(ctx: IntuneChatToolContext, tool: string, params
     resource, rows, total, complete, fieldNames,
     ...(coverage ? { coverage } : {}),
     conditions: filters?.length ? describeCacheFilters(filters) : "",
+    filters: filters ?? [],
     ...(where ? { where } : {}),
     key: resource,
     plainList: call.groupBy === undefined,
@@ -2220,7 +2223,7 @@ export function cacheListResult(ctx: IntuneChatToolContext, tool: string, params
       let attached = false;
       if (total <= CHAT_TABLE_ROW_CAP && ctx.attachTable) {
         const all = ctx.store.countGraphCache({ tenantId: ctx.tenantId, resource, ...(filters ? { filters } : {}), ...(sort ? { sort } : {}), listLimit: total }).rows ?? [];
-        const table = chatCacheTable(resource, describeCacheFilters(filters), refreshedAt, all, !complete);
+        const table = chatCacheTable(resource, cacheTableCaption(filters), refreshedAt, all, !complete);
         attached = Boolean(table && ctx.attachTable(table) !== false);
       }
       // Withheld from the model and with no table, the page this read returned was never shown: nothing to pin.

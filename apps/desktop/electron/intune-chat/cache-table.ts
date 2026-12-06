@@ -1,5 +1,6 @@
 import type { ChatDataTable, GraphCacheResourceKind, RunGraphApi } from "@openadminos/agent-sdk";
 import { fetchGraphCachePages } from "../state-helpers.js";
+import { conditionPhrase } from "./count-answer.js";
 import type { GraphCacheQueryPredicate } from "./sqlite-store.js";
 
 const LIST_FIELDS: Partial<Record<GraphCacheResourceKind, readonly string[]>> = {
@@ -87,6 +88,17 @@ export function describeCacheFilters(filters: readonly GraphCacheQueryPredicate[
     if (op === "eq" && field === "availableInCompanyPortal" && value === true) return "Available in Company Portal";
     return `${field} ${op} ${JSON.stringify(value)}`;
   }).sort().join(", ") || "All cached rows";
+}
+
+/**
+ * A cached table's caption: what its rows are, in plain words ("Rows that failed", "Windows apps"), never a field
+ * path, an operator or an ISO date. The model-facing text keeps describeCacheFilters.
+ */
+export function cacheTableCaption(filters: readonly GraphCacheQueryPredicate[] = []): string {
+  if (!filters.length) return "All cached rows";
+  // The app filters already read as words.
+  if (filters.every(({ field, op, value }) => op === "eq" && (field === "appPlatform" || (field === "availableInCompanyPortal" && value === true)))) return describeCacheFilters(filters);
+  return `Rows that ${conditionPhrase(filters)}`;
 }
 
 export function addCacheTable(tables: ChatDataTable[], table: ChatDataTable): boolean {

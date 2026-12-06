@@ -1168,7 +1168,7 @@ export async function runAgenticChat(
         if (!earlier && invalidQueries.size === 0 && [...required].every(id => attemptedServers.has(id))) {
           const label = GRAPH_CACHE_RESOURCES.find(entry => entry.resource === listed.resource)?.label ?? listed.resource;
           // Rows the comparison left out for want of a value are said, without names: these rows stay with the table.
-          const answer = largeResultAnswer({ label: livePin ? `${label} of the earlier list` : label, conditions: listed.conditions, metadata, more: missingValueLines(execution.result, { names: false }), collected: livePin });
+          const answer = largeResultAnswer({ label: livePin ? `${label} of the earlier list` : label, filters: listed.filters, metadata, more: missingValueLines(execution.result, { names: false }), collected: livePin });
           return { ok: true, answer, toolTrace, iterations: iteration, ...(responseModel ? { model: responseModel } : {}), documentationSources: [], followUps: [] };
         }
       }

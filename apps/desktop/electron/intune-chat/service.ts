@@ -5271,7 +5271,7 @@ async function packResultSize(input: {
           // Rows the comparison left out for want of a value are said, as countAnswer says them; the names of a large
           // answer's pinned rows are not written.
           const more = missingValueLines(execution.result, { names: !pin });
-          return { ...result, code: { answer: largeResultAnswer({ label: pin ? `${label} of the earlier list` : label, conditions: listed.conditions, metadata, more, collected: Boolean(pin?.context.live) }), trace: execution.trace, resource, empty: true } };
+          return { ...result, code: { answer: largeResultAnswer({ label: pin ? `${label} of the earlier list` : label, filters: listed.filters, metadata, more, collected: Boolean(pin?.context.live) }), trace: execution.trace, resource, empty: true } };
         }
         // A corrected result needs the model's reading, as in the loop.
         if (listed?.plainList && listed.total > 0 && !listed.corrections) {
@@ -5293,7 +5293,7 @@ async function packResultSize(input: {
               queryDescription: `count_cached on ${resource}${listed.conditions ? ` where ${listed.conditions}` : ", no filter"}`,
             };
             // Rows the comparison left out for want of a value are said, without names: these rows stay with the table.
-            return { ...result, code: { answer: largeResultAnswer({ label: pin ? `${label} of the earlier list` : label, conditions: listed.conditions, metadata, more: missingValueLines(execution.result, { names: false }), collected: Boolean(pin?.context.live) }), trace: execution.trace, resource } };
+            return { ...result, code: { answer: largeResultAnswer({ label: pin ? `${label} of the earlier list` : label, filters: listed.filters, metadata, more: missingValueLines(execution.result, { names: false }), collected: Boolean(pin?.context.live) }), trace: execution.trace, resource } };
           }
           selected = listed.rows;
           result.rows[resource] = selected;

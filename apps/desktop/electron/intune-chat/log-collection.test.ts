@@ -118,7 +118,7 @@ describe("live sign-in collection", () => {
       assert.equal(store.getLocalDataSummary().graphRowCount, 0, "the cache tables are untouched");
       const failed = store.countChatAnswerRows({ tenantId: "tenant-1", conversationId: "chat_1", messageId: "msg_1", filters: [{ field: "status.errorCode", op: "neq", value: 0 }] })!.total;
       assert.equal(failed, 3_000);
-      assert.equal(liveCountAnswer({ collection, conditions: "status.errorCode neq 0", total: failed, span: collection.record.coveredInterval, exact: true }).split("\n\n").slice(0, 2).join("\n\n"), "3,000 interactive sign-ins match status.errorCode neq 0 from 6 Nov to 6 Dec 12:00 UTC.\n\nInteractive sign-ins collected live from 6 Nov to 6 Dec. Graph returned no entries older than 26 Nov.");
+      assert.equal(liveCountAnswer({ collection, filters: [{ field: "status.errorCode", op: "neq", value: 0 }], total: failed, span: collection.record.coveredInterval, exact: true }).split("\n\n").slice(0, 2).join("\n\n"), "3,000 interactive sign-ins from 6 Nov to 6 Dec 12:00 UTC failed.\n\nInteractive sign-ins collected live from 6 Nov to 6 Dec. Graph returned no entries older than 26 Nov.");
     });
   });
 
@@ -132,7 +132,7 @@ describe("live sign-in collection", () => {
       assert.equal(collection.record.coveredInterval?.end, thirtyDays.end);
       assert.equal(collection.record.coveredInterval?.start, iso(NOW - 5 * DAY));
       assert.ok(Date.parse(collection.oldestEntry!) >= NOW - 5 * DAY);
-      const answer = liveCountAnswer({ collection, conditions: "", total: 2_500, span: collection.record.coveredInterval, exact: false });
+      const answer = liveCountAnswer({ collection, total: 2_500, span: collection.record.coveredInterval, exact: false });
       assert.match(answer, /^At least 2,500 interactive sign-ins from 1 Dec to 6 Dec 12:00 UTC\.\n\nInteractive sign-ins collected live from 1 Dec to 6 Dec\. Collection stopped at the 100,000-entry budget; earlier entries were not collected\./);
     });
   });
@@ -179,7 +179,7 @@ describe("live sign-in collection", () => {
       const collection = await stop.during(() => collect({ graph, asked: thirtyDays, knownRetentionDays: 30, now: () => NOW, signal: stop.turnSignal, stop: stop.stopSignal }));
       assert.equal(collection.record.stopReason, "stopped");
       assert.equal(stop.turnSignal.aborted, false, "the turn goes on to show the partial answer");
-      const answer = liveCountAnswer({ collection, conditions: "", total: collection.rowCount, span: collection.record.coveredInterval, exact: false });
+      const answer = liveCountAnswer({ collection, total: collection.rowCount, span: collection.record.coveredInterval, exact: false });
       assert.match(answer, /^At least [\d,]+ interactive sign-ins from \d+ \w+ to 6 Dec 12:00 UTC\.\n\nInteractive sign-ins collected live from .+\. Collection was stopped; earlier entries were not collected\./);
       assert.doesNotMatch(answer, /abort|error/i);
       // Outside a collection, Stop ends the turn as before.
@@ -196,7 +196,7 @@ describe("live sign-in collection", () => {
       const graph = fakeGraph([], { before: () => { throw new GraphAccessDeniedError({ path: "/auditLogs/signIns", method: "GET", errorCode: "Authentication_RequestFromNonPremiumTenantOrB2CTenant", graphMessage: "RAW-GRAPH-TEXT" }); } });
       const collection = await collect({ graph, asked: thirtyDays, knownRetentionDays: null, now: () => NOW });
       assert.equal(collection.record.stopReason, "licence");
-      const answer = liveCountAnswer({ collection, conditions: "", total: 0, span: null, exact: false });
+      const answer = liveCountAnswer({ collection, total: 0, span: null, exact: false });
       assert.match(answer, /^The sign-ins for this question could not be collected\. This organization's licence does not include sign-in logs through Microsoft Graph; they need Microsoft Entra ID P1 or P2\. Ask your licensing administrator/);
       assert.doesNotMatch(answer, /RAW-GRAPH-TEXT/);
     });
@@ -228,7 +228,7 @@ describe("live sign-in collection", () => {
       });
       assert.equal(collection.record.stopReason, "error");
       assert.equal(collection.stopDetail, "The collected sign-ins could not be saved on this device. Check the free disk space, then ask again.");
-      assert.match(liveCountAnswer({ collection, conditions: "", total: 0, span: null, exact: false }), /could not be saved on this device/);
+      assert.match(liveCountAnswer({ collection, total: 0, span: null, exact: false }), /could not be saved on this device/);
     });
   });
 
@@ -252,10 +252,10 @@ describe("live sign-in collection", () => {
       assert.equal(collection.reachedRetentionLimit, true);
       assert.match(liveCoverageText(collection, { exact: true }), /^Interactive sign-ins collected live from 6 Nov to 6 Dec\. This organization's Microsoft Entra ID P1 or P2 licence keeps sign-in logs for 30 days; covered 30 of the 45 days asked\./);
       // Nothing older exists, so the count is not "at least".
-      assert.match(liveCountAnswer({ collection, conditions: "", total: 700, span: collection.record.coveredInterval, exact: true }), /^700 interactive sign-ins from 6 Nov to 6 Dec 12:00 UTC\./);
+      assert.match(liveCountAnswer({ collection, total: 700, span: collection.record.coveredInterval, exact: true }), /^700 interactive sign-ins from 6 Nov to 6 Dec 12:00 UTC\./);
       // A grouped read whose rows name no user says so, never "0 users"; another field is worded, not its path (review D1).
-      assert.match(liveCountAnswer({ collection, conditions: "", total: 700, span: collection.record.coveredInterval, exact: true, distinct: { userPrincipalName: 0 } }), /\n\nNo user is recorded for them\.\n\n/);
-      assert.match(liveCountAnswer({ collection, conditions: "", total: 700, span: collection.record.coveredInterval, exact: true, distinct: { clientAppUsed: 3 } }), /\n\nThey have 3 different client app values\.\n\n/);
+      assert.match(liveCountAnswer({ collection, total: 700, span: collection.record.coveredInterval, exact: true, distinct: { userPrincipalName: 0 } }), /\n\nNo user is recorded for them\.\n\n/);
+      assert.match(liveCountAnswer({ collection, total: 700, span: collection.record.coveredInterval, exact: true, distinct: { clientAppUsed: 3 } }), /\n\nThey have 3 different client app values\.\n\n/);
       store.resetChatAnswerRows({ tenantId: "tenant-1", conversationId: "chat_1", messageId: "msg_1" });
     });
     await withStore(async (_store, collect) => {
@@ -299,7 +299,7 @@ describe("live sign-in collection, review round 2", () => {
   it("an answer with nothing of the read collected says why (Stop, time limit)", () => {
     for (const [stopReason, reason] of [["stopped", /Collection was stopped/], ["time-budget", /5-minute limit/]] as const) {
       const collection = { record: { askedInterval: thirtyDays, coveredInterval: null, knownRetentionDays: 30, stopReason }, rowCount: 0 };
-      const answer = liveCountAnswer({ collection, conditions: "", total: 0, span: null, exact: false });
+      const answer = liveCountAnswer({ collection, total: 0, span: null, exact: false });
       assert.match(answer, /^The sign-ins for this question were not collected\. No interactive sign-ins were collected\./);
       assert.match(answer, reason);
     }
@@ -407,19 +407,20 @@ describe("live sign-ins in the cache tools", () => {
       const live = liveSignInResult(ctx, "count_cached", params, execution.result)!;
       assert.equal(live.metadata.rowCount, 60);
       const answer = live.answer();
-      assert.match(answer, /^60 interactive sign-ins match status\.errorCode neq 0 from \d+ \w+ up to \d+ \w+ \d\d:\d\d UTC\.\n\nInteractive sign-ins collected live from \d+ \w+ to \d+ \w+\.\n\nThe table lists them\.\n\nThese rows were not sent to the model\./);
+      assert.match(answer, /^60 interactive sign-ins from \d+ \w+ up to \d+ \w+ \d\d:\d\d UTC failed\.\n\nInteractive sign-ins collected live from \d+ \w+ to \d+ \w+\.\n\nThe table lists them\.\n\nThese rows were not sent to the model\./);
       assert.doesNotMatch(answer, /user\d+@contoso/);
       assert.equal(tables.length, 1);
       assert.equal(tables[0]!.totalCount, 60);
       assert.match(tables[0]!.liveCoverage!, /^Interactive sign-ins collected live/);
-      assert.match(tables[0]!.filters, /^Interactive sign-ins where/);
+      // The caption words the filter plainly, with no field path, operator or ISO date (e2e D4).
+      assert.match(tables[0]!.filters, /^Interactive sign-ins that failed, \d+ \w+ to \d+ \w+$/);
 
       // A grouped count puts the breakdown in a table, not in the answer text; it reuses the answer's collection.
       const grouped = { resource: "signIns", where: { createdDateTime: { withinLastDays: 30 } }, groupBy: ["userPrincipalName"] };
       const second = await executeIntuneChatTool(ctx, "count_cached", grouped);
       assert.equal(asks.length, 1);
       const groupedAnswer = liveSignInResult(ctx, "count_cached", grouped, second.result)!.answer();
-      assert.match(groupedAnswer, /The breakdown by userPrincipalName is in the table\./);
+      assert.match(groupedAnswer, /The breakdown by user principal name is in the table\./);
       assert.doesNotMatch(groupedAnswer, /@contoso/);
       assert.deepEqual(tables[1]!.columns, ["userPrincipalName", "Sign-ins"]);
     });
@@ -451,7 +452,7 @@ describe("live sign-ins in the cache tools", () => {
       assert.equal(result.ok, true);
       assert.equal(modelCalls, 1, "code wrote the answer: no second model call");
       const answer = result.ok ? result.answer : "";
-      assert.match(answer, /^9 interactive sign-ins match .+\n\nThey come from 2 users\./, answer);
+      assert.match(answer, /^9 interactive sign-ins from .+ failed\.\n\nThey come from 2 users\./, answer);
       assert.doesNotMatch(answer, /9 users|@contoso/);
       assert.equal(tables.at(-1)?.rows.length, 2, "one breakdown row per user");
     }, { questionDays: 14, live });
@@ -742,7 +743,7 @@ describe("live sign-ins in Chat (sentinel, Stop, one collection per answer)", ()
         const first = await store.sendIntuneChatMessage({ content: "Which sign-ins failed in the last 30 days?", ...consent });
         const answer = first.assistantMessage;
         assert.equal(answer.status, "completed", answer.content);
-        assert.match(answer.content, /^12 interactive sign-ins match status\.errorCode neq 0 from \d+ \w+ up to \d+ \w+ \d\d:\d\d UTC\.\n\nInteractive sign-ins collected live from [^\n]+\.[\s\S]*Open the collected results below or export them as CSV\.$/);
+        assert.match(answer.content, /^12 interactive sign-ins from \d+ \w+ up to \d+ \w+ \d\d:\d\d UTC failed\.\n\nInteractive sign-ins collected live from [^\n]+\.[\s\S]*Open the collected results below or export them as CSV\.$/);
         assert.ok(graph.requests.some(isLive), "the answer collected live");
         assert.doesNotMatch(answer.content, SENTINEL);
         assert.match(JSON.stringify(answer.dataTables), SENTINEL);
@@ -776,7 +777,7 @@ describe("live sign-ins in Chat (sentinel, Stop, one collection per answer)", ()
       const first = await store.streamIntuneChatMessage({ content: "Which sign-ins failed in the last 30 days?" }, () => {}, { signal: stop.signal });
       const answer = first.assistantMessage;
       assert.equal(answer.status, "completed", answer.content);
-      assert.match(answer.content, /^(?:At least \d+ interactive sign-ins match status\.errorCode neq 0|None of the interactive sign-ins collected) from \d+ \w+ (?:up )?to [^\n]+\n\nInteractive sign-ins collected live from .+\. Collection was stopped; earlier entries were not collected\./);
+      assert.match(answer.content, /^(?:At least \d+ interactive sign-ins|None of the interactive sign-ins collected) from \d+ \w+ (?:up )?to [^\n]+ failed\.\n\nInteractive sign-ins collected live from .+\. Collection was stopped; earlier entries were not collected\./);
       assert.doesNotMatch(answer.content, /stopped by user|abort|Model answer/i);
       assert.equal(prompts.length, 2, "no model call after Stop");
     });
@@ -867,7 +868,7 @@ describe("live sign-ins in Chat (sentinel, Stop, one collection per answer)", ()
         ]);
         const second = (await store.sendIntuneChatMessage({ content: "Which of these sign-ins failed?", conversationId: first.conversation.id, ...consent })).assistantMessage;
         assert.equal(second.status, "completed", second.content);
-        assert.match(second.content, new RegExp(`^${context!.ids!.length} collected Sign-in logs of the earlier list match status\\.errorCode neq 0\\.`));
+        assert.match(second.content, new RegExp(`^${context!.ids!.length} collected Sign-in logs of the earlier list failed\\.`));
         assert.doesNotMatch(second.content, /Model answer|cached/);
         const table = second.dataTables?.[0];
         assert.ok(table?.liveCoverage, "the table reads collected");

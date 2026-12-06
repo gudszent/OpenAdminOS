@@ -1,6 +1,9 @@
 import { estimateTokens } from "@openadminos/runtime";
 import { modelSizeBillions } from "../../src/shared/model-fit.js";
 
+import { conditionPhrase } from "./count-answer.js";
+import type { GraphCacheQueryPredicate } from "./sqlite-store.js";
+
 // TODO(ugur): module name. The plan proposes result-size.ts (tasks/chat-large-results-checks-plan.md, open question 1).
 
 /**
@@ -116,15 +119,16 @@ export function largeResultObservation(metadata: LargeResultMetadata, options: {
  * value, so conversation memory cannot carry one into a later turn. The table
  * itself travels in the message's table data.
  */
-export function largeResultAnswer(input: { label: string; conditions: string; metadata: LargeResultMetadata; /** Code-written lines after the count, such as rows the comparison left out. */ more?: readonly string[]; /** The rows were collected live for an earlier answer, not cached. */ collected?: boolean }): string {
+export function largeResultAnswer(input: { label: string; /** The read's filters, worded by conditionPhrase. */ filters: readonly GraphCacheQueryPredicate[]; metadata: LargeResultMetadata; /** Code-written lines after the count, such as rows the comparison left out. */ more?: readonly string[]; /** The rows were collected live for an earlier answer, not cached. */ collected?: boolean }): string {
   const { rowCount, coverage } = input.metadata;
   const count = rowCount.toLocaleString("en-US");
   const source = input.collected ? "collected" : "cached";
+  const conditions = conditionPhrase(input.filters, { one: rowCount === 1 });
   const lines = [
     rowCount === 0
-      ? input.conditions ? `No ${source} ${input.label} match ${input.conditions}.` : `No ${input.label} are ${source}.`
-      : input.conditions
-        ? `${count} ${source} ${input.label} match ${input.conditions}.`
+      ? conditions ? `None of the ${source} ${input.label} ${conditions}.` : `No ${input.label} are ${source}.`
+      : conditions
+        ? `${count} ${source} ${input.label} ${conditions}.`
         : `${count} ${input.label} are ${source}.`,
   ];
   lines.push(...(input.more ?? []));

@@ -330,7 +330,7 @@ describe("code-written answers in the loop", () => {
       const llm = scripted([call({ resource: "signIns", where: {} }), call({ resource: "signIns", where: { "status.errorCode": 0 } })]);
       const result = await ask(store, llm, "How many sign-ins succeeded?");
       assert.equal(result.ok, true);
-      assert.match(result.ok ? result.answer : "", /^25 of 40 Sign-in logs match status\.errorCode is 0 \(success\)\./);
+      assert.match(result.ok ? result.answer : "", /^25 of 40 Sign-in logs succeeded\./);
       assert.equal(result.toolTrace.length, 2);
       // The unfiltered result went back to the model, with the filter the wording means said first.
       assert.match(llm.prompts[1] ?? "", /questionCheck[^\n]*successful sign-in: signIns where/);
@@ -344,7 +344,7 @@ describe("code-written answers in the loop", () => {
       // The question is covered without the two filters it has no words for, so the host counts again without them.
       const llm = scripted([call({ resource: "signIns", where: { "location.city": { neq: "Budapest" }, "status.errorCode": { neq: 0 }, userPrincipalName: { neq: "" } } })]);
       const result = await ask(store, llm, "How many sign-ins did not come from Budapest?");
-      assert.match(result.ok ? result.answer : "", /^30 of 40 Sign-in logs match location\.city is not "Budapest"\./);
+      assert.match(result.ok ? result.answer : "", /^30 of 40 Sign-in logs do not have city "Budapest"\./);
       assert.equal(llm.prompts.length, 1);
       // Both counts are in the trace: the model's, and the one the answer states.
       assert.deepEqual(result.toolTrace.map(entry => Object.keys((entry.params as { where: object }).where)), [["location.city", "status.errorCode", "userPrincipalName"], ["location.city"]]);
@@ -405,7 +405,7 @@ describe("code-written answers in the loop", () => {
       const final = JSON.stringify({ final: true, answer: "The model's own answer." });
       cache(store, "signIns", "AuditLog.Read.All", rows(i => (i < 10 ? "Georgia" : "Other")));
       const same = await ask(store, scripted([call({ resource: "signIns", where: { "location.city": "Georgia" } }), final]), "How many sign-ins came from Georgia?");
-      assert.match(same.ok ? same.answer : "", /^10 of 40 Sign-in logs match location\.city is "Georgia"\./);
+      assert.match(same.ok ? same.answer : "", /^10 of 40 Sign-in logs have city "Georgia"\./);
       cache(store, "signIns", "AuditLog.Read.All", rows(i => (i < 25 ? "Georgia" : "Other")));
       const differs = await ask(store, scripted([call({ resource: "signIns", where: { "location.city": "Georgia" } }), final]), "How many sign-ins came from Georgia?");
       assert.equal(differs.ok && differs.answer, "The model's own answer.");
@@ -424,7 +424,7 @@ describe("code-written answers in the loop", () => {
       // The same total either way (one row each) is still two different splits.
       cache(store, "signIns", "AuditLog.Read.All", rows.filter((_, i) => i !== 2));
       const total = await ask(store, scripted([call({ resource: "signIns", where: { "location.city": "Georgia" } }), final]), "How many sign-ins came from Georgia?");
-      assert.match(total.ok ? total.answer : "", /^1 of 80 Sign-in logs match location\.city is "Georgia"\./);
+      assert.match(total.ok ? total.answer : "", /^1 of 80 Sign-in logs has city "Georgia"\./);
       const split = await ask(store, scripted([call({ resource: "signIns", where: { "location.city": "Georgia" }, groupBy: ["appDisplayName"] }), final]), "How many sign-ins came from Georgia per app?");
       assert.equal(split.ok && split.answer, "The model's own answer.");
     });
@@ -435,7 +435,7 @@ describe("code-written answers in the loop", () => {
       cache(store, "signIns", "AuditLog.Read.All", signIns());
       const llm = scripted([call({ resource: "signIns", where: { "status.errorCode": { neq: 0 } } })]);
       const result = await ask(store, llm, "How many sign-ins failed?");
-      assert.match(result.ok ? result.answer : "", /^15 of 40 Sign-in logs match status\.errorCode is not 0 \(success\)\./);
+      assert.match(result.ok ? result.answer : "", /^15 of 40 Sign-in logs failed\./);
       assert.equal(llm.prompts.length, 1);
     });
   });

@@ -61,10 +61,10 @@ describe("result size rule", () => {
   it("writes a capped log count with the window sentence, never as all of them", () => {
     const answer = largeResultAnswer({
       label: "Entra sign-ins",
-      conditions: 'status.errorCode neq 0',
+      filters: [{ field: "status.errorCode", op: "neq", value: 0 }],
       metadata: { rowCount: 812, complete: false, coverage: "Newest 10,000 entries from the 7 days before refreshedAt. Older entries in that window and all older logs were not collected, so counts are not totals for the 7 days.", fieldNames: [], queryDescription: "" },
     });
-    assert.match(answer, /^812 cached Entra sign-ins match status\.errorCode neq 0\./);
+    assert.match(answer, /^812 cached Entra sign-ins failed\./);
     assert.match(answer, /Newest 10,000 entries from the 7 days before the last refresh\./);
     assert.match(answer, /counts are not totals for the 7 days/);
     assert.doesNotMatch(answer, /\ball (?:\d|of the|sign-ins|entries from)/i);
@@ -117,7 +117,7 @@ describe("large results in the agentic loop", () => {
     assert.equal(result.ok, true);
     if (!result.ok) return;
     assert.equal(prompts.length, 1, "no model call after the tool result");
-    assert.equal(result.answer, "30 cached Users match department eq \"Legal\".\n\nThese rows were not sent to the model. To have them analysed, ask for that separately.");
+    assert.equal(result.answer, "30 cached Users have department \"Legal\".\n\nThese rows were not sent to the model. To have them analysed, ask for that separately.");
     assert.doesNotMatch(result.answer, SENTINEL);
     assert.equal(tables.length, 1);
     assert.equal(tables[0]!.totalCount, 30);
@@ -143,7 +143,7 @@ describe("large results in the agentic loop", () => {
     assert.equal(result.ok, true);
     if (!result.ok) return;
     assert.equal(prompts.length, 1);
-    assert.match(result.answer, /^30 cached Users match department eq "Legal"\.\n\nThe last refresh stopped before every row was read, so the cache holds part of this resource and counts are not tenant-wide totals\./);
+    assert.match(result.answer, /^30 cached Users have department "Legal"\.\n\nThe last refresh stopped before every row was read, so the cache holds part of this resource and counts are not tenant-wide totals\./);
     assert.equal(tables[0]!.partial, true);
   });
 
@@ -180,7 +180,7 @@ describe("large results in the agentic loop", () => {
     const { result, prompts, tables } = await run({ providerIsLocal: false, partial: true, replies });
     assert.equal(prompts.length, 1);
     assert.equal(result.ok, true);
-    if (result.ok) assert.match(result.answer, /^30 cached Users match department eq "Legal"\./);
+    if (result.ok) assert.match(result.answer, /^30 cached Users have department "Legal"\./);
     assert.equal(tables[0]!.totalCount, 30);
   });
 
@@ -189,7 +189,7 @@ describe("large results in the agentic loop", () => {
     const { result, prompts, tables } = await run({ providerIsLocal: false, partial: true, replies });
     assert.equal(prompts.length, 1);
     assert.equal(result.ok, true);
-    if (result.ok) assert.match(result.answer, /^30 cached Users match department eq "Legal"\./);
+    if (result.ok) assert.match(result.answer, /^30 cached Users have department "Legal"\./);
     assert.equal(tables[0]!.totalCount, 30);
   });
 
@@ -214,7 +214,7 @@ describe("large results in the agentic loop", () => {
         const result = await runAgenticChat({ question, tenant, providerId: "anthropic", providerIsLocal: false, model: "claude-sonnet-5-5", llm, tools, plannedResources: ["signIns"], agentSuggestions: [], generatedAt: new Date().toISOString(), maxTokens: 900 });
         assert.equal(calls, 1, `${Object.keys(params).join("+")}: code wrote the answer`);
         assert.equal(result.ok, true);
-        if (result.ok) assert.match(result.answer, /^12 cached .+ match /);
+        if (result.ok) assert.match(result.answer, /^12 cached Sign-in logs failed and have a time from \d+ \w+ \d{4} \d\d:\d\d UTC to \d+ \w+ \d{4} \d\d:\d\d UTC\./);
         assert.equal(tables[0]!.totalCount, 12);
       } finally {
         store.close();
@@ -332,7 +332,7 @@ describe("large results never reach a model request (sentinel)", () => {
       question: "Which users are in the Legal department?",
       call: { resource: "users", where: { department: "Legal" }, list: true },
       rewritten: { department: { eq: "Legal" } },
-      answer: /^30 cached Users match department eq "Legal"\./,
+      answer: /^30 cached Users have department "Legal"\./,
     },
     {
       name: "mocked hosted provider, capped sign-in window (rule b)",
@@ -341,7 +341,7 @@ describe("large results never reach a model request (sentinel)", () => {
       question: "Which sign-ins failed?",
       call: { resource: "signIns", where: { "status.errorCode": { neq: 0 } }, list: true },
       rewritten: { status: { errorCode: { neq: 0 } } },
-      answer: /^30 cached .+ match status\.errorCode neq 0\.\n\nNewest 40 entries from the 7 days before the last refresh\./,
+      answer: /^30 cached .+ failed\.\n\nNewest 40 entries from the 7 days before the last refresh\./,
     },
   ];
   it("control: the same sign-ins uncapped are small for the hosted model, and the capture sees their values", async () => {
@@ -558,9 +558,9 @@ describe("large results never reach a model request (sentinel)", () => {
    * request in the answer turn or the follow-up.
    */
   const packCases: Array<{ name: string; c: Case; mode: "auto" | "always-deterministic"; answer: RegExp }> = [
-    { name: "local 4B, capped sign-in window (rule b)", c: { ...cases[1]!, provider: cases[0]!.provider }, mode: "auto", answer: /^30 cached .+ match status\.errorCode neq 0\.\n\nNewest 40 entries from the 7 days before the last refresh\./ },
+    { name: "local 4B, capped sign-in window (rule b)", c: { ...cases[1]!, provider: cases[0]!.provider }, mode: "auto", answer: /^30 cached .+ failed\.\n\nNewest 40 entries from the 7 days before the last refresh\./ },
     { name: "local 4B, complete list over the row budget (rule c)", c: { ...cases[0]!, question: "Which users do we have?" }, mode: "auto", answer: /^35 Users are cached\./ },
-    { name: "mocked hosted provider, capped sign-in window (rule b)", c: cases[1]!, mode: "always-deterministic", answer: /^30 cached .+ match status\.errorCode neq 0\./ },
+    { name: "mocked hosted provider, capped sign-in window (rule b)", c: cases[1]!, mode: "always-deterministic", answer: /^30 cached .+ failed\./ },
   ];
   for (const { name, c, mode, answer: expected } of packCases) {
     it(`answer pack: ${name}`, async () => {
@@ -694,7 +694,7 @@ describe("large results never reach a model request (sentinel)", () => {
         rows: [...signInRows, { ...signInRows[0]!, id: "signin-new", createdDateTime: new Date().toISOString() }] });
       const followUp = (await store.sendIntuneChatMessage({ content: "Which of these failed?", conversationId: first.conversationId })).assistantMessage;
       assert.equal(prompts.length, 0, "no model call in either turn");
-      assert.match(followUp.content, /30 cached Sign-in logs of the earlier list match status\.errorCode neq 0\./);
+      assert.match(followUp.content, /30 cached Sign-in logs of the earlier list failed\./);
       assert.equal(followUp.dataTables?.[0]?.totalCount, 30);
       assert.doesNotMatch(followUp.content, SENTINEL);
     }, { mode: "auto" });
@@ -705,7 +705,7 @@ describe("large results never reach a model request (sentinel)", () => {
     await withApp({ ...localSignIns, capped: false, rows: signInRows.map((row) => ({ ...row, status: { errorCode: 0 } })) }, async ({ store, prompts, script }) => {
       script(["Model answer."]);
       const message = (await store.sendIntuneChatMessage({ content: "Which sign-ins failed?" })).assistantMessage;
-      assert.match(message.content, /^No cached Sign-in logs match status\.errorCode neq 0\./);
+      assert.match(message.content, /^None of the cached Sign-in logs failed\./);
       assert.equal(prompts.length, 0, "no model call");
       assert.equal(message.cacheRows?.withheld, undefined, "no row was kept from the model");
     }, { mode: "auto", contextWindow: 10_000_000 });
@@ -720,7 +720,7 @@ describe("large results never reach a model request (sentinel)", () => {
       script(["Model answer."]);
       const message = (await store.sendIntuneChatMessage({ content: "Which managed devices last synced more than 30 days ago?" })).assistantMessage;
       assert.equal(prompts.length, 0, "code answered");
-      assert.match(message.content, /^No cached Intune managed devices match lastSyncDateTime lt .+\.\n\n4 more have no lastSyncDateTime value and are not counted: D09, D10, D11, D12\./);
+      assert.match(message.content, /^None of the cached Intune managed devices have a last sync before .+\.\n\n4 more have no last sync value and are not counted: D09, D10, D11, D12\./);
     }, { mode: "auto", contextWindow: 10_000_000 });
   });
 
@@ -736,7 +736,7 @@ describe("large results never reach a model request (sentinel)", () => {
         const message = (await store.sendIntuneChatMessage({ content: "Which devices have not synced for 90 days?" })).assistantMessage;
         // The loop's answer names the model that wrote the tool call; the pack's code answer names none.
         if (mode === "auto") assert.equal(message.model, undefined, "code wrote the answer");
-        assert.match(message.content, /^30 cached Intune managed devices match lastSyncDateTime lt .+\.\n\n4 more have no lastSyncDateTime value and are not counted\.\n\nThese rows were not sent to the model\./);
+        assert.match(message.content, /^30 cached Intune managed devices have a last sync before .+\.\n\n4 more have no last sync value and are not counted\.\n\nThese rows were not sent to the model\./);
         assert.doesNotMatch(message.content, /PC-3[6-9]/);
         assert.equal(message.dataTables?.[0]?.totalCount, 30);
         if (mode === "auto") assert.equal(prompts.length, 0);
@@ -753,7 +753,7 @@ describe("large results never reach a model request (sentinel)", () => {
       assert.match(first.content, /^40 Sign-in logs are cached\./);
       const followUp = (await store.sendIntuneChatMessage({ content: "Which of these failed?", conversationId: first.conversationId })).assistantMessage;
       assert.equal(prompts.length, 0, "no model call in either turn");
-      assert.match(followUp.content, /^No cached Sign-in logs of the earlier list match status\.errorCode neq 0\.\n\nNewest 40 entries from the 7 days before the last refresh\./);
+      assert.match(followUp.content, /^None of the cached Sign-in logs of the earlier list failed\.\n\nNewest 40 entries from the 7 days before the last refresh\./);
       assert.equal(followUp.dataTables, undefined);
     }, { mode: "auto" });
   });

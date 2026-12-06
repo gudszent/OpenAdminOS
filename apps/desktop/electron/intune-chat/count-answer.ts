@@ -1,4 +1,5 @@
 import { withValueMeaning } from "./cache-schema.js";
+import type { GraphCacheQueryPredicate } from "./sqlite-store.js";
 
 /**
  * The answer to a count or a breakdown, written by code from a
@@ -41,7 +42,7 @@ export function countAnswer(input: CountAnswerInput): string | undefined {
   const groupBy = input.plain ? [] : typeof params.groupBy === "string" ? [params.groupBy] : Array.isArray(params.groupBy) ? params.groupBy.filter((field): field is string => typeof field === "string") : [];
   // Several fields are counted one by one, not in combination: which of the two the question meant is not decided here.
   if (groupBy.length > 1 || (input.rank && !groupBy.length)) return undefined;
-  const conditions = describeWhere(params.where);
+  const conditions = describeWhere(params.where, { one: total === 1 });
   if (conditions === undefined) return undefined;
   // A zero for a person's name in a principal name field is a miss, not an answer: the name could not be resolved.
   if (total === 0 && isRecord(params.where) && Object.entries(params.where).some(([field, value]) => /userPrincipalName$/i.test(field) && typeof value === "string" && !value.includes("@"))) return undefined;
@@ -53,14 +54,14 @@ export function countAnswer(input: CountAnswerInput): string | undefined {
   if (pinned !== undefined) {
     const of = `of the ${pinned.toLocaleString("en-US")} ${label} in the earlier list`;
     lines.push(total === 0
-      ? `None ${of} match ${conditions || "this query"}.`
-      : conditions ? `${total.toLocaleString("en-US")} ${of} match ${conditions}.` : `${total.toLocaleString("en-US")} ${of} are still cached.`);
+      ? `None ${of} ${conditions || "match this query"}.`
+      : conditions ? `${total.toLocaleString("en-US")} ${of} ${conditions}.` : `${total.toLocaleString("en-US")} ${of} are still cached.`);
   } else if (total === 0) {
-    lines.push(`No ${label} match ${conditions || "this query"}.${cached !== undefined ? ` The cache holds ${cached.toLocaleString("en-US")} rows.` : ""}`);
+    lines.push(`${conditions ? `None of the cached ${label} ${conditions}.` : `No ${label} match this query.`}${cached !== undefined ? ` The cache holds ${cached.toLocaleString("en-US")} rows.` : ""}`);
   } else if (!conditions) {
     lines.push(`${total.toLocaleString("en-US")} ${label} are cached.`);
   } else {
-    lines.push(`${total.toLocaleString("en-US")}${cached !== undefined ? ` of ${cached.toLocaleString("en-US")}` : ""} ${label} match ${conditions}.`);
+    lines.push(`${total.toLocaleString("en-US")}${cached !== undefined ? ` of ${cached.toLocaleString("en-US")}` : ""} ${label} ${conditions}.`);
   }
   if (groupBy.length && total > 0) {
     if (!isRecord(result.groups)) return undefined;
@@ -74,16 +75,16 @@ export function countAnswer(input: CountAnswerInput): string | undefined {
         .map(([value, rows]): [string, number] => (value === NO_VALUE_BUCKET ? [value, rows - none] : [value, rows]));
       const entries = counted.filter(([value, rows]) => rows > 0 && value.trim() !== "").sort((a, b) => b[1] - a[1]);
       const unvalued = none + counted.filter(([value]) => value.trim() === "").reduce((sum, [, rows]) => sum + rows, 0);
-      const without = unvalued > 0 ? `${unvalued.toLocaleString("en-US")} ${unvalued === 1 ? "has" : "have"} no ${field} value.` : undefined;
+      const without = unvalued > 0 ? `${unvalued.toLocaleString("en-US")} ${unvalued === 1 ? "has" : "have"} no ${fieldWords(field)} value.` : undefined;
       if (!entries.length) {
-        lines.push(`None of them has a ${field} value, so there are no groups to compare.`);
+        lines.push(`None of them has ${article(fieldWords(field))} ${fieldWords(field)} value, so there are no groups to compare.`);
         continue;
       }
       // One row per value: the field identifies rows, and a ranking of such groups says nothing. The model reads the result.
       if (input.rank && entries.length > 1 && entries.every(([, rows]) => rows === 1)) return undefined;
       // Many values that all have the same count are one sentence, not a list of names.
       if (entries.length > TIE_CAP && entries.every(([, rows]) => rows === entries[0]![1])) {
-        lines.push(`Each of the ${entries.length.toLocaleString("en-US")} ${field} values has ${entries[0]![1].toLocaleString("en-US")}; none stands out.`);
+        lines.push(`Each of the ${entries.length.toLocaleString("en-US")} ${fieldWords(field)} values has ${entries[0]![1].toLocaleString("en-US")}; none stands out.`);
         if (without) lines.push(without);
         continue;
       }
@@ -91,7 +92,7 @@ export function countAnswer(input: CountAnswerInput): string | undefined {
       if (lead) lines.push(lead);
       const shown = entries.slice(0, GROUP_VALUE_CAP);
       const rest = entries.slice(GROUP_VALUE_CAP);
-      lines.push(`By ${field}: ${shown.map(([value, rows]) => `${meaning(field, value)} ${rows.toLocaleString("en-US")}`).join(", ")}${rest.length ? `, and ${rest.length} more values with ${rest.reduce((sum, [, rows]) => sum + rows, 0).toLocaleString("en-US")} in total` : ""}.`);
+      lines.push(`By ${fieldWords(field)}: ${shown.map(([value, rows]) => `${meaning(field, value)} ${rows.toLocaleString("en-US")}`).join(", ")}${rest.length ? `, and ${rest.length} more values with ${rest.reduce((sum, [, rows]) => sum + rows, 0).toLocaleString("en-US")} in total` : ""}.`);
       if (without) lines.push(without);
     }
   }
@@ -117,7 +118,7 @@ export function missingValueLines(result: unknown, options: { names?: boolean } 
   return missing.flatMap((entry) => {
     if (typeof entry.field !== "string" || typeof entry.rows !== "number") return [];
     const names = options.names !== false && Array.isArray(entry.names) ? entry.names.filter((name): name is string => typeof name === "string") : [];
-    return [`${entry.rows.toLocaleString("en-US")} more ${entry.rows === 1 ? "has" : "have"} no ${entry.field} value and ${entry.rows === 1 ? "is" : "are"} not counted${names.length ? `: ${names.slice(0, 20).join(", ")}` : ""}.`];
+    return [`${entry.rows.toLocaleString("en-US")} more ${entry.rows === 1 ? "has" : "have"} no ${fieldWords(entry.field)} value and ${entry.rows === 1 ? "is" : "are"} not counted${names.length ? `: ${names.slice(0, 20).join(", ")}` : ""}.`];
   });
 }
 
@@ -140,26 +141,29 @@ function meaning(field: string, value: string): string {
   return text.replace(/^"(.*)"( \(.*\))?$/, "$1$2");
 }
 
-const OPERATORS: Record<string, string> = { eq: "is", neq: "is not", contains: "contains", startsWith: "starts with", gt: "is over", gte: "is at least", lt: "is under", lte: "is at most" };
-
-/** The where map in words, "" for no condition, undefined for a form this writer does not cover. */
-function describeWhere(where: unknown): string | undefined {
+/**
+ * The where map as a verb phrase on the rows, worded like conditionPhrase ("have trust type \"ServerAd\" (hybrid
+ * joined)", "failed"), "" for no condition, undefined for a form this writer does not cover.
+ */
+function describeWhere(where: unknown, options: { one?: boolean } = {}): string | undefined {
   if (where === undefined || where === null) return "";
   if (!isRecord(where)) return undefined;
-  const parts: string[] = [];
+  const predicates: GraphCacheQueryPredicate[] = [];
+  const windows: string[] = [];
+  const have = options.one ? "has" : "have";
   for (const [field, value] of Object.entries(where)) {
-    if (value === null) { parts.push(`${field} has no value`); continue; }
-    if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") { parts.push(`${field} is ${withValueMeaning(field, value)}`); continue; }
+    if (value === null || typeof value === "string" || typeof value === "number" || typeof value === "boolean") { predicates.push({ field, op: "eq", value }); continue; }
     if (!isRecord(value)) return undefined;
     for (const [op, operand] of Object.entries(value)) {
-      if (op === "withinLastDays" && typeof operand === "number") parts.push(`${field} within the last ${operand} days`);
-      else if (op === "olderThanDays" && typeof operand === "number") parts.push(`${field} older than ${operand} days`);
-      else if (op === "in" && Array.isArray(operand)) parts.push(`${field} is one of ${operand.map(item => withValueMeaning(field, item as string | number | boolean)).join(", ")}`);
-      else if (OPERATORS[op] && (typeof operand === "string" || typeof operand === "number" || typeof operand === "boolean")) parts.push(`${field} ${OPERATORS[op]} ${withValueMeaning(field, operand)}`);
+      const words = fieldWords(field);
+      if (op === "withinLastDays" && typeof operand === "number") windows.push(`${have} ${article(words)} ${words} in the last ${operand} days`);
+      else if (op === "olderThanDays" && typeof operand === "number") windows.push(`${have} ${article(words)} ${words} more than ${operand} days ago`);
+      else if (op === "in" && Array.isArray(operand) && operand.every((item) => typeof item === "string" || typeof item === "number" || typeof item === "boolean")) predicates.push({ field, op: "in", value: operand as Array<string | number | boolean> });
+      else if (["eq", "neq", "contains", "startsWith", "gt", "gte", "lt", "lte"].includes(op) && (typeof operand === "string" || typeof operand === "number" || typeof operand === "boolean")) predicates.push({ field, op: op as GraphCacheQueryPredicate["op"], value: operand });
       else return undefined;
     }
   }
-  return parts.join(" and ");
+  return [conditionPhrase(predicates, options), ...windows].filter(Boolean).join(" and ");
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -288,8 +292,8 @@ function onceLine(covered: string, missing: LiveReadGap): string {
  */
 export function liveCountAnswer(input: {
   collection: LiveCollectionSummary;
-  /** The filters in words, without the time window, "" for none. */
-  conditions: string;
+  /** The read's filters without the time window, worded by conditionPhrase. */
+  filters?: readonly GraphCacheQueryPredicate[];
   total: number;
   span: { start: string; end: string } | null;
   exact: boolean;
@@ -302,7 +306,8 @@ export function liveCountAnswer(input: {
   /** A grouped read: how many different values each grouped field has among the counted rows. */
   distinct?: Readonly<Record<string, number>>;
 }): string {
-  const { collection, conditions, total, span, exact } = input;
+  const { collection, total, span, exact } = input;
+  const conditions = conditionPhrase(input.filters, { one: total === 1 });
   const failed = collection.record.stopReason === "licence" || collection.record.stopReason === "error";
   // Refused or failed before any entry: the reason is the answer.
   if (collection.rowCount === 0 && failed) {
@@ -318,9 +323,9 @@ export function liveCountAnswer(input: {
   const noun = total === 1 ? "interactive sign-in" : "interactive sign-ins";
   const lead = total === 0
     ? exact
-      ? `No interactive sign-ins${conditions ? ` match ${conditions}` : " were recorded"}${window}.`
-      : conditions ? `None of the interactive sign-ins collected${window} match ${conditions}.` : `No interactive sign-ins were collected${window}.`
-    : `${exact ? "" : "At least "}${count} ${noun}${conditions ? ` match ${conditions}` : ""}${window}.`;
+      ? conditions ? `None of the interactive sign-ins${window} ${conditions}.` : `No interactive sign-ins were recorded${window}.`
+      : conditions ? `None of the interactive sign-ins collected${window} ${conditions}.` : `No interactive sign-ins were collected${window}.`
+    : `${exact ? "" : "At least "}${count} ${noun}${window}${conditions ? ` ${conditions}` : ""}.`;
   const lines = [lead];
   // The rows are events: "which users failed" is answered by the number of different users, said in its own unit.
   if (total > 0) for (const [field, values] of Object.entries(input.distinct ?? {})) lines.push(distinctLine(field, values, exact));
@@ -377,4 +382,60 @@ const FIELD_WORDS: Readonly<Record<string, string>> = {
 /** A field as the copy names it ("by user principal name"): never its path. */
 export function fieldWords(field: string): string {
   return FIELD_WORDS[field] ?? field.slice(field.lastIndexOf(".") + 1).replace(/^is(?=[A-Z])/, "").replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase();
+}
+
+/** A value as the copy says it: a date as a day ("6 Nov 2026", with the time when it has one), else with its meaning. */
+function valueWords(field: string, value: string | number | boolean): string {
+  if (typeof value === "boolean") return value ? "yes" : "no";
+  if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(value) && Number.isFinite(Date.parse(value))) {
+    const date = new Date(value);
+    const day = date.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+    return date.toISOString().slice(11, 23) === "00:00:00.000" ? day : `${day} ${date.toISOString().slice(11, 16)} UTC`;
+  }
+  return withValueMeaning(field, value);
+}
+
+const DATE_OPERATORS: Readonly<Record<string, string>> = { gt: "after", gte: "on or after", lt: "before", lte: "on or before" };
+const VALUE_OPERATORS: Readonly<Record<string, string>> = { gt: "over", gte: "at least", lt: "under", lte: "at most", contains: "containing", startsWith: "starting with" };
+
+/**
+ * A read's filters as the code-written copy says them: a verb phrase on the
+ * rows, in plain words, with no field path, operator or ISO date ("failed",
+ * "failed and have city \"Budapest\""). `one` agrees the verb with a single
+ * row. "" for no filter.
+ */
+export function conditionPhrase(filters: readonly GraphCacheQueryPredicate[] = [], options: { one?: boolean } = {}): string {
+  const have = options.one ? "has" : "have";
+  const dont = options.one ? "does not have" : "do not have";
+  // Two bounds on one date ("on or after" and "on or before") are one range: "have a time from 29 Nov to 6 Dec".
+  const isDate = (value: unknown) => typeof value === "string" && /^\d{4}-\d{2}-\d{2}T/.test(value);
+  const ranges: string[] = [];
+  const rest = filters.filter(({ field, op, value }) => {
+    if (!isDate(value) || (op !== "gte" && op !== "gt")) return true;
+    const upper = filters.find((other) => other.field === field && (other.op === "lte" || other.op === "lt") && isDate(other.value));
+    if (!upper) return true;
+    ranges.push(`${have} ${article(fieldWords(field))} ${fieldWords(field)} from ${valueWords(field, value as string)} to ${valueWords(field, upper.value as string)}`);
+    return false;
+  }).filter(({ field, op, value }) => !((op === "lte" || op === "lt") && isDate(value) && filters.some((other) => other.field === field && (other.op === "gte" || other.op === "gt") && isDate(other.value))));
+  const parts = [...rest.map(({ field, op, value }) => {
+    // The outcome of a sign-in, as an admin says it.
+    if (field === "status.errorCode" && value === 0 && (op === "neq" || op === "eq")) return op === "neq" ? "failed" : "succeeded";
+    const words = fieldWords(field);
+    if (value === null) return op === "neq" ? `${have} ${article(words)} ${words} value` : `${have} no ${words} value`;
+    if (Array.isArray(value)) return `${op === "neq" ? dont : have} ${words} ${value.map((item) => valueWords(field, item)).join(", ").replace(/, ([^,]*)$/, " or $1")}`;
+    if (typeof value === "boolean" && (op === "eq" || op === "neq")) return `${have} ${words} set to ${(op === "eq") === value ? "yes" : "no"}`;
+    if (op === "eq") return `${have} ${words} ${valueWords(field, value)}`;
+    if (op === "neq") return `${dont} ${words} ${valueWords(field, value)}`;
+    if (op === "in") return `${have} ${words} ${valueWords(field, value)}`;
+    const date = typeof value === "string" && /^\d{4}-\d{2}-\d{2}T/.test(value);
+    const comparison = (date ? DATE_OPERATORS[op] : undefined) ?? VALUE_OPERATORS[op] ?? op;
+    return `${have} ${article(words)} ${words} ${comparison} ${valueWords(field, value)}`;
+  }), ...ranges];
+  // The outcome reads first: "failed and have app \"Teams\"".
+  return parts.sort((a, b) => Number(/^(failed|succeeded)$/.test(b)) - Number(/^(failed|succeeded)$/.test(a))).join(" and ");
+}
+
+/** "a" or "an" before a word as it is said: "an app", "an IP address", "a user". */
+function article(words: string): string {
+  return /^(?:[aeioAEIO]|un|IP\b)/.test(words) ? "an" : "a";
 }
