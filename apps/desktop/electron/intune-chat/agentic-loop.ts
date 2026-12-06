@@ -1142,8 +1142,10 @@ export async function runAgenticChat(
       // After a large verdict, no later list read of that resource in this run reaches the model with rows, in any
       // shape or with any conditions (sorted, paged, grouped, rewritten, wider or narrower).
       const earlier = largeReads.has(listed.key);
-      // Kept from the model since an earlier answer: no rows, no table, and no code answer here.
-      const carried = !earlier && Boolean(input.earlierWithheld?.has(listed.resource));
+      // Kept from the model since an earlier answer: no rows, no table, and no code answer here. It holds for every read
+      // of the resource in the turn, also after the first one put it in largeReads (Astra D6: a second, differently
+      // paged read then showed its page as a table).
+      const carried = Boolean(input.earlierWithheld?.has(listed.resource));
       let size: ReturnType<typeof resultSize> = { large: false };
       let covered = false;
       const livePin = livePinned(input.tools, listed.resource);
@@ -1183,7 +1185,7 @@ export async function runAgenticChat(
         if (carried) input.tools.forgetListing?.(listed.resource);
         const tableShown = carried ? false : listed.attachTable();
         observed = largeResultObservation(metadata, { table: tableShown });
-        writeChatDebugEntry({ kind: "large-result", iteration, reason: earlier ? "judged large earlier in this answer" : carried ? "kept from the model since an earlier answer" : size.large ? size.reason : undefined, rowCount: listed.total, rowTokens, rowTokenLimit, tableShown });
+        writeChatDebugEntry({ kind: "large-result", iteration, reason: carried ? "kept from the model since an earlier answer" : earlier ? "judged large earlier in this answer" : size.large ? size.reason : undefined, rowCount: listed.total, rowTokens, rowTokenLimit, tableShown });
         // Voice keeps its own spoken answer: the model words the count from the metadata.
         if (!input.voice && !earlier && !carried && invalidQueries.size === 0 && [...required].every(id => attemptedServers.has(id))) {
           const label = GRAPH_CACHE_RESOURCES.find(entry => entry.resource === listed.resource)?.label ?? listed.resource;
@@ -1201,7 +1203,7 @@ export async function runAgenticChat(
     if (graphListed) {
       const resource = graphListed.resource;
       const earlier = largeReads.has(graphListed.key);
-      const carried = !earlier && Boolean(resource && (input.earlierWithheld?.has(resource) || livePinned(input.tools, resource)));
+      const carried = Boolean(resource && (input.earlierWithheld?.has(resource) || livePinned(input.tools, resource)));
       let size: ReturnType<typeof resultSize> = { large: false };
       let rowTokens = 0;
       let rowTokenLimit: number | undefined;
@@ -1216,7 +1218,7 @@ export async function runAgenticChat(
         if (carried && resource && input.earlierWithheld?.has(resource)) input.onEarlierWithheld?.(resource);
         const tableShown = carried ? false : graphListed.attachTable();
         observed = largeResultObservation(graphListed.metadata, { table: tableShown });
-        writeChatDebugEntry({ kind: "large-result", iteration, reason: earlier ? "judged large earlier in this answer" : carried ? "kept from the model since an earlier answer" : size.large ? size.reason : undefined, rowCount: graphListed.metadata.rowCount, rowTokens, rowTokenLimit, tableShown, tool: "graph_get" });
+        writeChatDebugEntry({ kind: "large-result", iteration, reason: carried ? "kept from the model since an earlier answer" : earlier ? "judged large earlier in this answer" : size.large ? size.reason : undefined, rowCount: graphListed.metadata.rowCount, rowTokens, rowTokenLimit, tableShown, tool: "graph_get" });
       }
     }
     // A count or a breakdown without list on a resource judged large in this answer: its aggregates reach the model,

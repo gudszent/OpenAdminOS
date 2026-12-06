@@ -573,6 +573,27 @@ describe("large results never reach a model request (sentinel)", () => {
     });
   });
 
+  it("\"Summarize that answer\" reading two different pages keeps both from the model and shows no table (Astra D6)", async () => {
+    await withApp(cases[0]!, async ({ store, prompts, script }) => {
+      const c = cases[0]!;
+      script([{ kind: "tenant", sources: [], tool: "count_cached", params: c.call }, { final: true, answer: "Model answer." }]);
+      const first = await store.sendIntuneChatMessage({ content: c.question });
+      assert.match(first.assistantMessage.content, c.answer);
+      script([
+        { kind: "tenant", sources: [], tool: "query_cache", params: { resource: c.resource, limit: 25 } },
+        { tool: "query_cache", params: { resource: c.resource, limit: 10, offset: 5 } },
+        { final: true, answer: "That answer listed 30 rows." },
+      ]);
+      const before = prompts.length;
+      const second = (await store.sendIntuneChatMessage({ content: "Summarize that answer", conversationId: first.conversation.id })).assistantMessage;
+      assert.equal(second.status, "completed", second.content);
+      assert.ok(prompts.length > before + 1, "the model read both results");
+      for (const prompt of prompts) assert.doesNotMatch(prompt, SENTINEL);
+      assert.equal(second.dataTables, undefined, "no table of either page");
+      assert.match(second.content, /The .+ rows behind the earlier answer were not given to the model\./);
+    });
+  });
+
   it("the earlier answer's mark expires after a turn that read nothing of it: a later read gets rows as usual (review of D6)", async () => {
     await withApp(cases[0]!, async ({ store, prompts, script }) => {
       const c = cases[0]!;
