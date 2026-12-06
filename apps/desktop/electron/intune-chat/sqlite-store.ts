@@ -316,6 +316,24 @@ export interface GraphCacheQueryPredicate {
   value: string | number | boolean | null | Array<string | number | boolean>;
 }
 
+/** At most this many live rows are kept for one answer (SPEC, 30-day sign-ins). */
+export const CHAT_ANSWER_ROW_LIMIT = 100_000;
+/** Temporary answer rows are removed this long after their collection. */
+export const CHAT_ANSWER_ROWS_TTL_MS = 24 * 60 * 60 * 1000;
+const CHAT_ANSWER_ROWS_PURGE_INTERVAL_MS = 60 * 60 * 1000;
+
+/** How one answer's live collection went: what was asked, what it covered and why it stopped. */
+export interface ChatAnswerCollectionRecord {
+  askedInterval: { start: string; end: string };
+  /** Contiguous from the newest entry; null before any slice completed. */
+  coveredInterval: { start: string; end: string } | null;
+  /** The tenant's known log retention in days, or null when its tier is unknown. */
+  knownRetentionDays: number | null;
+  /** Null while collecting or when the asked interval was fully covered. */
+  stopReason: string | null;
+  interactiveOnly: boolean;
+}
+
 export interface GraphCacheQueryResult {
   resource: GraphCacheResourceKind;
   totalCount: number;
@@ -427,6 +445,8 @@ export class IntelligenceSqliteStore {
   // call and dropped whenever that tenant's cache changes.
   private readonly tenantRedactionValues = new Map<string, RedactionValue[]>();
   private readonly tenantIdentityIndexes = new Map<string, TenantValueIndex>();
+  // Removes expired temporary answer rows while the app runs; the store open purges them too.
+  private readonly answerRowPurgeTimer: ReturnType<typeof setInterval>;
 
   constructor(dbPath: string) {
     const root = dirname(dbPath);
@@ -444,9 +464,21 @@ export class IntelligenceSqliteStore {
       if (existsSync(sidecar)) chmodSync(sidecar, 0o600);
     }
     this.migrate();
+    // Reads already skip expired rows, so a failed purge is reported and retried, never fatal.
+    const purgeExpired = () => {
+      try {
+        this.purgeExpiredChatAnswerRows();
+      } catch (error) {
+        console.warn(`[chat] expired answer rows could not be removed; the next hourly run tries again. ${error instanceof Error ? error.message : String(error)}`);
+      }
+    };
+    purgeExpired();
+    this.answerRowPurgeTimer = setInterval(purgeExpired, CHAT_ANSWER_ROWS_PURGE_INTERVAL_MS);
+    this.answerRowPurgeTimer.unref?.();
   }
 
   close(): void {
+    clearInterval(this.answerRowPurgeTimer);
     this.db.close();
   }
 
@@ -2221,6 +2253,8 @@ export class IntelligenceSqliteStore {
         "learning_events",
         "audit_events",
         "self_training_suggestions",
+        // Answer rows cascade from their collection.
+        "chat_answer_collections",
       ]) {
         this.db.prepare(`DELETE FROM ${table} WHERE tenant_id = ?`).run(tenantId);
       }
@@ -2291,12 +2325,14 @@ export class IntelligenceSqliteStore {
   getLocalDataSummary(input: {
     tenantId?: string;
     definitions?: GraphCacheResourceDefinition[];
-  } = {}): LocalDataSummary {
-    const summary: LocalDataSummary = {
+  } = {}): LocalDataSummary & { chatAnswerRowCount: number } {
+    // TODO(ugur): chatAnswerRowCount is not yet on the SDK's LocalDataSummary or shown in Settings.
+    const summary: LocalDataSummary & { chatAnswerRowCount: number } = {
       sqliteBytes: sqliteFileBytes(this.dbPath),
       chatConversationCount: this.countRows("chat_conversations"),
       chatMessageCount: this.countRows("chat_messages"),
       chatToolCallCount: this.countRows("chat_tool_calls"),
+      chatAnswerRowCount: this.countRows("chat_answer_rows"),
       graphRowCount: this.countRows("graph_resources"),
       graphCacheStatusCount: this.countRows("graph_cache_status"),
       learningEventCount: this.countRows("learning_events"),
@@ -2667,32 +2703,226 @@ export class IntelligenceSqliteStore {
       where.push("graph_id IN (SELECT value FROM json_each(?))");
       args.push(JSON.stringify(input.ids));
     }
+    return this.countRowsWhere("graph_resources", where, args, input.groupBy, input.listLimit, "lower(COALESCE(display_name, graph_id)) ASC, graph_id ASC");
+  }
+
+
+  /**
+   * The count, groups and optional list of countGraphCache over any table
+   * with the graph_resources columns, so a filter means the same in the
+   * cache and in the temporary answer rows.
+   */
+  private countRowsWhere(
+    table: "graph_resources" | "chat_answer_rows",
+    where: string[],
+    args: Array<string | number>,
+    groupBy: string[] | undefined,
+    listLimit: number | undefined,
+    listOrder: string,
+  ): { total: number; groups: Record<string, Record<string, number>>; missing?: Record<string, number>; rows?: unknown[] } {
     const clause = where.join(" AND ");
     const total = (this.db
-      .prepare(`SELECT COUNT(*) AS total FROM graph_resources WHERE ${clause}`)
+      .prepare(`SELECT COUNT(*) AS total FROM ${table} WHERE ${clause}`)
       .get(...args) as unknown as { total: number } | undefined)?.total ?? 0;
     const groups: Record<string, Record<string, number>> = {};
     const missing: Record<string, number> = {};
-    for (const field of input.groupBy ?? []) {
+    for (const field of groupBy ?? []) {
       const expression = graphCacheFieldSql(field);
       // JSON booleans read back as 1 and 0; the bucket keeps true and false.
       const bucketSql = expression.startsWith("json_extract(")
         ? `CASE json_type(${expression.slice("json_extract(".length, -1)}) WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' ELSE CAST(${expression} AS TEXT) END`
         : `CAST(${expression} AS TEXT)`;
       const buckets = this.db
-        .prepare(`SELECT COALESCE(${bucketSql}, 'not reported') AS bucket, COUNT(*) AS count FROM graph_resources WHERE ${clause} GROUP BY bucket ORDER BY count DESC, bucket ASC`)
+        .prepare(`SELECT COALESCE(${bucketSql}, 'not reported') AS bucket, COUNT(*) AS count FROM ${table} WHERE ${clause} GROUP BY bucket ORDER BY count DESC, bucket ASC`)
         .all(...args) as unknown as Array<{ bucket: string; count: number }>;
       groups[field] = Object.fromEntries(buckets.map((entry) => [entry.bucket, entry.count]));
       // Rows with no value share the "not reported" bucket with a real value of that text; their own count tells them apart.
-      const none = (this.db.prepare(`SELECT COUNT(*) AS count FROM graph_resources WHERE ${clause} AND (${bucketSql}) IS NULL`).get(...args) as unknown as { count: number } | undefined)?.count ?? 0;
+      const none = (this.db.prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE ${clause} AND (${bucketSql}) IS NULL`).get(...args) as unknown as { count: number } | undefined)?.count ?? 0;
       if (none > 0) missing[field] = none;
     }
     const noValue = Object.keys(missing).length ? { missing } : {};
-    if (input.listLimit === undefined) return { total, groups, ...noValue };
+    if (listLimit === undefined) return { total, groups, ...noValue };
     const rows = this.db
-      .prepare(`SELECT raw_json FROM graph_resources WHERE ${clause} ORDER BY lower(COALESCE(display_name, graph_id)) ASC, graph_id ASC LIMIT ?`)
-      .all(...args, Math.max(0, Math.floor(input.listLimit))) as unknown as ResourceRow[];
+      .prepare(`SELECT raw_json FROM ${table} WHERE ${clause} ORDER BY ${listOrder} LIMIT ?`)
+      .all(...args, Math.max(0, Math.floor(listLimit))) as unknown as ResourceRow[];
     return { total, groups, ...noValue, rows: rows.map((row) => readJson<unknown>(row.raw_json, {})) };
+  }
+
+  /**
+   * Appends live rows to one answer's temporary store, after the rows
+   * already kept for it, and saves its collection record. The cache tables
+   * are never written here. The organization must own the conversation
+   * (directly, or through the conversation's multi-tenant job). An answer
+   * keeps at most CHAT_ANSWER_ROW_LIMIT rows: a write past it is refused
+   * whole. The rows expire 24 hours after the answer's first write, by the
+   * store's clock; an expired answer written to again by its own
+   * conversation starts over with a fresh expiry. A message id that already
+   * keeps rows for another conversation, organization or resource is
+   * refused, expired or not, and those rows are left alone.
+   */
+  appendChatAnswerRows(input: {
+    conversationId: string;
+    messageId: string;
+    tenantId: string;
+    resource: GraphCacheResourceKind;
+    /** Projected rows in display order. */
+    rows: unknown[];
+    record: ChatAnswerCollectionRecord;
+    /** When this slice was collected. Expiry is decided by the store's clock, never by this. */
+    collectedAt: string;
+  }): { rowCount: number } {
+    this.assertTenantWritable(input.tenantId, "chat answer rows");
+    this.assertConversationWritable(input.conversationId, "chat answer rows");
+    const collectedAt = utcIso(input.collectedAt);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!this.conversationBelongsToTenant(input.conversationId, input.tenantId)) {
+        throw new Error(`Conversation ${input.conversationId} does not belong to organization ${input.tenantId}; its answer rows were not written.`);
+      }
+      const now = utcIso();
+      let existing = this.db
+        .prepare(`SELECT conversation_id, tenant_id, resource, row_count, collected_at, expires_at FROM chat_answer_collections WHERE message_id = ?`)
+        .get(input.messageId) as { conversation_id: string; tenant_id: string; resource: string; row_count: number; collected_at: string; expires_at: string } | undefined;
+      if (existing && (existing.conversation_id !== input.conversationId || existing.tenant_id !== input.tenantId || existing.resource !== input.resource)) {
+        throw new Error(`Answer ${input.messageId} already keeps rows for another conversation, organization or resource.`);
+      }
+      if (existing && existing.expires_at <= now) {
+        this.db
+          .prepare(`DELETE FROM chat_answer_collections WHERE message_id = ? AND conversation_id = ? AND tenant_id = ?`)
+          .run(input.messageId, input.conversationId, input.tenantId);
+        existing = undefined;
+      }
+      const before = existing?.row_count ?? 0;
+      const rowCount = before + input.rows.length;
+      if (rowCount > CHAT_ANSWER_ROW_LIMIT) {
+        throw new Error(`An answer keeps at most ${CHAT_ANSWER_ROW_LIMIT.toLocaleString("en-US")} rows; this write would make ${rowCount.toLocaleString("en-US")}.`);
+      }
+      const firstCollectedAt = existing?.collected_at ?? collectedAt;
+      const expiresAt = existing?.expires_at ?? new Date(Date.parse(now) + CHAT_ANSWER_ROWS_TTL_MS).toISOString();
+      this.db
+        .prepare(
+          `INSERT INTO chat_answer_collections (message_id, conversation_id, tenant_id, resource, record_json, row_count, collected_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(message_id) DO UPDATE SET record_json = excluded.record_json, row_count = excluded.row_count`,
+        )
+        .run(input.messageId, input.conversationId, input.tenantId, input.resource, JSON.stringify(input.record), rowCount, firstCollectedAt, expiresAt);
+      const insert = this.db.prepare(
+        `INSERT INTO chat_answer_rows (
+          message_id, conversation_id, tenant_id, resource, graph_id, display_order, raw_json, search_text,
+          display_name, user_principal_name, operating_system, compliance_state, last_seen_at, refreshed_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      input.rows.forEach((source, index) => {
+        const row = withDerivedFields(input.resource, source);
+        const normalized = normalizeGraphObject(row);
+        insert.run(
+          input.messageId,
+          input.conversationId,
+          input.tenantId,
+          input.resource,
+          normalized.graphId,
+          before + index,
+          JSON.stringify(row) ?? "null",
+          normalized.searchText,
+          normalized.displayName,
+          normalized.userPrincipalName,
+          normalized.operatingSystem,
+          normalized.complianceState,
+          normalized.lastSeenAt,
+          collectedAt,
+        );
+      });
+      this.db.exec("COMMIT");
+      return { rowCount };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /** Removes one answer's collection and rows, so a new collection under the same message starts empty. */
+  resetChatAnswerRows(input: { tenantId: string; conversationId: string; messageId: string }): void {
+    this.db
+      .prepare(`DELETE FROM chat_answer_collections WHERE message_id = ? AND conversation_id = ? AND tenant_id = ?`)
+      .run(input.messageId, input.conversationId, input.tenantId);
+  }
+
+  /** One answer's collection record, or undefined when its rows are gone, expired or not this organization's and conversation's. */
+  getChatAnswerCollection(input: { tenantId: string; conversationId: string; messageId: string; now?: string }): (ChatAnswerCollectionRecord & {
+    conversationId: string;
+    tenantId: string;
+    resource: GraphCacheResourceKind;
+    rowCount: number;
+    collectedAt: string;
+    expiresAt: string;
+  }) | undefined {
+    const row = this.db
+      .prepare(`SELECT conversation_id, tenant_id, resource, record_json, row_count, collected_at, expires_at
+        FROM chat_answer_collections WHERE message_id = ? AND conversation_id = ? AND tenant_id = ? AND expires_at > ?`)
+      .get(input.messageId, input.conversationId, input.tenantId, utcIso(input.now)) as { conversation_id: string; tenant_id: string; resource: string; record_json: string; row_count: number; collected_at: string; expires_at: string } | undefined;
+    if (!row) return undefined;
+    return {
+      ...readJson<ChatAnswerCollectionRecord>(row.record_json, { askedInterval: { start: "", end: "" }, coveredInterval: null, knownRetentionDays: null, stopReason: null, interactiveOnly: false }),
+      conversationId: row.conversation_id,
+      tenantId: row.tenant_id,
+      resource: row.resource as GraphCacheResourceKind,
+      rowCount: row.row_count,
+      collectedAt: row.collected_at,
+      expiresAt: row.expires_at,
+    };
+  }
+
+  /**
+   * Exact counts over one answer's live rows with the same filter
+   * predicates as countGraphCache; with listLimit, the matching rows in
+   * display order. Undefined when the answer's rows are gone, expired or
+   * not this organization's and conversation's.
+   */
+  countChatAnswerRows(input: {
+    tenantId: string;
+    conversationId: string;
+    messageId: string;
+    filters?: GraphCacheQueryPredicate[];
+    groupBy?: string[];
+    listLimit?: number;
+    now?: string;
+  }): { total: number; groups: Record<string, Record<string, number>>; missing?: Record<string, number>; rows?: unknown[] } | undefined {
+    if (!this.getChatAnswerCollection(input)) return undefined;
+    const where: string[] = ["message_id = ?", "conversation_id = ?", "tenant_id = ?"];
+    const args: Array<string | number> = [input.messageId, input.conversationId, input.tenantId];
+    for (const predicate of input.filters ?? []) {
+      const built = buildGraphCachePredicateSql(predicate);
+      where.push(built.sql);
+      args.push(...built.args);
+    }
+    return this.countRowsWhere("chat_answer_rows", where, args, input.groupBy, input.listLimit, "display_order ASC");
+  }
+
+  /** Removes every answer's rows whose 24 hours have passed. Runs at store open and hourly. */
+  purgeExpiredChatAnswerRows(now?: string): number {
+    const result = this.db
+      .prepare(`DELETE FROM chat_answer_collections WHERE expires_at <= ?`)
+      .run(utcIso(now));
+    return Number(result.changes);
+  }
+
+  /**
+   * A conversation belongs to an organization when it is bound to it, or
+   * when its multi-tenant job resolved to it. A conversation with no
+   * organization yet belongs to none.
+   */
+  private conversationBelongsToTenant(conversationId: string, tenantId: string): boolean {
+    const row = this.db
+      .prepare("SELECT tenant_id, multi_tenant_job_id FROM chat_conversations WHERE id = ?")
+      .get(conversationId) as { tenant_id: string | null; multi_tenant_job_id: string | null } | undefined;
+    if (!row) return false;
+    if (row.tenant_id) return row.tenant_id === tenantId;
+    if (!row.multi_tenant_job_id) return false;
+    const job = this.db
+      .prepare("SELECT resolved_tenant_ids_json FROM multi_tenant_jobs WHERE id = ?")
+      .get(row.multi_tenant_job_id) as { resolved_tenant_ids_json: string } | undefined;
+    return Boolean(job) && readJson<string[]>(job!.resolved_tenant_ids_json, []).includes(tenantId);
   }
 
   /**
@@ -3888,6 +4118,47 @@ export class IntelligenceSqliteStore {
         updated_at TEXT NOT NULL
       );
 
+      -- One live collection behind one answer, and its record. Removed with
+      -- its conversation, with its organization, or once expires_at passes.
+      -- TODO(ugur): name of this record table (the rows table is chat_answer_rows).
+      CREATE TABLE IF NOT EXISTS chat_answer_collections (
+        message_id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
+        tenant_id TEXT NOT NULL,
+        resource TEXT NOT NULL,
+        record_json TEXT NOT NULL,
+        row_count INTEGER NOT NULL,
+        collected_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_chat_answer_collections_expiry
+        ON chat_answer_collections (expires_at);
+
+      -- Live rows of one answer, never written to the cache tables. The
+      -- columns match graph_resources so the cache's filter predicates read
+      -- them unchanged.
+      CREATE TABLE IF NOT EXISTS chat_answer_rows (
+        message_id TEXT NOT NULL REFERENCES chat_answer_collections(message_id) ON DELETE CASCADE,
+        conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
+        tenant_id TEXT NOT NULL,
+        resource TEXT NOT NULL,
+        graph_id TEXT NOT NULL,
+        display_order INTEGER NOT NULL,
+        raw_json TEXT NOT NULL,
+        search_text TEXT NOT NULL,
+        display_name TEXT,
+        user_principal_name TEXT,
+        operating_system TEXT,
+        compliance_state TEXT,
+        last_seen_at TEXT,
+        refreshed_at TEXT NOT NULL,
+        PRIMARY KEY (message_id, display_order)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_chat_answer_rows_conversation
+        ON chat_answer_rows (conversation_id);
+
       CREATE TABLE IF NOT EXISTS graph_resources (
         tenant_id TEXT NOT NULL,
         resource TEXT NOT NULL,
@@ -5006,6 +5277,16 @@ function graphCacheFieldSql(field: string): string {
     throw new Error(`Unsupported cache field: ${field}`);
   }
   return `json_extract(raw_json, '$.${normalized}')`;
+}
+
+/**
+ * A time as a UTC ISO string with milliseconds, the one format expires_at is
+ * stored in, so expiry compares as text and uses its index. Now when omitted.
+ */
+function utcIso(value?: string): string {
+  const ms = value === undefined ? Date.now() : Date.parse(value);
+  if (!Number.isFinite(ms)) throw new Error(`Not a readable time: ${value}`);
+  return new Date(ms).toISOString();
 }
 
 /** Fields read from a cache column rather than from the raw Graph JSON. */

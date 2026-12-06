@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it } from "node:test";
+import { describe, it, mock } from "node:test";
 
 import { IntelligenceSqliteStore } from "./sqlite-store.js";
 import {
@@ -1378,5 +1378,237 @@ describe("exact aggregate counts for how-many questions", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("temporary answer rows (chat_answer_rows)", () => {
+  const record = {
+    askedInterval: { start: "2026-11-06T00:00:00.000Z", end: "2026-12-06T00:00:00.000Z" },
+    coveredInterval: { start: "2026-11-29T00:00:00.000Z", end: "2026-12-06T00:00:00.000Z" },
+    knownRetentionDays: 7,
+    stopReason: "retention",
+    interactiveOnly: true,
+  };
+  const signIn = (index: number) => ({
+    id: `signin-${index}`,
+    userPrincipalName: `user${index % 37}@contoso.test`,
+    appDisplayName: index % 3 === 0 ? "Teams" : "Outlook",
+    createdDateTime: new Date(Date.parse("2026-12-05T00:00:00.000Z") - index * 60_000).toISOString(),
+    status: { errorCode: index % 5 === 0 ? 50126 : 0 },
+  });
+  const collectedAt = "2026-12-06T10:00:00.000Z";
+  const answer1 = { tenantId: "tenant-1", conversationId: "chat_1", messageId: "msg_1" };
+
+  async function withStore(run: (store: IntelligenceSqliteStore, dbPath: string) => void | Promise<void>): Promise<void> {
+    const dir = await mkdtemp(join(tmpdir(), "openadminos-answer-rows-"));
+    const dbPath = join(dir, "openadminos.db");
+    // The store's clock decides expiry; it starts at collectedAt.
+    mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.parse(collectedAt) });
+    const store = new IntelligenceSqliteStore(dbPath);
+    try {
+      await run(store, dbPath);
+    } finally {
+      store.close();
+      mock.timers.reset();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  function addAnswer(store: IntelligenceSqliteStore, conversationId: string, messageId: string, tenantId: string, count: number): void {
+    if (!store.getConversation(conversationId)) store.createConversation({ id: conversationId, title: "Sign-ins", tenantId, now: collectedAt });
+    store.appendChatAnswerRows({
+      conversationId, messageId, tenantId, resource: "signIns", record, collectedAt,
+      rows: Array.from({ length: count }, (_, index) => signIn(index)),
+    });
+  }
+
+  it("counts 12,000 live rows the same as the cache under the same filters, without writing the cache", async () => {
+    await withStore((store) => {
+      const rows = Array.from({ length: 12_000 }, (_, index) => signIn(index));
+      store.replaceGraphResources({ tenantId: "tenant-1", resource: "signIns", label: "Sign-ins", scopeSet: ["AuditLog.Read.All"], refreshedAt: collectedAt, rows });
+      const cacheRowsBefore = store.getLocalDataSummary().graphRowCount;
+      store.createConversation({ id: "chat_1", title: "Sign-ins", tenantId: "tenant-1", now: collectedAt });
+      // Written in two slices, as a live collection does.
+      store.appendChatAnswerRows({ conversationId: "chat_1", messageId: "msg_1", tenantId: "tenant-1", resource: "signIns", record, collectedAt, rows: rows.slice(0, 5_000) });
+      const { rowCount } = store.appendChatAnswerRows({ conversationId: "chat_1", messageId: "msg_1", tenantId: "tenant-1", resource: "signIns", record, collectedAt, rows: rows.slice(5_000) });
+      assert.equal(rowCount, 12_000);
+      assert.equal(store.getLocalDataSummary().graphRowCount, cacheRowsBefore, "a live write leaves graph_resources as it was");
+      assert.equal(store.getLocalDataSummary().chatAnswerRowCount, 12_000);
+
+      const filterSets = [
+        [],
+        [{ field: "status.errorCode", op: "neq" as const, value: 0 }],
+        [{ field: "createdDateTime", op: "gte" as const, value: "2026-12-01T00:00:00Z" }, { field: "appDisplayName", op: "eq" as const, value: "teams" }],
+        [{ field: "userPrincipalName", op: "contains" as const, value: "user1" }],
+      ];
+      for (const filters of filterSets) {
+        const cache = store.countGraphCache({ tenantId: "tenant-1", resource: "signIns", filters, groupBy: ["status.errorCode"] });
+        const live = store.countChatAnswerRows({ ...answer1, filters, groupBy: ["status.errorCode"], now: collectedAt });
+        assert.ok(live);
+        assert.ok(cache.total > 0);
+        assert.equal(live.total, cache.total, JSON.stringify(filters));
+        assert.deepEqual(live.groups, cache.groups);
+      }
+      const listed = store.countChatAnswerRows({ ...answer1, listLimit: 3, now: collectedAt });
+      assert.deepEqual(listed?.rows?.map((row) => (row as { id: string }).id), ["signin-0", "signin-1", "signin-2"], "rows list in display order");
+      const kept = store.getChatAnswerCollection({ ...answer1, now: collectedAt });
+      assert.equal(kept?.rowCount, 12_000);
+      assert.equal(kept?.stopReason, "retention");
+      assert.equal(kept?.expiresAt, "2026-12-07T10:00:00.000Z");
+    });
+  });
+
+  it("refuses a write that takes one answer past 100,000 rows", async () => {
+    await withStore((store) => {
+      addAnswer(store, "chat_1", "msg_1", "tenant-1", 1);
+      assert.throws(
+        () => store.appendChatAnswerRows({
+          conversationId: "chat_1", messageId: "msg_1", tenantId: "tenant-1", resource: "signIns", record, collectedAt,
+          rows: Array.from({ length: 100_000 }, (_, index) => ({ id: `extra-${index}` })),
+        }),
+        /at most 100,000 rows/,
+      );
+      assert.equal(store.getLocalDataSummary().chatAnswerRowCount, 1, "a refused write keeps nothing");
+      assert.equal(store.getChatAnswerCollection({ ...answer1, now: collectedAt })?.rowCount, 1);
+    });
+  });
+
+  it("removes the rows with their conversation, their organization and after 24 hours", async () => {
+    await withStore((store) => {
+      addAnswer(store, "chat_1", "msg_1", "tenant-1", 10);
+      addAnswer(store, "chat_2", "msg_2", "tenant-1", 10);
+      addAnswer(store, "chat_3", "msg_3", "tenant-2", 10);
+      store.deleteConversation("chat_1");
+      assert.equal(store.getChatAnswerCollection({ ...answer1, now: collectedAt }), undefined);
+      assert.equal(store.getLocalDataSummary().chatAnswerRowCount, 20);
+
+      store.purgeTenant("tenant-1");
+      assert.equal(store.getChatAnswerCollection({ tenantId: "tenant-1", conversationId: "chat_2", messageId: "msg_2", now: collectedAt }), undefined);
+      assert.equal(store.getLocalDataSummary().chatAnswerRowCount, 10, "another organization's rows stay");
+
+      assert.equal(store.countChatAnswerRows({ tenantId: "tenant-2", conversationId: "chat_3", messageId: "msg_3", now: "2026-12-07T10:00:00.000Z" }), undefined, "expired rows are not read before the purge");
+      assert.equal(store.purgeExpiredChatAnswerRows("2026-12-07T09:59:59.000Z"), 0);
+      assert.equal(store.purgeExpiredChatAnswerRows("2026-12-07T10:00:00.000Z"), 1);
+      assert.equal(store.getLocalDataSummary().chatAnswerRowCount, 0);
+    });
+  });
+
+  it("purges expired rows when the store opens, and keeps them in the database file Local reset removes", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "openadminos-answer-rows-open-"));
+    const dbPath = join(dir, "openadminos.db");
+    mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.parse(collectedAt) });
+    try {
+      const store = new IntelligenceSqliteStore(dbPath);
+      store.createConversation({ id: "chat_1", title: "Sign-ins", tenantId: "tenant-1", now: collectedAt });
+      store.appendChatAnswerRows({ conversationId: "chat_1", messageId: "msg_old", tenantId: "tenant-1", resource: "signIns", record, collectedAt, rows: [signIn(1)] });
+      // Two hours later, so only the first answer has expired 24 hours after it.
+      mock.timers.setTime(Date.parse(collectedAt) + 2 * 60 * 60 * 1000);
+      store.appendChatAnswerRows({ conversationId: "chat_1", messageId: "msg_new", tenantId: "tenant-1", resource: "signIns", record, collectedAt, rows: [signIn(2)] });
+      store.close();
+
+      const { DatabaseSync } = await import("node:sqlite");
+      const raw = new DatabaseSync(dbPath);
+      assert.equal((raw.prepare("SELECT COUNT(*) AS n FROM chat_answer_rows").get() as { n: number }).n, 2, "the rows live in openadminos.db");
+      raw.close();
+
+      mock.timers.setTime(Date.parse(collectedAt) + 25 * 60 * 60 * 1000);
+      const reopened = new IntelligenceSqliteStore(dbPath);
+      assert.equal(reopened.getChatAnswerCollection({ ...answer1, messageId: "msg_old" }), undefined);
+      assert.equal(reopened.getChatAnswerCollection({ ...answer1, messageId: "msg_new" })?.rowCount, 1);
+      assert.equal(reopened.getLocalDataSummary().chatAnswerRowCount, 1);
+      reopened.close();
+    } finally {
+      mock.timers.reset();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses rows for an organization that does not own the conversation and reads only the owner's", async () => {
+    await withStore((store) => {
+      store.createConversation({ id: "chat_1", title: "Sign-ins", tenantId: "tenant-1", now: collectedAt });
+      store.createConversation({ id: "chat_none", title: "No organization", tenantId: null, now: collectedAt });
+      const write = (conversationId: string, tenantId: string, messageId = "msg_x") => store.appendChatAnswerRows({
+        conversationId, messageId, tenantId, resource: "signIns", record, collectedAt, rows: [signIn(1)],
+      });
+      assert.throws(() => write("chat_1", "tenant-2"), /does not belong to organization tenant-2/, "first append for another organization");
+      assert.throws(() => write("chat_none", "tenant-1"), /does not belong/, "a conversation with no organization keeps no rows");
+      assert.equal(store.getLocalDataSummary().chatAnswerRowCount, 0);
+
+      addAnswer(store, "chat_1", "msg_1", "tenant-1", 5);
+      store.createConversation({ id: "chat_2", title: "Other", tenantId: "tenant-1", now: collectedAt });
+      for (const wrong of [{ tenantId: "tenant-2" }, { conversationId: "chat_2" }]) {
+        const query = { ...answer1, ...wrong, now: collectedAt };
+        assert.equal(store.getChatAnswerCollection(query), undefined, JSON.stringify(wrong));
+        assert.equal(store.countChatAnswerRows(query), undefined, JSON.stringify(wrong));
+      }
+      assert.equal(store.countChatAnswerRows({ ...answer1, now: collectedAt })?.total, 5);
+    });
+  });
+
+  it("starts an expired answer over on its next write, and resets one answer on request", async () => {
+    await withStore((store) => {
+      addAnswer(store, "chat_1", "msg_1", "tenant-1", 5);
+      const later = "2026-12-07T11:00:00.000Z";
+      mock.timers.setTime(Date.parse(later));
+      const { rowCount } = store.appendChatAnswerRows({ ...answer1, resource: "signIns", record, collectedAt: later, rows: [signIn(1), signIn(2)] });
+      assert.equal(rowCount, 2, "the expired rows were dropped, not appended to");
+      assert.equal(store.getChatAnswerCollection({ ...answer1, now: later })?.expiresAt, "2026-12-08T11:00:00.000Z");
+      assert.deepEqual(store.countChatAnswerRows({ ...answer1, listLimit: 5, now: later })?.rows?.map((row) => (row as { id: string }).id), ["signin-1", "signin-2"]);
+
+      store.resetChatAnswerRows(answer1);
+      assert.equal(store.getChatAnswerCollection({ ...answer1, now: later }), undefined);
+      assert.equal(store.appendChatAnswerRows({ ...answer1, resource: "signIns", record, collectedAt: later, rows: [signIn(3)] }).rowCount, 1);
+      assert.equal(store.getLocalDataSummary().chatAnswerRowCount, 1);
+    });
+  });
+
+  it("purges expired rows hourly while the store is open", async () => {
+    await withStore((store) => {
+      addAnswer(store, "chat_1", "msg_1", "tenant-1", 3);
+      mock.timers.tick(23 * 60 * 60 * 1000);
+      assert.equal(store.getLocalDataSummary().chatAnswerRowCount, 3);
+      mock.timers.tick(60 * 60 * 1000);
+      assert.equal(store.getLocalDataSummary().chatAnswerRowCount, 0, "the run at hour 24 removed them");
+    });
+  });
+
+  it("refuses a message id that keeps another conversation's rows and leaves them alone, whatever collectedAt says", async () => {
+    await withStore((store) => {
+      addAnswer(store, "chat_1", "msg_1", "tenant-1", 5);
+      store.createConversation({ id: "chat_b", title: "Other organization", tenantId: "tenant-2", now: collectedAt });
+      store.createConversation({ id: "chat_2", title: "Same organization", tenantId: "tenant-1", now: collectedAt });
+      const farFuture = "2030-01-01T00:00:00.000Z";
+      for (const [conversationId, tenantId] of [["chat_b", "tenant-2"], ["chat_2", "tenant-1"]] as const) {
+        assert.throws(
+          () => store.appendChatAnswerRows({ conversationId, tenantId, messageId: "msg_1", resource: "signIns", record, collectedAt: farFuture, rows: [signIn(99)] }),
+          /already keeps rows for another conversation/,
+          conversationId,
+        );
+        assert.equal(store.countChatAnswerRows({ ...answer1, now: collectedAt })?.total, 5, `${conversationId} left the rows alone`);
+      }
+      // The owner's own far-future collectedAt does not expire its live collection either.
+      const { rowCount } = store.appendChatAnswerRows({ ...answer1, resource: "signIns", record, collectedAt: farFuture, rows: [signIn(6)] });
+      assert.equal(rowCount, 6);
+      assert.equal(store.getChatAnswerCollection({ ...answer1, now: collectedAt })?.expiresAt, "2026-12-07T10:00:00.000Z");
+    });
+  });
+
+  it("keeps rows for an organization of the conversation's multi-tenant job", async () => {
+    await withStore(async (store, dbPath) => {
+      const { DatabaseSync } = await import("node:sqlite");
+      const raw = new DatabaseSync(dbPath);
+      raw.prepare(`INSERT INTO multi_tenant_jobs (id, prompt, tenant_scope_json, resolved_tenant_ids_json, provider_id, provider_name,
+        provider_is_local, status, preflight_json, progress_json, summary_json, comparisons_json, device_rows_json, assistant_text,
+        export_dossier_markdown, created_at, updated_at) VALUES ('job_1', 'p', '{}', '["tenant-1","tenant-2"]', 'ollama', 'Ollama', 1, 'ready',
+        '{}', '{}', '{}', '[]', '[]', '', '', ?, ?)`).run(collectedAt, collectedAt);
+      raw.close();
+      store.createConversation({ id: "chat_job", title: "Across organizations", tenantId: null, multiTenantJobId: "job_1", now: collectedAt });
+      const write = (tenantId: string, messageId: string) => store.appendChatAnswerRows({
+        conversationId: "chat_job", messageId, tenantId, resource: "signIns", record, collectedAt, rows: [signIn(1)],
+      });
+      assert.equal(write("tenant-2", "msg_t2").rowCount, 1);
+      assert.throws(() => write("tenant-3", "msg_t3"), /does not belong to organization tenant-3/);
+      assert.equal(store.countChatAnswerRows({ tenantId: "tenant-2", conversationId: "chat_job", messageId: "msg_t2", now: collectedAt })?.total, 1);
+    });
   });
 });
