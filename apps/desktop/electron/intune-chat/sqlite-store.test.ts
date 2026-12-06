@@ -40,6 +40,7 @@ describe("Intune Chat SQLite store", () => {
           { path: "deviceName", types: ["text"], filled: 1, values: ["LAPTOP-0"], counts: [1] },
           { path: "ipAddress", types: ["text"], filled: 1, values: ["10.0.0.1"], counts: [1] },
           { path: "operatingSystem", types: ["text"], filled: 1, values: ["Windows"], counts: [1] },
+          { path: "source", types: ["text"], filled: 1, values: ["1:2:3:4:5:6:7:8"], counts: [1] },
           { path: "tags", types: ["list"], filled: 1, values: ["00000000-1111-2222-3333-444444444444", "All"], counts: [1, 2] },
         ],
       };
@@ -50,6 +51,7 @@ describe("Intune Chat SQLite store", () => {
       const fields = new Map(store.graphCacheSchema("tenant-1", "managedDevices")?.fields.map(field => [field.path, field]));
       assert.deepEqual(fields.get("deviceName"), { path: "deviceName", types: ["text"], filled: 1 });
       assert.deepEqual(fields.get("ipAddress"), { path: "ipAddress", types: ["text"], filled: 1 });
+      assert.deepEqual(fields.get("source"), { path: "source", types: ["text"], filled: 1 });
       assert.deepEqual(fields.get("operatingSystem")?.values, ["Windows"]);
       assert.deepEqual([fields.get("tags")?.values, fields.get("tags")?.counts], [["All"], [2]]);
       store.close();

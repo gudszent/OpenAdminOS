@@ -1,3 +1,5 @@
+import { isIPv4, isIPv6 } from "node:net";
+
 import { tenantValueKindForKey } from "./tenant-values.js";
 
 /**
@@ -62,9 +64,6 @@ const ADDRESS_KEY = /(?:^ip|[a-z0-9](?:Ip|IP)|^ipv6|[a-z0-9]Ipv6|^mac|[a-z0-9](?
 const VERSION_KEY = /version$/i;
 
 const EMAIL_VALUE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const IPV4_VALUE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
-/** At least three colon-separated groups with a "::" or a group of three or more hex digits, so a time (10:30:00) does not match. */
-const IPV6_VALUE = /^(?=.*(?:::|[0-9a-f]{3}))(?:[0-9a-f]{0,4}:){2,7}[0-9a-f.]*$/i;
 const MAC_VALUE = /^[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5}$/i;
 const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -90,7 +89,7 @@ export function isIdentifyingField(path: string): boolean {
 function listableValues(path: string, values: ReadonlyArray<string | number | boolean>, counts: readonly number[]): Pick<CacheSchemaField, "values" | "counts" | "hasObjectIds"> {
   if (isIdentifyingField(path)) return {};
   const versionKey = VERSION_KEY.test(path.slice(path.lastIndexOf(".") + 1));
-  const address = (value: string) => EMAIL_VALUE.test(value) || IPV6_VALUE.test(value) || MAC_VALUE.test(value) || (!versionKey && IPV4_VALUE.test(value));
+  const address = (value: string) => EMAIL_VALUE.test(value) || isIPv6(value) || MAC_VALUE.test(value) || (!versionKey && isIPv4(value));
   if (values.some(value => typeof value === "string" && address(value))) return {};
   const kept = values.flatMap((value, index) => (typeof value === "string" && GUID.test(value) ? [] : [index]));
   return {

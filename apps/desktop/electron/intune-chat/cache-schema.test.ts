@@ -76,7 +76,7 @@ describe("cache schema", () => {
   it("keeps IPv6, MAC, people references, coordinates and object IDs out of value lists", () => {
     const guid = (n: number) => `0000000${n}-1111-2222-3333-444444444444`;
     const row = (n: number) => ({
-      ipAddressFromResourceProvider: `2001:db8::${n}`, origin: `fe80::1:${n}`,
+      ipAddressFromResourceProvider: `2001:db8::${n}`, origin: `fe80::1:${n}`, source: `1:2:3:4:5:6:7:${n}`,
       hardwareInformation: { wifiMac: `00:1a:2b:3c:4d:5${n}`, port: `AA-BB-CC-DD-EE-0${n}` },
       owner: `Owner ${n}`, manager: { displayName: `Boss ${n}` }, deviceOwner: `Person ${n}`, onPremisesSid: `S-1-5-21-${n}`,
       membershipRule: `(user.userPrincipalName -eq "u${n}@contoso.example")`, faxNumber: `+36 1 ${n}`,
@@ -85,7 +85,7 @@ describe("cache schema", () => {
       agentVersion: `1.409.12${n}.0`, startTime: `10:3${n}:00`,
     });
     const byPath = new Map(buildCacheSchema([row(0), row(1)]).fields.map(field => [field.path, field]));
-    for (const path of ["ipAddressFromResourceProvider", "origin", "hardwareInformation.wifiMac", "hardwareInformation.port", "owner", "deviceOwner",
+    for (const path of ["ipAddressFromResourceProvider", "origin", "source", "hardwareInformation.wifiMac", "hardwareInformation.port", "owner", "deviceOwner",
       "onPremisesSid", "membershipRule", "faxNumber", "location.geoCoordinates.latitude", "location.geoCoordinates.longitude",
       "location.geoCoordinates.altitude", "conditions.users.excludeUsers"]) {
       assert.equal(byPath.get(path)?.values, undefined, path);
