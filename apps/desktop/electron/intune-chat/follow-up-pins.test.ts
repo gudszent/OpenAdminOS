@@ -207,6 +207,36 @@ describe("follow-ups on pinned ids", () => {
     });
   });
 
+  it("keeps the earlier list when a later turn reads only a page of the same set (e2e round 2, D6)", async () => {
+    await withHarness(async ({ store, cache, loop }) => {
+      loop("count_cached", { resource: "users", where: { department: "Sales" }, list: true }, "Five users are in Sales.");
+      const first = await send(store, "Which users are in the Sales department?");
+      loop("query_cache", { resource: "users", where: { department: "Sales" }, limit: 3 }, "Five users, all in Sales.");
+      await send(store, "Summarize that answer", first.conversation.id);
+      const stored = readChatResultContext(cache, first.conversation.id, tenant.id)!;
+      assert.deepEqual(stored.ids, ["user-1", "user-2", "user-3", "user-4", "user-5"]);
+      assert.equal(stored.partOfMatch, undefined);
+    });
+  });
+
+  it("a page of the earlier list keeps it only when the question does not name the rows (review of D6)", async () => {
+    await withHarness(async ({ store, cache, loop }) => {
+      loop("count_cached", { resource: "users", where: { department: "Sales" }, list: true }, "Five users are in Sales.");
+      const first = await send(store, "Which users are in the Sales department?");
+      const five = ["user-1", "user-2", "user-3", "user-4", "user-5"];
+      // "The next two" of the same list: a page of rows the list holds, with no noun of its own.
+      loop("query_cache", { resource: "users", where: { department: "Sales" }, offset: 3, limit: 2 }, "User 4 and User 5.");
+      await send(store, "Show the next 2", first.conversation.id);
+      assert.deepEqual(readChatResultContext(cache, first.conversation.id, tenant.id)!.ids, five);
+      // A question that names the rows asks for a new list, though its page is of the same set.
+      loop("query_cache", { resource: "users", where: { department: "Sales" }, limit: 3 }, "User 1, User 2 and User 3.");
+      await send(store, "Show 3 Sales users", first.conversation.id);
+      const replaced = readChatResultContext(cache, first.conversation.id, tenant.id)!;
+      assert.deepEqual(replaced.ids, ["user-1", "user-2", "user-3"]);
+      assert.equal(replaced.partOfMatch, true);
+    });
+  });
+
   it("re-reads over 500 rows and always says so", async () => {
     await withHarness(async ({ store, cache, calls, loop, seed }) => {
       seed("managedDevices", Array.from({ length: 501 }, (_, i) => device(i + 1)));

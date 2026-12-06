@@ -293,6 +293,15 @@ export interface RunAgenticChatInput {
   llm: RunLlmApi;
   tools: IntuneChatToolContext;
   plannedResources: GraphCacheResourceKind[];
+  /**
+   * Resources an earlier answer kept from the model, which a question that does not name them leaves kept (owner
+   * decision 2026-12-06): every list read of them reaches the model as metadata only, with no table, and a breakdown
+   * as for a large read. Reported through onEarlierWithheld.
+   */
+  earlierWithheld?: ReadonlySet<GraphCacheResourceKind>;
+  onEarlierWithheld?: (resource: GraphCacheResourceKind) => void;
+  /** What the earlier answer covered that the cache does not (a live collection's window), said to the model each turn. */
+  earlierNote?: string;
   agentSuggestions: IntuneChatAgentSuggestion[];
   generatedAt: string;
   maxTokens: number;
@@ -1122,13 +1131,15 @@ export async function runAgenticChat(
       // After a large verdict, no later list read of that resource in this run reaches the model with rows, in any
       // shape or with any conditions (sorted, paged, grouped, rewritten, wider or narrower).
       const earlier = largeReads.has(listed.key);
+      // Kept from the model since an earlier answer: no rows, no table, and no code answer here.
+      const carried = !earlier && Boolean(input.earlierWithheld?.has(listed.resource));
       let size: ReturnType<typeof resultSize> = { large: false };
       let covered = false;
       const livePin = livePinned(input.tools, listed.resource);
       let rowTokens = 0;
       let rowTokenLimit: number | undefined;
       // A zero or a result the tool corrected (cachedValues, correctedCount, widerMatches) needs the model's reading.
-      if (!earlier && listed.plainList && listed.total > 0 && !listed.corrections) {
+      if (!earlier && !carried && listed.plainList && listed.total > 0 && !listed.corrections) {
         const question = input.adminQuestion ?? input.question;
         // Rule (a): the call's conditions, in the where or the filters form, cover the whole question.
         // Under a live pin the pointing words are not a condition, as in the answer pack.
@@ -1152,9 +1163,10 @@ export async function runAgenticChat(
         // code with its table, and no row reaches the model (owner decision 2, 2026-12-06).
         if (livePin && covered) size = { large: true, reason: size.large ? size.reason : "incomplete" };
       }
-      if (earlier || size.large) {
+      if (earlier || carried || size.large) {
         large = true;
         largeReads.add(listed.key);
+        if (carried) input.onEarlierWithheld?.(listed.resource);
         const metadata = {
           rowCount: listed.total,
           complete: listed.complete,
@@ -1162,10 +1174,12 @@ export async function runAgenticChat(
           fieldNames: listed.fieldNames,
           queryDescription: `${action.tool} on ${listed.resource}${listed.conditions ? ` where ${listed.conditions}` : ", no filter"}`,
         };
-        const tableShown = listed.attachTable();
+        // A read kept since an earlier answer shows no table: the page it read was never shown, so nothing is pinned.
+        if (carried) input.tools.forgetListing?.(listed.resource);
+        const tableShown = carried ? false : listed.attachTable();
         observed = largeResultObservation(metadata, { table: tableShown });
-        writeChatDebugEntry({ kind: "large-result", iteration, reason: earlier ? "judged large earlier in this answer" : size.large ? size.reason : undefined, rowCount: listed.total, rowTokens, rowTokenLimit, tableShown });
-        if (!earlier && invalidQueries.size === 0 && [...required].every(id => attemptedServers.has(id))) {
+        writeChatDebugEntry({ kind: "large-result", iteration, reason: earlier ? "judged large earlier in this answer" : carried ? "kept from the model since an earlier answer" : size.large ? size.reason : undefined, rowCount: listed.total, rowTokens, rowTokenLimit, tableShown });
+        if (!earlier && !carried && invalidQueries.size === 0 && [...required].every(id => attemptedServers.has(id))) {
           const label = GRAPH_CACHE_RESOURCES.find(entry => entry.resource === listed.resource)?.label ?? listed.resource;
           // Rows the comparison left out for want of a value are said, without names: these rows stay with the table.
           const answer = largeResultAnswer({ label: livePin ? `${label} of the earlier list` : label, filters: listed.filters, metadata, more: missingValueLines(execution.result, { names: false }), collected: livePin });
@@ -1178,7 +1192,9 @@ export async function runAgenticChat(
     if (!large && !listed && !live && action.tool === "count_cached" && !execution.trace.error && !input.voice) {
       const resource = cacheToolResource(action.tool, action.params);
       // An earlier answer's live rows were large: their breakdowns follow the same group-key rule.
-      if (resource && (largeReads.has(resource) || livePinned(input.tools, resource))) {
+      const carried = Boolean(resource && !largeReads.has(resource) && input.earlierWithheld?.has(resource));
+      if (resource && (largeReads.has(resource) || livePinned(input.tools, resource) || carried)) {
+        if (carried) input.onEarlierWithheld?.(resource);
         observed = withoutRowValues(input.tools, resource, observed);
         // The nudge reads what the model reads: no pointer to names or values withheld from it.
         missedValues = missedValuesNudge(observed as MissedValuesRead);
@@ -1837,6 +1853,7 @@ function agenticSystemParts(input: RunAgenticChatInput, questionKind: IntuneChat
   const notes = [
     docsIndexInPlay ? "Local docs index (on this device): Intune, Entra and Defender documentation passages, numbered in the prompt. It is loaded when no installed server covers the question, or when the servers chosen for it did not answer." : "",
     missing.length > 0 ? `Call ${missing.join(" and ")} before you answer: it is the source chosen for this question.` : "",
+    docsOnly || input.noTenant ? "" : input.earlierNote ?? "",
     docsOnly || input.noTenant ? "" : termLinks(input.adminQuestion ?? input.question, plannedDateFields(input)),
     // A small model answered "which users" with the counts alone, although the rows were in the result.
     !docsOnly && !input.noTenant && input.providerIsLocal && questionShape(input.adminQuestion ?? input.question).listRows ? "The question asks which ones: name every matching row in the answer, not only how many." : "",

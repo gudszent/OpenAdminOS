@@ -2316,6 +2316,11 @@ export class IntuneChatService {
     const referenced = followUp && !checks && !structured && !planned.hasWriteIntent ? followUpReference({ question: content, generatedAt: now, ...(followUp.result ? { previous: followUp.result } : {}), ...(followUp.previousQuestion ? { previousQuestion: followUp.previousQuestion } : {}), earlierShowedRows: earlierAnswerShowedRows(history) }) : undefined;
     const reference = liveRowsKept(store, tenant.id, referenced);
     const pin = reference?.kind === "pin" ? reference : undefined;
+    // Rows an earlier answer kept from the model stay kept for a question that does not name them, and what that
+    // answer collected live is said to the model; the earlier resources this turn read and kept are in earlierKept.
+    const carried = carriedWithheldRows(followUp ? history : [], content, reference);
+    const earlierNote = earlierLiveNote(followUp?.result, pin);
+    const earlierKept = new Set<GraphCacheResourceKind>();
     if (pin && !planned.resources.includes(pin.context.resource)) planned.resources = [...planned.resources, pin.context.resource];
     // Whether the answer read the pinned rows: through a tool (withPinnedRows) or in the answer pack.
     const pinUse = { tools: false, pack: false };
@@ -2605,7 +2610,7 @@ export class IntuneChatService {
           });
           model = completion.model;
           return completion.text.trim();
-        }, buildAnswerPrompt(answerPack, documentation));
+        }, withEarlierNote(buildAnswerPrompt(answerPack, documentation), earlierNote));
         engineNotice = notice;
         finishAnswerStep({ passages: documentation.length, tenantContext: planned.resources.length > 0 });
         // The answer was written from the computed result, so a follow-up may narrow it.
@@ -2657,6 +2662,9 @@ export class IntuneChatService {
               llm,
               tools: pinnedTools({ ...this.buildChatToolContext(tenant), ...(liveSignIns ? { liveSignIns } : {}), ...mcp, tenantObservations, attachTable: loopAttachTable, noteCacheList: () => { usedCacheList = true; }, noteTableOmission: (note) => tableNotices.add(note), noteListing: (listing) => { listings.push(listing); }, forgetListing: forgetRows }, pin, () => { pinUse.tools = true; }),
               plannedResources: planned.resources,
+              earlierWithheld: carried,
+              onEarlierWithheld: (resource: GraphCacheResourceKind) => { earlierKept.add(resource); },
+              ...(earlierNote ? { earlierNote } : {}),
               smallTalk: isSmallTalk(content),
               agentSuggestions,
               generatedAt: answerGeneratedAt,
@@ -2675,7 +2683,7 @@ export class IntuneChatService {
             // this request, and an unreachable provider did not attempt the tool loop.
             if (agentic.ok || (agentic.reason !== "provider-unavailable" && agentic.reason !== "context-limit")) recordAgenticOutcome(providerId, selectedModel ?? llm.defaultModel, agentic.ok, agentic.ok ? undefined : agentic.failureReason);
             if (agentic.ok) {
-              assistantContent = agentic.answer;
+              assistantContent = withEarlierKeptNotes(agentic.answer, earlierKept);
               modelFollowUps = agentic.followUps ?? [];
               modelTitle = agentic.title;
               documentationSources = agentic.documentationSources ?? [];
@@ -2787,7 +2795,7 @@ export class IntuneChatService {
       }),
       ...(toolTrace && toolTrace.length > 0 ? { toolTrace } : {}),
       ...(dataTables.length ? { dataTables } : {}),
-      ...(assistantStatus === "completed" ? { cacheRows: cacheRowUse({ pack: packRowUse, dataTables, unseenTables, toolTrace, forgotten }) } : {}),
+      ...(assistantStatus === "completed" ? { cacheRows: cacheRowUse({ pack: packRowUse, dataTables, unseenTables, toolTrace, forgotten: new Set([...forgotten, ...earlierKept]) }) } : {}),
       agentSuggestions,
       ...(assistantError ? { error: assistantError } : {}),
     };
@@ -2801,7 +2809,7 @@ export class IntuneChatService {
     }
     store.touchConversation(conversation.id, this.answeredChatTitle(conversation.id, newConversationTitle, modelTitle), assistantMessage.createdAt);
     // The next question can narrow this answer's computed result; any other answer clears it.
-    if (followUp) store.setChatResultContext(conversation.id, answered ? nextResultContext(store, { tenantId: tenant.id, question: content, computedAt: assistantMessage.createdAt, computed: computedShown ? computed : undefined, listings: usedDeterministic ? [] : listings, pin }) : undefined, assistantMessage.createdAt);
+    if (followUp) store.setChatResultContext(conversation.id, answered ? nextResultContext(store, { tenantId: tenant.id, question: content, computedAt: assistantMessage.createdAt, computed: computedShown ? computed : undefined, listings: usedDeterministic ? [] : listings, pin, previous: followUp.result, kept: new Set([...earlierKept, ...packRowUse.withheld.filter((resource) => carried.has(resource))]) }) : undefined, assistantMessage.createdAt);
 
     if (!noTenant) {
       await this.maybeCreateSelfTrainingSuggestionFromChat({
@@ -3010,6 +3018,11 @@ export class IntuneChatService {
     const referenced = followUp && !checks && !structured && !planned.hasWriteIntent ? followUpReference({ question: content, generatedAt: now, ...(followUp.result ? { previous: followUp.result } : {}), ...(followUp.previousQuestion ? { previousQuestion: followUp.previousQuestion } : {}), earlierShowedRows: earlierAnswerShowedRows(history) }) : undefined;
     const reference = liveRowsKept(store, tenant.id, referenced);
     const pin = reference?.kind === "pin" ? reference : undefined;
+    // Rows an earlier answer kept from the model stay kept for a question that does not name them, and what that
+    // answer collected live is said to the model; the earlier resources this turn read and kept are in earlierKept.
+    const carried = carriedWithheldRows(followUp ? history : [], content, reference);
+    const earlierNote = earlierLiveNote(followUp?.result, pin);
+    const earlierKept = new Set<GraphCacheResourceKind>();
     if (pin && !planned.resources.includes(pin.context.resource)) planned.resources = [...planned.resources, pin.context.resource];
     // Whether the answer read the pinned rows: through a tool (withPinnedRows) or in the answer pack.
     const pinUse = { tools: false, pack: false };
@@ -3558,7 +3571,7 @@ export class IntuneChatService {
         const finishAnswerStep = startAnswerStep(steps, answerModel);
         const overhead = Buffer.byteLength(buildAnswerPrompt("", documentation)) + Buffer.byteLength(system);
         if (options.voice) answerPack = compactVoiceAnswerPack(answerPack, voiceByteLimit - overhead);
-        const prompt = buildAnswerPrompt(answerPack, documentation);
+        const prompt = withEarlierNote(buildAnswerPrompt(answerPack, documentation), earlierNote);
         if (options.voice) assertVoicePromptBudget(system, prompt, voiceByteLimit);
         // An answer that only promises work is asked again, at most twice; the last answer is kept.
         let attemptPrompt = prompt;
@@ -3650,6 +3663,9 @@ export class IntuneChatService {
               tools: pinnedTools({ ...this.buildChatToolContext(tenant, options.signal), ...(liveSignIns ? { liveSignIns } : {}), webSearch: options.webSearch, ...mcp, tenantObservations, attachTable: loopAttachTable, noteCacheList: () => { usedCacheList = true; }, noteTableOmission: (note) => tableNotices.add(note), noteListing: (listing) => { listings.push(listing); }, forgetListing: forgetRows }, pin, () => { pinUse.tools = true; }),
               ...(options.voice ? { voice: true, promptByteLimit: voiceByteLimit, observationCharBudget: 6000, ...(voiceProfile ? { voiceProfile } : {}) } : {}),
               plannedResources: planned.resources,
+              earlierWithheld: carried,
+              onEarlierWithheld: (resource: GraphCacheResourceKind) => { earlierKept.add(resource); },
+              ...(earlierNote ? { earlierNote } : {}),
               smallTalk: isSmallTalk(content),
               agentSuggestions: options.voice ? [] : agentSuggestions,
               generatedAt: answerGeneratedAt,
@@ -3734,7 +3750,7 @@ export class IntuneChatService {
                   schedule: store.getGraphCacheRefreshSchedule(tenant.id),
                 },
               });
-              assistantContent = relabelUnverifiedLearn(agentic.answer.trim(), learnAnswered(agentic.toolTrace));
+              assistantContent = withEarlierKeptNotes(relabelUnverifiedLearn(agentic.answer.trim(), learnAnswered(agentic.toolTrace)), earlierKept);
               emitDelta(assistantContent);
             } else {
               if (options.webSearch || options.voice || (!provider.isLocal && !roadmapQuestion)) {
@@ -3956,7 +3972,7 @@ export class IntuneChatService {
       }),
       ...(toolTrace && toolTrace.length > 0 ? { toolTrace } : {}),
       ...(dataTables.length ? { dataTables } : {}),
-      ...(assistantStatus === "completed" ? { cacheRows: cacheRowUse({ pack: packRowUse, dataTables, unseenTables, toolTrace, forgotten }) } : {}),
+      ...(assistantStatus === "completed" ? { cacheRows: cacheRowUse({ pack: packRowUse, dataTables, unseenTables, toolTrace, forgotten: new Set([...forgotten, ...earlierKept]) }) } : {}),
       agentSuggestions,
       ...(assistantError ? { error: assistantError } : {}),
     };
@@ -3970,7 +3986,7 @@ export class IntuneChatService {
     }
     store.touchConversation(conversation.id, this.answeredChatTitle(conversation.id, newConversationTitle, modelTitle), assistantMessage.createdAt);
     // The next question can narrow this answer's computed result; any other answer clears it.
-    if (followUp) store.setChatResultContext(conversation.id, answered ? nextResultContext(store, { tenantId: tenant.id, question: content, computedAt: assistantMessage.createdAt, computed: computedShown ? computed : undefined, listings: usedDeterministic ? [] : listings, pin }) : undefined, assistantMessage.createdAt);
+    if (followUp) store.setChatResultContext(conversation.id, answered ? nextResultContext(store, { tenantId: tenant.id, question: content, computedAt: assistantMessage.createdAt, computed: computedShown ? computed : undefined, listings: usedDeterministic ? [] : listings, pin, previous: followUp.result, kept: new Set([...earlierKept, ...packRowUse.withheld.filter((resource) => carried.has(resource))]) }) : undefined, assistantMessage.createdAt);
 
     if (!noTenant) {
       await this.maybeCreateSelfTrainingSuggestionFromChat({
@@ -5307,9 +5323,7 @@ async function packResultSize(input: {
     // Rows kept from the model stay kept for a question that does not name them itself ("Summarize that answer"), and
     // within this turn. A question that names the resource is the separate request the large answer asked for: it is
     // judged fresh below, and a fresh verdict carries no earlier mark forward.
-    // A question names the rows by a noun ("sign-ins") or by a term that stands for them ("guests", "managed identities").
-    const named = questionNamesResource(input.question, resource)
-      || knownTerms(input.question).some((term) => term.resource === resource && term.rows && !term.undecided);
+    const named = questionNamesRows(input.question, resource);
     const sameTurn = input.turnWithheld.has(resource);
     if ((sameTurn || (afterLarge && !named)) && !pin && !coveredSmall) {
       result.withheld.push(resource);
@@ -5359,10 +5373,67 @@ function forgetListings(listings: ChatListing[], resource: GraphCacheResourceKin
 /** The rows the next question can narrow: the computed result shown, or the list the loop showed; none otherwise. */
 function nextResultContext(
   store: IntelligenceSqliteStore,
-  input: { tenantId: string; question: string; computedAt: string; computed: ComputedResult | undefined; listings: readonly ChatListing[]; pin: Extract<FollowUpReference, { kind: "pin" }> | undefined },
+  input: {
+    tenantId: string; question: string; computedAt: string; computed: ComputedResult | undefined; listings: readonly ChatListing[]; pin: Extract<FollowUpReference, { kind: "pin" }> | undefined;
+    /** The list the earlier answer left for "these". */
+    previous?: ChatResultContext | undefined;
+    /** Resources whose rows this turn read and kept from the model because an earlier answer kept them. */
+    kept?: ReadonlySet<GraphCacheResourceKind>;
+  },
 ): ChatResultContext | undefined {
   if (input.computed) return chatResultContextFor(input.computed, { tenantId: input.tenantId, question: input.question, computedAt: input.computedAt, revision: chatResultRevision(store, input.tenantId, input.computed.resource) });
-  return listingContext({ tenantId: input.tenantId, question: input.question, computedAt: input.computedAt, listings: input.listings, ...(input.pin ? { pinned: { resource: input.pin.context.resource, ids: input.pin.ids } } : {}) });
+  const next = listingContext({ tenantId: input.tenantId, question: input.question, computedAt: input.computedAt, listings: input.listings, ...(input.pin ? { pinned: { resource: input.pin.context.resource, ids: input.pin.ids } } : {}) });
+  const previous = input.previous;
+  if (!previous || input.pin) return next;
+  // A turn that read the earlier list's rows and kept them from the model showed no new list: "these" still means it.
+  if (!next && input.kept?.has(previous.resource)) return previous;
+  // A page of rows the larger earlier list already holds ("Summarize that answer" read its first 25 rows) is not a new
+  // list the admin saw: the earlier list stays (e2e round 2, D6). A question that names the rows asks for a new list.
+  const previousIds = new Set(previous.ids ?? []);
+  const sameSet = next && next.resource === previous.resource && JSON.stringify(next.filters) === JSON.stringify(previous.filters)
+    && (next.live?.messageId ?? "") === (previous.live?.messageId ?? "")
+    && Boolean(previous.ids && next.ids?.length && next.ids.every((id) => previousIds.has(id)))
+    && !questionNamesRows(input.question, previous.resource);
+  if (sameSet && next.partOfMatch && next.total < previous.total) return previous;
+  return next;
+}
+
+/**
+ * The resources whose rows the last answer kept from the model and that stay kept in this turn (owner decision
+ * 2026-12-06): a question that names them is the separate request the large answer asked for, and a "these"
+ * follow-up on the earlier rows is one too, so neither carries the mark.
+ */
+function carriedWithheldRows(history: readonly IntuneChatMessage[], question: string, reference: FollowUpReference | undefined): ReadonlySet<GraphCacheResourceKind> {
+  if (reference) return new Set();
+  return new Set([...earlierWithheldRows(history)].filter((resource) => !questionNamesRows(question, resource)));
+}
+
+/** A question names the rows by a noun ("sign-ins") or by a term that stands for them ("guests", "managed identities"). */
+function questionNamesRows(question: string, resource: GraphCacheResourceKind): boolean {
+  return questionNamesResource(question, resource)
+    || knownTerms(question).some((term) => term.resource === resource && term.rows && !term.undecided);
+}
+
+/** The code line for rows a turn read and kept from the model because an earlier answer kept them. */
+function withEarlierKeptNotes(answer: string, kept: ReadonlySet<GraphCacheResourceKind>): string {
+  if (!answer.trim() || !kept.size) return answer;
+  // TODO(ugur): copy for rows kept from the model since the earlier answer (same line as the answer pack's).
+  const notes = [...kept].map((resource) => `The ${GRAPH_CACHE_RESOURCES.find((entry) => entry.resource === resource)?.label ?? resource} rows behind the earlier answer were not given to the model. To have them analysed, ask about them in a question of their own.`);
+  return [answer, ...notes].join("\n\n");
+}
+
+/**
+ * What the model is told about an earlier answer that collected sign-ins live: the window that collection covered,
+ * which the cached sign-in logs do not (e2e round 2, S3). A follow-up pinned on those rows reads it from its tools.
+ */
+function earlierLiveNote(previous: ChatResultContext | undefined, pin: Extract<FollowUpReference, { kind: "pin" }> | undefined): string | undefined {
+  const live = previous?.live;
+  if (!live || pin) return undefined;
+  return `The earlier answer did not read the cache: its sign-ins were collected live from Microsoft Graph. ${live.coverage} When you describe that answer, state the window it covered. The cached sign-in logs cover only the last ${GRAPH_CACHE_LOG_WINDOW_DAYS} days; that does not change what the earlier answer covered.`;
+}
+
+function withEarlierNote(prompt: string, note: string | undefined): string {
+  return note ? `${prompt}\n\n${note}` : prompt;
 }
 
 /** Whether an answer read tenant data: a tenant or mixed kind, a Graph refresh, or a tenant tool call. */

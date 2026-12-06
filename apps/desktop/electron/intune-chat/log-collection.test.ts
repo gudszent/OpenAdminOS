@@ -1040,6 +1040,19 @@ describe("live sign-ins in Chat (sentinel, Stop, one collection per answer)", ()
     });
   });
 
+  it("'Summarize that answer' after a live answer tells the model the collected window, not the 7-day cache (e2e round 2, S3)", async () => {
+    await withChatApp(LOCAL, "always-agentic", async ({ store, prompts, script }) => {
+      script([{ kind: "tenant", sources: [], tool: "count_cached", params: failedThirtyDaysCount }, { final: true, answer: "Model answer." }]);
+      const first = await store.sendIntuneChatMessage({ content: "How many sign-ins failed in the last 30 days?" });
+      script([{ kind: "tenant", sources: [], tool: "count_cached", params: { resource: "signIns", where: { "status.errorCode": { neq: 0 } } } }, { final: true, answer: "Twelve failed." }]);
+      const before = prompts.length;
+      await store.sendIntuneChatMessage({ content: "Summarize that answer", conversationId: first.conversation.id });
+      const turn = prompts.slice(before);
+      assert.ok(turn.length >= 2);
+      for (const prompt of turn) assert.match(prompt, /The earlier answer did not read the cache: its sign-ins were collected live from Microsoft Graph\. The earlier count of 12 sign-ins, collected live for that answer\. Interactive sign-ins collected live from \d{1,2} \w{3} to \d{1,2} \w{3}\..*When you describe that answer, state the window it covered\./s);
+    });
+  });
+
   it("a zero on a live answer's pinned rows describes the collected window, not the 7-day cache (e2e D5)", async () => {
     await withChatApp(LOCAL, "always-agentic", async ({ store, prompts, script }) => {
       script([{ kind: "tenant", sources: [], tool: "count_cached", params: failedThirtyDays }, { final: true, answer: "Model answer." }]);

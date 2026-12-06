@@ -432,6 +432,55 @@ describe("large results never reach a model request (sentinel)", () => {
       });
     });
   }
+  for (const c of cases) it(`${c.name}: "Summarize that answer" keeps the rows from the model and the earlier list for "these" (e2e round 2, D6)`, async () => {
+    await withApp(c, async ({ store, prompts, script }) => {
+      const consent = c.provider.local ? {} : { hostedProviderConsent: { tenantId: tenant.id, providerId: c.provider.id, model: c.provider.model, acknowledgedAt: new Date().toISOString() } };
+      script([{ kind: "tenant", sources: [], tool: "count_cached", params: c.call }, { final: true, answer: "Model answer." }]);
+      const first = await store.sendIntuneChatMessage({ content: c.question, ...consent });
+      assert.match(first.assistantMessage.content, c.answer);
+      // The follow-up names no resource and reads a 25-row page of every row, the first ones carrying sentinels.
+      script([
+        { kind: "tenant", sources: [], tool: "query_cache", params: { resource: c.resource, limit: 25 } },
+        { tool: "count_cached", params: { resource: c.resource, groupBy: c.resource === "users" ? "userPrincipalName" : "appDisplayName" } },
+        { final: true, answer: "That answer listed 30 rows." },
+      ]);
+      const before = prompts.length;
+      const second = (await store.streamIntuneChatMessage({ content: "Summarize that answer", conversationId: first.conversation.id, ...consent }, () => {})).assistantMessage;
+      assert.equal(second.status, "completed", second.content);
+      assert.ok(prompts.length > before + 1, "the model read both results");
+      for (const prompt of prompts) assert.doesNotMatch(prompt, SENTINEL);
+      assert.match(second.content, /^That answer listed 30 rows\.\n\nThe .+ rows behind the earlier answer were not given to the model\./);
+      assert.equal(second.dataTables, undefined, "no table of the page");
+      // "These" still means the 30 rows of the first answer, not the page the summary read.
+      script([{ kind: "tenant", sources: [], tool: "count_cached", params: { resource: c.resource } }, { final: true, answer: "Counted." }]);
+      const third = prompts.length;
+      await store.streamIntuneChatMessage({ content: "How many of these are there?", conversationId: first.conversation.id, ...consent }, () => {});
+      assert.ok(prompts.slice(third).some((prompt) => /"pinnedRows":30\b/.test(prompt)), "the follow-up read the 30 pinned rows");
+    });
+  });
+
+  it("the earlier answer's mark expires after a turn that read nothing of it: a later read gets rows as usual (review of D6)", async () => {
+    await withApp(cases[0]!, async ({ store, prompts, script }) => {
+      const c = cases[0]!;
+      script([{ kind: "tenant", sources: [], tool: "count_cached", params: c.call }, { final: true, answer: "Model answer." }]);
+      const first = await store.sendIntuneChatMessage({ content: c.question });
+      assert.match(first.assistantMessage.content, c.answer);
+      // A question on another resource reads no users.
+      const cache = (store as unknown as { requireIntelligenceStore(): IntelligenceSqliteStore }).requireIntelligenceStore();
+      cache.replaceGraphResources({ tenantId: tenant.id, resource: "groups", label: "groups", scopeSet: [...GRAPH_CACHE_RESOURCES.find((entry) => entry.resource === "groups")!.scopes], refreshedAt: new Date().toISOString(), rows: [{ id: "g-1", displayName: "Legal team", securityEnabled: true }] });
+      script([{ kind: "tenant", sources: [], tool: "count_cached", params: { resource: "groups" } }, { final: true, answer: "One group." }]);
+      const second = await store.sendIntuneChatMessage({ content: "How many groups are there?", conversationId: first.conversation.id });
+      assert.equal(second.assistantMessage.status, "completed", second.assistantMessage.content);
+      assert.equal(second.assistantMessage.cacheRows?.withheld, undefined, "nothing withheld is recorded again");
+      script([{ kind: "tenant", sources: [], tool: "query_cache", params: { resource: "users", limit: 25 } }, { final: true, answer: "Read." }]);
+      const before = prompts.length;
+      const third = await store.sendIntuneChatMessage({ content: "Summarize that answer", conversationId: first.conversation.id });
+      assert.equal(third.assistantMessage.status, "completed", third.assistantMessage.content);
+      assert.ok(prompts.slice(before).some((prompt) => SENTINEL.test(prompt)), "the read's rows reached the model");
+      assert.doesNotMatch(third.assistantMessage.content, /behind the earlier answer were not given/);
+    });
+  });
+
   it("a breakdown after the large verdict forwards listed values only, key by key: 'All' passes, object ids are counted (Astra A2 round 2)", async () => {
     const ids = ["5e171ae1-0000-4000-8000-00000000a2a1", "5e171ae1-0000-4000-8000-00000000a2a2"];
     const rows = users().map((row, i) => ({ ...row, assignmentScope: i < 10 ? "All" : ids[i % 2] }));
