@@ -1,4 +1,4 @@
-import type { EvalTenant } from "./fixtures.js";
+import { LIST_SIZE_DEPARTMENTS, type EvalTenant } from "./fixtures.js";
 
 /**
  * Eval questions. Expectations are computed from the fixture rows.
@@ -11,13 +11,17 @@ import type { EvalTenant } from "./fixtures.js";
  * change and run once for a number to report. A fresh question whose
  * result leads to a code change moves to `regression`, and the next claim
  * needs new fresh questions.
+ *
+ * `list-size` asks "which users" over results of 10, 25, 50, 100 and 200
+ * rows. It measures the result-size threshold per local model (see
+ * result-size.ts): the largest size answered right in three of three runs.
  */
 export type { EvalExpectation } from "./score.js";
 import type { EvalExpectation } from "./score.js";
 
 export interface EvalQuestion {
   id: string;
-  split: "dev" | "regression" | "fresh";
+  split: "dev" | "regression" | "fresh" | "list-size";
   question: string;
   expect: (t: EvalTenant) => EvalExpectation;
 }
@@ -239,4 +243,20 @@ export const EVAL_QUESTIONS: EvalQuestion[] = [
   { id: "f22", split: "fresh", question: "How many Secure Score actions are in the Device category?", expect: t => ({ numbers: [count(t.secureScoreControlProfiles, c => c.controlCategory === "Device")] }) },
   { id: "f23", split: "fresh", question: "How many devices are compliant?", expect: t => ({ numbers: [count(t.managedDevices, d => d.complianceState === "compliant")] }) },
   { id: "f24", split: "fresh", question: "How many directory audit events succeeded?", expect: t => ({ numbers: [count(t.directoryAudits, a => a.result === "success")] }) },
+  // ---- list-size ----
+  ...LIST_SIZE_DEPARTMENTS.map(([department, size]): EvalQuestion => ({ id: `l${size}`, split: "list-size", question: `Which users are in the ${department} department?`, expect: t => staffList(t, department) })),
 ];
+
+/**
+ * Every user of the department by name or principal name, the count, and no
+ * other staff name: the absent list covers every staff number up to 9999, so
+ * an invented row in the fixture's pattern fails too.
+ */
+function staffList(t: EvalTenant, department: string): EvalExpectation {
+  const members = t.users.filter(u => u.department === department);
+  const listed = new Set(members.map(u => String(u.displayName)));
+  const absent = Array.from({ length: 10_000 }, (_, n) => String(n).padStart(4, "0"))
+    .filter(number => !listed.has(`Staff ${number}`))
+    .flatMap(number => [`Staff ${number}`, `staff${number}@`]);
+  return { numbers: [members.length], texts: members.map(u => `${String(u.displayName)}|${String(u.userPrincipalName)}`), absent };
+}

@@ -1859,6 +1859,133 @@ function countCached(ctx: IntuneChatToolContext, params: unknown): unknown {
   };
 }
 
+/** A cache read that lists rows, as the large-result rule (result-size.ts) reads it. */
+export interface CacheListResult {
+  resource: GraphCacheResourceKind;
+  /** The rows the model would read: one page, or up to the inline cap. */
+  rows: unknown[];
+  /** Every cached row matching the filters. */
+  total: number;
+  /** False when the cache holds part of the resource: a capped log window or a refresh stopped at its page limit. */
+  complete: boolean;
+  coverage?: string;
+  fieldNames: string[];
+  /** The filters in words, "" for none. */
+  conditions: string;
+  /**
+   * The call's conditions as one where map, whichever form it used (where, the filters array or both); undefined
+   * when the two forms disagree on a field or the call uses a form this does not read.
+   */
+  where?: Record<string, unknown>;
+  /**
+   * What a large verdict covers for the rest of the run: the resource. Conditions are not compared, since the same
+   * rows can be written in many forms, and a wider or narrower read of the resource holds them too.
+   */
+  key: string;
+  /** A plain list of the whole match: no sort and no groupBy. Only such a read is judged by the size rule. */
+  plainList: boolean;
+  /** The tool found another reading of the query (a corrected count, cached values, wider matches): the model reads it. */
+  corrections: boolean;
+  /** Attach every matching row as a Chat table; false when the table limits leave it out, which is noted. */
+  attachTable(): boolean;
+}
+
+/**
+ * The listed rows of a successful query_cache or count_cached list call, in
+ * any shape (sorted, grouped, paged, projected), or undefined for any other
+ * call: a count without list or a failed read.
+ */
+export function cacheListResult(ctx: IntuneChatToolContext, tool: string, params: unknown, result: unknown): CacheListResult | undefined {
+  if (tool !== "query_cache" && tool !== "count_cached") return undefined;
+  if (!params || typeof params !== "object" || Array.isArray(params) || !result || typeof result !== "object") return undefined;
+  const call = params as Record<string, unknown>;
+  const read = result as Record<string, unknown>;
+  if (tool === "count_cached" && call.list !== true) return undefined;
+  if (read.cached === false || typeof read.totalCount !== "number" || !Array.isArray(read.rows) || typeof call.resource !== "string" || !isGraphCacheResourceKind(call.resource)) return undefined;
+  const snapshot = read.snapshot as { rows?: number; refreshedAt?: string; pageLimitReached?: boolean; tenantTotal?: number } | undefined;
+  if (!snapshot?.refreshedAt) return undefined;
+  const resource = call.resource;
+  const total = read.totalCount;
+  const refreshedAt = snapshot.refreshedAt;
+  const complete = !snapshot.pageLimitReached && !(snapshot.tenantTotal !== undefined && (snapshot.rows ?? 0) < snapshot.tenantTotal);
+  const rows = read.rows as unknown[];
+  // query_cache rows carry their refresh time around the row; the fields are the row's.
+  const records = rows.map((entry) => (tool === "query_cache" && entry && typeof entry === "object" && "row" in entry ? (entry as { row: unknown }).row : entry));
+  const fieldNames = [...new Set(records.flatMap((record) => (record && typeof record === "object" && !Array.isArray(record) ? Object.keys(record) : [])))];
+  let filters: GraphCacheQueryPredicate[] | undefined;
+  try { filters = listItemFilters(ctx, resource, filtersParam(params)); } catch { return undefined; }
+  const coverage = typeof read.coverage === "string" ? read.coverage
+    : complete ? undefined
+      : "The last refresh stopped before every row was read, so the cache holds part of this resource and counts are not tenant-wide totals.";
+  const where = cacheCallWhere(call);
+  return {
+    resource, rows, total, complete, fieldNames,
+    ...(coverage ? { coverage } : {}),
+    conditions: filters?.length ? describeCacheFilters(filters) : "",
+    ...(where ? { where } : {}),
+    key: resource,
+    plainList: call.sort === undefined && call.groupBy === undefined,
+    corrections: ["correctedCount", "cachedValues", "resolvedNames", "widerMatches", "comparison"].some((field) => read[field] !== undefined),
+    attachTable() {
+      if (total === 0) return true;
+      let attached = false;
+      if (total <= CHAT_TABLE_ROW_CAP && ctx.attachTable) {
+        const all = ctx.store.countGraphCache({ tenantId: ctx.tenantId, resource, ...(filters ? { filters } : {}), listLimit: total }).rows ?? [];
+        const table = chatCacheTable(resource, describeCacheFilters(filters), refreshedAt, all, !complete);
+        attached = Boolean(table && ctx.attachTable(table) !== false);
+      }
+      if (!attached) ctx.noteTableOmission?.(cacheListLimitNotice(total));
+      return attached;
+    },
+  };
+}
+
+/**
+ * A cache call's conditions as one where map, whichever form it used: the
+ * where map as written (the form the coverage check reads), plus the filters
+ * array as filtersParam parses it ({field, op, value} entries and bare
+ * {field: value} pairs alike), eq as a value and any other operator as
+ * {op: value}; a bare pair with a day window ({"withinLastDays":7}) stays as
+ * written, as in the where map. Undefined when the array does not parse or names a field the
+ * where map names too.
+ */
+export function cacheCallWhere(call: Record<string, unknown>): Record<string, unknown> | undefined {
+  const where = call.where;
+  if (where !== undefined && (where === null || typeof where !== "object" || Array.isArray(where))) return undefined;
+  const merged: Record<string, unknown> = { ...(where as Record<string, unknown> | undefined) };
+  if (call.filters === undefined) return merged;
+  const predicates: GraphCacheQueryPredicate[] = [];
+  try {
+    // The whole array has to parse as the tool parses it.
+    filtersParam({ filters: call.filters });
+    for (const entry of call.filters as Array<Record<string, unknown>>) {
+      const pairs = typeof entry.field === "string" ? [entry] : Object.entries(entry).map(([field, value]) => ({ [field]: value }));
+      for (const pair of pairs) {
+        // A day window stays as written ({"withinLastDays":7}): parsed, it becomes two dates the coverage check does not read.
+        const [field, value] = Object.entries(pair)[0]!;
+        if (typeof entry.field !== "string" && value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).some((op) => RELATIVE_DAY_OPERATORS.has(op))) {
+          if (field in merged) return undefined;
+          merged[field] = value;
+          continue;
+        }
+        predicates.push(...(filtersParam({ filters: [pair] }) ?? []));
+      }
+    }
+  } catch { return undefined; }
+  const fromArray: Record<string, Record<string, unknown>> = {};
+  for (const { field, op, value } of predicates) {
+    if (field in merged) return undefined;
+    const ops = (fromArray[field] ??= {});
+    if (op in ops) return undefined;
+    ops[op] = value;
+  }
+  for (const [field, ops] of Object.entries(fromArray)) {
+    const entries = Object.entries(ops);
+    merged[field] = entries.length === 1 && entries[0]![0] === "eq" ? entries[0]![1] : ops;
+  }
+  return merged;
+}
+
 /**
  * What a result covers, first in the result: "all 8 cached groups, no
  * filter applied" or "11 of 40 cached signIns matching status.errorCode neq

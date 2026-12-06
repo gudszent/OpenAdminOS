@@ -1,0 +1,409 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+
+import { DEFAULT_GRAPH_READ_SCOPE_NAMES, providerCatalog, type ChatDataTable, type ProviderId, type RunLlmApi, type TenantRecord } from "@openadminos/agent-sdk";
+
+import { AppStateStore } from "../state.js";
+import { runAgenticChat } from "./agentic-loop.js";
+import { estimateRowTokens, largeResultAnswer, RESULT_SIZE_CLASSES, resultRowTokenLimit, resultSize } from "./result-size.js";
+import { GRAPH_CACHE_RESOURCES } from "./planner.js";
+import { IntelligenceSqliteStore } from "./sqlite-store.js";
+import type { IntuneChatToolContext } from "./tools.js";
+
+const tenant: TenantRecord = { id: "tenant-1", displayName: "Contoso", username: "admin@contoso.example", homeAccountId: "home-1", addedAt: "2026-06-01T10:00:00.000Z" };
+const SENTINEL = /SENTINEL-A2/i;
+
+/** 30 users in Legal, the first five carrying sentinel values, and 5 in Sales. */
+function users(): Array<Record<string, unknown>> {
+  return [
+    ...Array.from({ length: 30 }, (_, i) => i < 5
+      ? { id: `u-${i}`, displayName: `SENTINEL-A2-${i}`, userPrincipalName: `SENTINEL-A2-${i}@example.invalid`, accountEnabled: true, userType: "Member", department: "Legal" }
+      : { id: `u-${i}`, displayName: `Lawyer ${i}`, userPrincipalName: `lawyer${i}@contoso.example`, accountEnabled: true, userType: "Member", department: "Legal" }),
+    ...Array.from({ length: 5 }, (_, i) => ({ id: `s-${i}`, displayName: `Seller ${i}`, userPrincipalName: `seller${i}@contoso.example`, accountEnabled: true, userType: "Member", department: "Sales" })),
+  ];
+}
+
+describe("result size rule", () => {
+  it("applies the rules in order: coverage, completeness, then size", () => {
+    // (a) A call that does not cover the question keeps the model path, even incomplete and over the limit.
+    assert.deepEqual(resultSize({ covered: false, complete: false, rowTokens: 10_000, rowTokenLimit: 100 }), { large: false });
+    // (b) Incomplete is large whatever the size, and with no limit (a hosted provider).
+    assert.deepEqual(resultSize({ covered: true, complete: false, rowTokens: 1 }), { large: true, reason: "incomplete" });
+    // (c) Over the limit.
+    assert.deepEqual(resultSize({ covered: true, complete: true, rowTokens: 101, rowTokenLimit: 100 }), { large: true, reason: "size" });
+    // (d) Within the limit, or no limit: small.
+    assert.deepEqual(resultSize({ covered: true, complete: true, rowTokens: 100, rowTokenLimit: 100 }), { large: false });
+    assert.deepEqual(resultSize({ covered: true, complete: true, rowTokens: 10_000 }), { large: false });
+  });
+
+  it("takes the limit from the provider-reported window and the model's size class, for local providers only", () => {
+    const measured = RESULT_SIZE_CLASSES.find((entry) => entry.fraction !== undefined)!;
+    assert.ok(measured, "at least one size class is measured");
+    assert.equal(resultRowTokenLimit({ providerIsLocal: true, model: "unsloth/Qwen3.5-4B-GGUF:Q4_K_M", contextWindow: 65_536 }), Math.floor(measured.fraction! * 65_536));
+    assert.equal(resultRowTokenLimit({ providerIsLocal: true, model: "qwen3.5:4b", contextWindow: 8_192 }), Math.floor(measured.fraction! * 8_192));
+    // No window reported, no size in the name, a hosted provider or an unmeasured class: rule (c) is off.
+    assert.equal(resultRowTokenLimit({ providerIsLocal: true, model: "qwen3.5:4b" }), undefined);
+    assert.equal(resultRowTokenLimit({ providerIsLocal: true, model: "my-model", contextWindow: 65_536 }), undefined);
+    assert.equal(resultRowTokenLimit({ providerIsLocal: false, model: "qwen3.5:4b", contextWindow: 65_536 }), undefined);
+    assert.equal(resultRowTokenLimit({ providerIsLocal: true, model: "gpt-oss:20b", contextWindow: 65_536 }), undefined);
+  });
+
+  it("scales the row estimate of one page to the whole match", () => {
+    const rows = [{ displayName: "Anna Kovacs" }, { displayName: "Bence Nagy" }];
+    assert.equal(estimateRowTokens(rows, 2) * 5 >= estimateRowTokens(rows, 10) - 5, true);
+    assert.ok(estimateRowTokens(rows, 10) > estimateRowTokens(rows, 2));
+    assert.equal(estimateRowTokens([], 0), 0);
+  });
+
+  it("writes a capped log count with the window sentence, never as all of them", () => {
+    const answer = largeResultAnswer({
+      label: "Entra sign-ins",
+      conditions: 'status.errorCode neq 0',
+      metadata: { rowCount: 812, complete: false, coverage: "Newest 10,000 entries from the 7 days before refreshedAt. Older entries in that window and all older logs were not collected, so counts are not totals for the 7 days.", fieldNames: [], queryDescription: "" },
+    });
+    assert.match(answer, /^812 cached Entra sign-ins match status\.errorCode neq 0\./);
+    assert.match(answer, /Newest 10,000 entries from the 7 days before the last refresh\./);
+    assert.match(answer, /counts are not totals for the 7 days/);
+    assert.doesNotMatch(answer, /\ball (?:\d|of the|sign-ins|entries from)/i);
+    assert.match(answer, /To have them analysed, ask for that separately\./);
+  });
+});
+
+describe("large results in the agentic loop", () => {
+  const listLegal = JSON.stringify({ tool: "count_cached", params: { resource: "users", where: { department: "Legal" }, list: true } });
+
+  async function run(options: { providerIsLocal: boolean; contextWindow?: number; partial?: boolean; question?: string; replies?: string[]; rows?: Array<Record<string, unknown>> }) {
+    const dir = await mkdtemp(join(tmpdir(), "openadminos-result-size-"));
+    const store = new IntelligenceSqliteStore(join(dir, "openadminos.db"));
+    try {
+      store.replaceGraphResources({
+        tenantId: tenant.id, resource: "users", label: "Users", scopeSet: [], refreshedAt: new Date().toISOString(), rows: options.rows ?? users(),
+        ...(options.partial ? { pageLimitReached: true, tenantTotal: 500 } : {}),
+      });
+      const prompts: string[] = [];
+      const replies = options.replies ?? [listLegal, JSON.stringify({ final: true, answer: "Done." })];
+      const llm: RunLlmApi = {
+        available: true, defaultModel: "qwen3.5:4b",
+        ...(options.contextWindow ? { contextWindow: async () => options.contextWindow } : {}),
+        async complete(request) { prompts.push(`${request.system ?? ""}\n${request.prompt}`); return { text: replies[Math.min(prompts.length - 1, replies.length - 1)]!, model: "qwen3.5:4b" }; },
+        async *stream() { /* not used */ },
+      };
+      const tables: ChatDataTable[] = [];
+      const notices: string[] = [];
+      const tools: IntuneChatToolContext = {
+        tenantId: tenant.id, store, grantedScopes: new Set(DEFAULT_GRAPH_READ_SCOPE_NAMES),
+        graphForScopes: async () => { throw new Error("no Graph"); },
+        refreshResource: async () => { throw new Error("no refresh"); },
+        attachTable: (table: ChatDataTable) => { tables.push(table); return true; },
+        noteTableOmission: (note: string) => notices.push(note),
+      } as unknown as IntuneChatToolContext;
+      const result = await runAgenticChat({
+        question: options.question ?? "Which users are in the Legal department?",
+        tenant, providerId: options.providerIsLocal ? "ollama" : "anthropic", providerIsLocal: options.providerIsLocal,
+        model: "qwen3.5:4b", llm, tools, plannedResources: ["users"], agentSuggestions: [], generatedAt: new Date().toISOString(), maxTokens: 900,
+      });
+      return { result, prompts, tables, notices };
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("rule (c): a local model's covered list over its row limit is written by code, with a table and no rows to the model", async () => {
+    const { result, prompts, tables } = await run({ providerIsLocal: true, contextWindow: 2_000 });
+    assert.equal(result.ok, true);
+    if (!result.ok) return;
+    assert.equal(prompts.length, 1, "no model call after the tool result");
+    assert.equal(result.answer, "30 cached Users match department eq \"Legal\".\n\nThese rows were not sent to the model. To have them analysed, ask for that separately.");
+    assert.doesNotMatch(result.answer, SENTINEL);
+    assert.equal(tables.length, 1);
+    assert.equal(tables[0]!.totalCount, 30);
+    assert.match(JSON.stringify(tables[0]!.rows), SENTINEL);
+  });
+
+  it("rule (d): the same list within the limit reaches the model as today", async () => {
+    const { result, prompts, tables } = await run({ providerIsLocal: true, contextWindow: 10_000_000 });
+    assert.equal(result.ok, true);
+    if (result.ok) assert.equal(result.answer, "Done.");
+    assert.equal(prompts.length, 2);
+    assert.match(prompts[1]!, SENTINEL);
+    assert.equal(tables.length, 0);
+  });
+
+  it("rule (c) is local only: a hosted provider gets a complete list as today", async () => {
+    const { prompts } = await run({ providerIsLocal: false, contextWindow: 2_000 });
+    assert.match(prompts[1]!, SENTINEL);
+  });
+
+  it("rule (b): an incomplete cache is large for a hosted provider too, and says what the cache covers", async () => {
+    const { result, prompts, tables } = await run({ providerIsLocal: false, partial: true });
+    assert.equal(result.ok, true);
+    if (!result.ok) return;
+    assert.equal(prompts.length, 1);
+    assert.match(result.answer, /^30 cached Users match department eq "Legal"\.\n\nThe last refresh stopped before every row was read, so the cache holds part of this resource and counts are not tenant-wide totals\./);
+    assert.equal(tables[0]!.partial, true);
+  });
+
+  it("rule (a): a call that does not cover the question keeps the model path, rows included", async () => {
+    // "enabled" has no filter in this call, so the coverage check declines it.
+    const { result, prompts, tables } = await run({ providerIsLocal: true, contextWindow: 2_000, partial: true, question: "Which enabled users are in the Legal department?" });
+    assert.equal(result.ok, true);
+    assert.equal(prompts.length, 2);
+    assert.match(prompts[1]!, SENTINEL);
+    assert.equal(tables.length, 0);
+  });
+
+  it("a zero or a corrected result on an incomplete cache stays with the model, with the tool's hints (review F1)", async () => {
+    // The cache says "Legal Affairs": "Legal" matches nothing, and the result names the cached values.
+    const affairs = users().map((row) => (row.department === "Legal" ? { ...row, department: "Legal Affairs" } : row));
+    const zero = await run({ providerIsLocal: false, partial: true, rows: affairs });
+    assert.ok(zero.prompts.length >= 2);
+    assert.match(zero.prompts[1]!, /cachedValues|correctedCount/);
+    assert.equal(zero.tables.length, 0);
+    // Some rows say "Legal", more contain it: the wider match is the model's to weigh, so the rows reach it as today.
+    // (More than ten departments, so the schema lists no values and the tool compares the wider match.)
+    const wider = [
+      ...users().map((row, i) => (i >= 25 && row.department === "Legal" ? { ...row, department: "Legal Affairs" } : row.department === "Sales" ? { ...row, department: `Sales ${i}` } : row)),
+      ...Array.from({ length: 6 }, (_, i) => ({ id: `o-${i}`, displayName: `Operator ${i}`, userPrincipalName: `op${i}@contoso.example`, accountEnabled: true, userType: "Member", department: `Operations ${i}` })),
+    ];
+    const widened = await run({ providerIsLocal: false, partial: true, rows: wider });
+    assert.equal(widened.prompts.length, 2);
+    assert.match(widened.prompts[1]!, /widerMatches/);
+    assert.equal(widened.tables.length, 0);
+  });
+
+  it("an incomplete list read in the filters array form is large like the where form (review N1)", async () => {
+    const replies = [JSON.stringify({ tool: "query_cache", params: { resource: "users", filters: [{ field: "department", op: "eq", value: "Legal" }], limit: 50 } })];
+    const { result, prompts, tables } = await run({ providerIsLocal: false, partial: true, replies });
+    assert.equal(prompts.length, 1);
+    assert.equal(result.ok, true);
+    if (result.ok) assert.match(result.answer, /^30 cached Users match department eq "Legal"\./);
+    assert.equal(tables[0]!.totalCount, 30);
+  });
+
+  it("an incomplete list read with bare field/value pairs in filters is large too (review round 2, N1)", async () => {
+    const replies = [JSON.stringify({ tool: "query_cache", params: { resource: "users", filters: [{ department: "Legal" }], limit: 50 } })];
+    const { result, prompts, tables } = await run({ providerIsLocal: false, partial: true, replies });
+    assert.equal(prompts.length, 1);
+    assert.equal(result.ok, true);
+    if (result.ok) assert.match(result.answer, /^30 cached Users match department eq "Legal"\./);
+    assert.equal(tables[0]!.totalCount, 30);
+  });
+
+  it("a day window in the filters form is read like the same window in where (review round 3, N2)", async () => {
+    const question = "Which sign-ins failed in the last 7 days?";
+    const conditions = [{ "status.errorCode": { neq: 0 } }, { createdDateTime: { withinLastDays: 7 } }];
+    for (const params of [
+      { resource: "signIns", where: Object.assign({}, ...conditions), list: true },
+      { resource: "signIns", filters: conditions, list: true },
+    ]) {
+      const dir = await mkdtemp(join(tmpdir(), "openadminos-result-size-"));
+      const store = new IntelligenceSqliteStore(join(dir, "openadminos.db"));
+      try {
+        store.replaceGraphResources({
+          tenantId: tenant.id, resource: "signIns", label: "Sign-ins", scopeSet: [], refreshedAt: new Date().toISOString(), pageLimitReached: true,
+          rows: Array.from({ length: 20 }, (_, i) => ({ id: `s-${i}`, createdDateTime: new Date(Date.now() - (i + 1) * 3_600_000).toISOString(), userPrincipalName: `user${i}@contoso.example`, status: { errorCode: i < 12 ? 50126 : 0 } })),
+        });
+        let calls = 0;
+        const llm: RunLlmApi = { available: true, defaultModel: "claude-sonnet-5-5", async complete() { calls += 1; return { text: calls === 1 ? JSON.stringify({ tool: "count_cached", params }) : JSON.stringify({ final: true, answer: "Model answer." }), model: "m" }; }, async *stream() { /* not used */ } };
+        const tables: ChatDataTable[] = [];
+        const tools = { tenantId: tenant.id, store, grantedScopes: new Set(DEFAULT_GRAPH_READ_SCOPE_NAMES), attachTable: (table: ChatDataTable) => { tables.push(table); return true; } } as unknown as IntuneChatToolContext;
+        const result = await runAgenticChat({ question, tenant, providerId: "anthropic", providerIsLocal: false, model: "claude-sonnet-5-5", llm, tools, plannedResources: ["signIns"], agentSuggestions: [], generatedAt: new Date().toISOString(), maxTokens: 900 });
+        assert.equal(calls, 1, `${Object.keys(params).join("+")}: code wrote the answer`);
+        assert.equal(result.ok, true);
+        if (result.ok) assert.match(result.answer, /^12 cached .+ match /);
+        assert.equal(tables[0]!.totalCount, 12);
+      } finally {
+        store.close();
+        await rm(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("a large result that cannot be answered yet reaches the model as metadata only", async () => {
+    // A failed read of another resource is pending, so code does not answer: the model reads the metadata and answers itself.
+    const replies = [
+      JSON.stringify({ tool: "count_cached", params: { resource: "groups", where: { nosuchfield: "x" } } }),
+      listLegal,
+      JSON.stringify({ final: true, answer: "30 users are in Legal." }),
+    ];
+    const { prompts, tables } = await run({ providerIsLocal: true, contextWindow: 2_000, replies });
+    assert.ok(prompts.length >= 3);
+    for (const prompt of prompts) assert.doesNotMatch(prompt, SENTINEL);
+    assert.match(prompts.at(-1)!, /"rowCount":30,"complete":true,"fieldNames":\[[^\]]*"userPrincipalName"[^\]]*\],"queryDescription":"count_cached on users where department eq \\"Legal\\""/);
+    assert.equal(tables.length, 1);
+  });
+});
+
+/**
+ * Both turns of a conversation through the app: a large result, then
+ * "Summarize that answer". No model request in either turn may hold a row
+ * value; the table data does, and the stored text does not.
+ */
+describe("large results never reach a model request (sentinel)", () => {
+  interface Case {
+    name: string;
+    provider: { id: ProviderId; model: string; local: boolean };
+    /** Seeds the cache; Graph answers a refresh of the resource with the same rows. */
+    resource: "users" | "signIns";
+    rows: Array<Record<string, unknown>>;
+    capped: boolean;
+    question: string;
+    call: Record<string, unknown>;
+    /** The call's condition in another form. */
+    rewritten: Record<string, unknown>;
+    answer: RegExp;
+  }
+
+  async function withApp(c: Case, run: (app: { store: AppStateStore; prompts: string[]; script: (replies: unknown[]) => void }) => Promise<void>) {
+    const dir = await mkdtemp(join(tmpdir(), "openadminos-result-size-app-"));
+    const statePath = join(dir, "state.json");
+    await writeFile(statePath, JSON.stringify({
+      activeProviderId: c.provider.id, providerChosenByUser: true, activeModelByProviderId: { [c.provider.id]: c.provider.model },
+      installedAgents: [], runs: [], tenants: [tenant], activeTenantId: tenant.id,
+    }));
+    const originalOllamaUrl = process.env.OPENAGENTS_OLLAMA_URL;
+    process.env.OPENAGENTS_OLLAMA_URL = "http://127.0.0.1:9";
+    const prompts: string[] = [];
+    let replies: string[] = [];
+    let reply = 0;
+    const path = c.resource === "users" ? "/users" : "/auditLogs/signIns";
+    const store = new AppStateStore({
+      filePath: statePath, userDataPath: dir, statsApiUrl: "",
+      tokenStore: { read: async () => "", write: async () => undefined },
+      mcpCatalog: [],
+      ...(c.provider.local ? {} : { providerListFactory: () => providerCatalog.map((entry) => (entry.id === c.provider.id ? { ...entry, status: "available" as const, models: [c.provider.model] } : entry)) }),
+      graphFactory: () => ({
+        listManagedDevices: async () => [],
+        retireManagedDevice: async () => { throw new Error("no writes"); },
+        request: async (request: { path: string }) => ({ value: request.path === path ? c.rows : [] }),
+      }),
+      llmFactory: () => ({
+        available: true, defaultModel: c.provider.model,
+        // A small window, so the local 4B's measured share of it is below these rows. Hosted adapters report none.
+        ...(c.provider.local ? { contextWindow: async () => 2_000 } : {}),
+        async complete(options) {
+          prompts.push(`${options.system ?? ""}\n${options.prompt}`);
+          return { text: replies[Math.min(reply++, replies.length - 1)]!, model: c.provider.model };
+        },
+        async *stream(options) {
+          prompts.push(`${options.system ?? ""}\n${options.prompt}`);
+          const text = replies[Math.min(reply++, replies.length - 1)]!;
+          yield { delta: text, accumulated: text, done: false, model: c.provider.model };
+          yield { delta: "", accumulated: text, done: true, model: c.provider.model };
+        },
+      }),
+    });
+    try {
+      await store.setChatInvestigationMode("always-agentic");
+      const cache = (store as unknown as { requireIntelligenceStore(): IntelligenceSqliteStore }).requireIntelligenceStore();
+      cache.replaceGraphResources({
+        tenantId: tenant.id, resource: c.resource, label: c.resource, scopeSet: [...GRAPH_CACHE_RESOURCES.find((entry) => entry.resource === c.resource)!.scopes],
+        refreshedAt: new Date().toISOString(), rows: c.rows, ...(c.capped ? { pageLimitReached: true } : {}),
+      });
+      await run({ store, prompts, script(next) { replies = next.map((item) => (typeof item === "string" ? item : JSON.stringify(item))); reply = 0; } });
+    } finally {
+      store.close();
+      if (originalOllamaUrl === undefined) delete process.env.OPENAGENTS_OLLAMA_URL;
+      else process.env.OPENAGENTS_OLLAMA_URL = originalOllamaUrl;
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  /** 30 failed sign-ins from the last day, the first five by sentinel accounts, and 10 successful ones. */
+  const signIns = Array.from({ length: 40 }, (_, i) => ({
+    id: `signin-${i}`,
+    createdDateTime: new Date(Date.now() - (i + 1) * 60_000).toISOString(),
+    userPrincipalName: i < 5 ? `SENTINEL-A2-${i}@example.invalid` : `user${i}@contoso.example`,
+    userDisplayName: i < 5 ? `SENTINEL-A2-${i}` : `User ${i}`,
+    // Hosted requests redact principal and display names; an app name passes, so it carries a sentinel too. Every
+    // row has its own app name: a field with ten values or fewer lists them in the cache schema the prompt carries.
+    appDisplayName: i < 5 ? `SENTINEL-A2-APP-${i}` : `App ${i}`,
+    status: { errorCode: i < 30 ? 50126 : 0 },
+  }));
+  const cases: Case[] = [
+    {
+      name: "local provider, over the 4B row limit (rule c)",
+      provider: { id: "ollama", model: "qwen3.5:4b", local: true },
+      resource: "users", rows: users(), capped: false,
+      question: "Which users are in the Legal department?",
+      call: { resource: "users", where: { department: "Legal" }, list: true },
+      rewritten: { department: { eq: "Legal" } },
+      answer: /^30 cached Users match department eq "Legal"\./,
+    },
+    {
+      name: "mocked hosted provider, capped sign-in window (rule b)",
+      provider: { id: "anthropic", model: "claude-sonnet-5-5", local: false },
+      resource: "signIns", rows: signIns, capped: true,
+      question: "Which sign-ins failed?",
+      call: { resource: "signIns", where: { "status.errorCode": { neq: 0 } }, list: true },
+      rewritten: { status: { errorCode: { neq: 0 } } },
+      answer: /^30 cached .+ match status\.errorCode neq 0\.\n\nNewest 40 entries from the 7 days before the last refresh\./,
+    },
+  ];
+  it("control: the same sign-ins uncapped are small for the hosted model, and the capture sees their values", async () => {
+    await withApp({ ...cases[1]!, capped: false }, async ({ store, prompts, script }) => {
+      script([{ kind: "tenant", sources: [], tool: "count_cached", params: cases[1]!.call }, { final: true, answer: "Model answer." }]);
+      const consent = { hostedProviderConsent: { tenantId: tenant.id, providerId: "anthropic" as const, model: "claude-sonnet-5-5", acknowledgedAt: new Date().toISOString() } };
+      const message = (await store.sendIntuneChatMessage({ content: cases[1]!.question, ...consent })).assistantMessage;
+      assert.match(message.content, /^Model answer\./);
+      assert.ok(prompts.some((prompt) => SENTINEL.test(prompt)));
+    });
+  });
+
+  for (const c of cases) for (const reread of [false, true]) {
+    it(`${c.name}${reread ? ", re-read in other shapes after the large verdict (review F2)" : ""}`, async () => {
+      await withApp(c, async ({ store, prompts, script }) => {
+        const consent = c.provider.local ? {} : { hostedProviderConsent: { tenantId: tenant.id, providerId: c.provider.id, model: c.provider.model, acknowledgedAt: new Date().toISOString() } };
+        const where = c.call.where as Record<string, unknown>;
+        const [field, value] = Object.entries(where)[0]!;
+        script(reread
+          ? [
+            // A failed read keeps code from answering, so the model reads on: sorted, paged, projected and in the filters form.
+            { kind: "tenant", sources: [], tool: "count_cached", params: { resource: "groups", where: { nosuchfield: "x" } } },
+            { tool: "count_cached", params: c.call },
+            { tool: "query_cache", params: { resource: c.call.resource, where, sort: { field: "id", direction: "desc" }, limit: 50 } },
+            // The same condition rewritten (an operator object, or a nested path) with a sort, then no condition at all.
+            { tool: "query_cache", params: { resource: c.call.resource, where: c.rewritten, sort: { field: "id", direction: "asc" }, limit: 50 } },
+            { tool: "query_cache", params: { resource: c.call.resource, limit: 50 } },
+            { tool: "query_cache", params: { resource: c.call.resource, where, select: ["id"], offset: 10, limit: 50 } },
+            { tool: "query_cache", params: { resource: c.call.resource, filters: [value && typeof value === "object" ? { field, op: Object.keys(value)[0], value: Object.values(value)[0] } : { field, op: "eq", value }], limit: 50 } },
+            { final: true, answer: "Model answer." },
+          ]
+          : [{ kind: "tenant", sources: [], tool: "count_cached", params: c.call }, { final: true, answer: "Model answer." }]);
+        const first = await store.sendIntuneChatMessage({ content: c.question, ...consent });
+        const answer = first.assistantMessage;
+        assert.equal(answer.status, "completed", `first turn: ${answer.content}`);
+        if (reread) {
+          // Every re-read ran and returned (only the deliberate groups read failed), so none passed for want of rows.
+          const reads = (answer.toolTrace ?? []).filter((entry) => entry.tool === "query_cache" || (entry.tool === "count_cached" && entry.params && (entry.params as { resource?: string }).resource === c.resource));
+          assert.equal(reads.length, 6, JSON.stringify(answer.toolTrace?.map((entry) => entry.tool)));
+          for (const entry of reads) assert.equal(entry.error, undefined, entry.error);
+        }
+        else assert.match(answer.content, c.answer);
+        assert.doesNotMatch(answer.content, SENTINEL);
+        assert.match(JSON.stringify(answer.dataTables), SENTINEL);
+        const firstTurn = prompts.length;
+        assert.ok(firstTurn >= 1);
+
+        // A local model must read tenant data before it answers a tenant question, so its follow-up counts again first.
+        script([
+          ...(c.provider.local ? [{ kind: "tenant", sources: [], tool: "count_cached", params: { resource: c.call.resource, where: c.call.where } }] : []),
+          { kind: "tenant", sources: [], final: true, answer: "That answer counted 30 rows." },
+        ]);
+        const second = await store.streamIntuneChatMessage({ content: "Summarize that answer", conversationId: first.conversation.id, ...consent }, () => {});
+        assert.equal(second.assistantMessage.status, "completed", second.assistantMessage.content);
+        assert.ok(prompts.length > firstTurn, "the follow-up made a model request");
+        // The earlier answer's text reached the follow-up as memory; no row value did, in any request of either turn.
+        if (!reread) assert.ok(prompts.slice(firstTurn).some((prompt) => prompt.includes("30 cached")), "the follow-up carried the first answer");
+        for (const prompt of prompts) assert.doesNotMatch(prompt, SENTINEL);
+        const stored = (await store.getIntuneChatMessages(first.conversation.id)).find((message) => message.id === answer.id)!;
+        assert.doesNotMatch(stored.content, SENTINEL);
+        assert.match(JSON.stringify(stored.dataTables), SENTINEL);
+      });
+    });
+  }
+});

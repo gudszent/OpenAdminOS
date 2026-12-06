@@ -41,6 +41,11 @@ const PEOPLE = [
   "Petra Meszaros", "Robert Olah", "Sara Simon", "Tamas Racz", "Zsofia Fekete",
 ];
 
+/** Departments of the list-size split and their head counts (A2 result-size threshold). */
+export const LIST_SIZE_DEPARTMENTS: ReadonlyArray<readonly [string, number]> = [
+  ["Legal", 10], ["Procurement", 25], ["Logistics", 50], ["Support", 100], ["Field Service", 200],
+];
+
 export function buildEvalTenant(now = Date.now()): EvalTenant {
   const iso = (msAgo: number) => new Date(now - msAgo).toISOString();
   const guests = new Set([15, 16, 18, 19]);
@@ -152,7 +157,25 @@ export function buildEvalTenant(now = Date.now()): EvalTenant {
     };
   });
 
-  return { now, managedDevices, users, groups, signIns, ...buildDomainRows(now, users) };
+  // The list-size split: enabled member accounts in five departments of 10, 25, 50, 100 and 200 people, so a
+  // "which users" question has a result of that size. Created long ago and signed in yesterday, so they change no
+  // date window, guest or disabled answer of the other questions. Domain rows are built from the first 20 users only.
+  const staff = LIST_SIZE_DEPARTMENTS.flatMap(([department, size], d) => Array.from({ length: size }, (_, i) => {
+    const n = LIST_SIZE_DEPARTMENTS.slice(0, d).reduce((sum, [, rows]) => sum + rows, 0) + i + 1;
+    const number = String(n).padStart(4, "0");
+    return {
+      id: `00000000-0000-4000-9000-${String(n).padStart(12, "0")}`,
+      displayName: `Staff ${number}`,
+      userPrincipalName: `staff${number}@contoso.example`,
+      mail: `staff${number}@contoso.example`,
+      accountEnabled: true,
+      userType: "Member",
+      department,
+      createdDateTime: iso(500 * DAY),
+      signInActivity: { lastSignInDateTime: iso(DAY), lastSuccessfulSignInDateTime: iso(DAY) },
+    };
+  }));
+  return { now, managedDevices, users: [...users, ...staff], groups, signIns, ...buildDomainRows(now, users) };
 }
 
 /**

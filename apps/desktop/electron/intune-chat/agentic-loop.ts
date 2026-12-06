@@ -1,6 +1,6 @@
 import { buildReplySchema } from "./reply-schema.js";
 import { countAnswer } from "./count-answer.js";
-import { questionCoverage, type KnownTerm } from "./question-coverage.js";
+import { questionCoverage, type Coverage, type KnownTerm } from "./question-coverage.js";
 import { formatCacheSchema } from "./cache-schema.js";
 import { isSophosReadTool, SOPHOS_READ_TOOLS } from "../sophos/reads.js";
 import { assertVoicePromptBudget, clipVoiceText, VOICE_ANSWER_INSTRUCTIONS, VOICE_PROMPT_BYTE_LIMIT } from "./voice-context.js";
@@ -20,8 +20,9 @@ import type {
 
 import { GRAPH_CACHE_RESOURCES, asksAboutMicrosoftRoadmap, asksHowTo, pathForResource, resolveQuestionKind } from "./planner.js";
 import { buildIntuneChatSystemPrompt } from "../state-helpers.js";
-import { fenceTenantData, HostedRedactionResidueError, reasoningWithoutAnswerInChain, stripTenantDataFences } from "@openadminos/runtime";
-import { missingOptionalFieldNote, tenantDataSourceForTool } from "./tools.js";
+import { fenceTenantData, HostedRedactionResidueError, reasoningWithoutAnswerInChain, resolveContextWindow, stripTenantDataFences } from "@openadminos/runtime";
+import { cacheListResult, missingOptionalFieldNote, tenantDataSourceForTool } from "./tools.js";
+import { estimateRowTokens, largeResultAnswer, largeResultObservation, resultRowTokenLimit, resultSize } from "./result-size.js";
 import { writeMcpQuery } from "./mcp-query-writer.js";
 import { writeChatDebugEntry } from "./debug-log.js";
 import { mcpSentText } from "./chat-steps.js";
@@ -453,6 +454,10 @@ export async function runAgenticChat(
   const redirectedPages = new Set<string>();
   const failedGraphFields = new Map<string, string[]>();
   let invalidFinals = 0;
+  // Rule (c)'s row token budget for this model, once looked up; tokens is undefined when the rule does not apply.
+  let rowLimit: { tokens: number | undefined } | undefined;
+  // Resources a list read was judged large for in this run (see cacheListResult's key).
+  const largeReads = new Set<string>();
   const blockedAnswer = (): RunAgenticChatResult => ({
     ok: true,
     answer: 'I could not establish which records match because a data lookup failed. No verified count is available. Open What ran to inspect the failed lookup, then retry the question.',
@@ -1072,25 +1077,64 @@ export async function runAgenticChat(
         ? `${action.tool} failed.`
         : execution.trace.resultSummary,
     });
+    // A large or incomplete list result is reported by code for every provider: the model reads its metadata only,
+    // and the table goes to the message's table data (SPEC "Large results", decided 2026-12-06; rules in result-size.ts).
+    let large = false;
+    const listed = !input.voice && !execution.trace.error ? cacheListResult(input.tools, action.tool, action.params, execution.result) : undefined;
+    if (listed) {
+      // After a large verdict, no later list read of that resource in this run reaches the model with rows, in any
+      // shape or with any conditions (sorted, paged, grouped, rewritten, wider or narrower).
+      const earlier = largeReads.has(listed.key);
+      let size: ReturnType<typeof resultSize> = { large: false };
+      let rowTokens = 0;
+      let rowTokenLimit: number | undefined;
+      // A zero or a result the tool corrected (cachedValues, correctedCount, widerMatches) needs the model's reading.
+      if (!earlier && listed.plainList && listed.total > 0 && !listed.corrections) {
+        const question = input.adminQuestion ?? input.question;
+        // Rule (a): the call's conditions, in the where or the filters form, cover the whole question.
+        const coverage = listed.where ? callCoverage(input, question, listed.resource, { where: listed.where }) : undefined;
+        const covered = Boolean(coverage?.covered && !coverage.drop?.length && !coverage.sameAs?.length && !coverage.rank);
+        // Rule (c) needs the provider's context window: looked up once per run, and only when rules (a) and (b) leave it to decide.
+        if (covered && listed.complete && input.providerIsLocal && !rowLimit) {
+          const model = input.model ?? input.llm.defaultModel;
+          const contextWindow = await resolveContextWindow(input.llm, model);
+          rowLimit = { tokens: resultRowTokenLimit({ providerIsLocal: true, ...(model ? { model } : {}), ...(contextWindow ? { contextWindow } : {}) }) };
+        }
+        rowTokenLimit = rowLimit?.tokens;
+        rowTokens = estimateRowTokens(listed.rows, listed.total);
+        size = resultSize({ covered, complete: listed.complete, rowTokens, ...(rowTokenLimit !== undefined ? { rowTokenLimit } : {}) });
+      }
+      if (earlier || size.large) {
+        large = true;
+        largeReads.add(listed.key);
+        const metadata = {
+          rowCount: listed.total,
+          complete: listed.complete,
+          ...(listed.coverage ? { coverage: listed.coverage } : {}),
+          fieldNames: listed.fieldNames,
+          queryDescription: `${action.tool} on ${listed.resource}${listed.conditions ? ` where ${listed.conditions}` : ", no filter"}`,
+        };
+        observed = largeResultObservation(metadata);
+        const tableShown = listed.attachTable();
+        writeChatDebugEntry({ kind: "large-result", iteration, reason: earlier ? "judged large earlier in this answer" : size.large ? size.reason : undefined, rowCount: listed.total, rowTokens, rowTokenLimit, tableShown });
+        if (!earlier && invalidQueries.size === 0 && [...required].every(id => attemptedServers.has(id))) {
+          const label = GRAPH_CACHE_RESOURCES.find(entry => entry.resource === listed.resource)?.label ?? listed.resource;
+          const answer = largeResultAnswer({ label, conditions: listed.conditions, metadata });
+          return { ok: true, answer, toolTrace, iterations: iteration, ...(responseModel ? { model: responseModel } : {}), documentationSources: [], followUps: [] };
+        }
+      }
+    }
     // A count or a breakdown on a local model is answered by code from the result: the model filled in the
     // query, and a second call to word the number is where small models misstated it.
     // Only when the call covers the whole question, checked in code on every such call: an exact count of a
     // query that left a condition out ("how many sign-ins succeeded" with no filter) is not the answer.
-    if (input.providerIsLocal && action.tool === "count_cached" && !execution.trace.error && !input.voice && invalidQueries.size === 0 && [...required].every(id => attemptedServers.has(id))) {
+    if (!large && input.providerIsLocal && action.tool === "count_cached" && !execution.trace.error && !input.voice && invalidQueries.size === 0 && [...required].every(id => attemptedServers.has(id))) {
       const question = input.adminQuestion ?? input.question;
       const resource = cacheToolResource(action.tool, action.params);
       // No cached schema, no check: the values and fields of the resource are what a call is verified against.
       if (resource && input.tools.store.graphCacheSchema(input.tenant.id, resource) && questionShape(question, plannedDateFields(input)).countOnly) {
         const params = (action.params ?? {}) as { where?: unknown; groupBy?: unknown };
-        const coverage = questionCoverage({
-          question,
-          resource,
-          where: params.where,
-          groupBy: typeof params.groupBy === "string" ? [params.groupBy] : Array.isArray(params.groupBy) ? params.groupBy.filter((field): field is string => typeof field === "string") : [],
-          ...(() => { const schema = input.tools.store.graphCacheSchema(input.tenant.id, resource); return schema ? { schema } : {}; })(),
-          terms: knownTerms(question),
-          ...(() => { const window = questionWindow(question, resource); return window ? { window } : {}; })(),
-        });
+        const coverage = callCoverage(input, question, resource, params)!;
         const label = GRAPH_CACHE_RESOURCES.find(entry => entry.resource === resource)?.label ?? resource;
         const shape = coverage.covered ? { ...(coverage.rank ? { rank: coverage.rank } : {}), ...(coverage.plain ? { plain: true } : {}) } : {};
         let written: string | undefined;
@@ -1195,6 +1239,22 @@ export async function runAgenticChat(
     iterations: compact ? iteration : MAX_AGENTIC_ITERATIONS,
     ...(responseModel ? { model: responseModel } : {}),
   };
+}
+
+/** Whether a cache call covers the whole question (questionCoverage); undefined without a cached schema to check against. */
+function callCoverage(input: RunAgenticChatInput, question: string, resource: GraphCacheResourceKind, params: { where?: unknown; groupBy?: unknown }): Coverage | undefined {
+  const schema = input.tools.store.graphCacheSchema(input.tenant.id, resource);
+  if (!schema) return undefined;
+  const window = questionWindow(question, resource);
+  return questionCoverage({
+    question,
+    resource,
+    where: params.where,
+    groupBy: typeof params.groupBy === "string" ? [params.groupBy] : Array.isArray(params.groupBy) ? params.groupBy.filter((field): field is string => typeof field === "string") : [],
+    schema,
+    terms: knownTerms(question),
+    ...(window ? { window } : {}),
+  });
 }
 
 /** The field paths of the planned resources' cached schemas: a new field changes it, a new row does not. */
