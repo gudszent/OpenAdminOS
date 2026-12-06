@@ -3602,9 +3602,10 @@ export class IntuneChatService {
       provenance.add("workspace", Boolean(workspaceContext));
       const streamDeterministicAnswer = async (notice?: string) => {
         await prepareDeterministic();
-        // A spoken answer keeps its own compaction, as in the loop (no large-result rule for voice).
+        // A spoken answer follows the same large-result rule as text, as in the loop: its model states the counts, and
+        // code neither writes the answer nor attaches a table.
         const probe = { ...this.buildChatToolContext(tenant, options.signal), ...(liveSignIns ? { liveSignIns } : {}) };
-        const sized: PackSize = options.voice ? { withheld: [], sent: [], rows: {}, matches: {}, notes: [] } : await packResultSize({
+        const sized: PackSize = await packResultSize({
           probe,
           record: { ...probe, attachTable, noteCacheList: () => { usedCacheList = true; }, noteTableOmission: (note) => tableNotices.add(note), noteListing: (listing) => { listings.push(listing); }, forgetListing: forgetRows },
           question: content, resources: roadmapQuestion ? [] : planned.resources, rows, cacheStatus,
@@ -3616,6 +3617,7 @@ export class IntuneChatService {
           maxSampleRows: chatBudget.answerPackLimits.maxSampleRowsPerResource ?? 20,
           codeAnswer: !noTenant && answerPlan?.sources.kind !== "docs" && !input.workspaceContext,
           rowTokenLimit: packRowTokenLimit(provider?.isLocal === true, llm, selectedModel, options.signal),
+          ...(options.voice ? { voice: true } : {}),
           ...(options.signal ? { signal: options.signal } : {}),
         });
         // A stop during the probe ends the answer before any model call.
@@ -3634,7 +3636,8 @@ export class IntuneChatService {
           return;
         }
         packRowUse.sent.push(...sized.sent);
-        packRowUse.withheld.push(...sized.withheld);
+        packRowUse.withheld.push(...sized.withheld.filter((resource) => !sized.read?.includes(resource)));
+        packRowUse.read.push(...(sized.read ?? []));
         usedDeterministic = true;
         provenance.add("answer-pack");
         let answerPack = buildAnswerPack({
@@ -5290,6 +5293,8 @@ interface PackSize {
   matches: Partial<Record<GraphCacheResourceKind, { total: number; conditions: string }>>;
   /** Code-written lines the model's answer ends with: that its rows were incomplete, or not sent. */
   notes: string[];
+  /** Resources in `withheld` whose rows were read and none kept from the model (a covered zero in voice). */
+  read?: GraphCacheResourceKind[];
   /** The answer code wrote from a covered large result, or a covered zero (empty): no model call. */
   code?: { answer: string; trace: IntuneChatToolTraceEntry; resource: GraphCacheResourceKind; empty?: true };
 }
@@ -5358,6 +5363,8 @@ async function packResultSize(input: {
   /** Whether code may write the answer: not for a docs or workspace question. */
   codeAnswer: boolean;
   rowTokenLimit: () => Promise<number | undefined>;
+  /** A spoken answer: a covered large result or a covered zero reaches the model as counts only, with no code answer and no table. */
+  voice?: boolean;
   signal?: AbortSignal;
 }): Promise<PackSize> {
   const result: PackSize = { withheld: [], sent: [], rows: {}, matches: {}, notes: [] };
@@ -5390,6 +5397,16 @@ async function packResultSize(input: {
         const listed = execution.trace.error ? undefined : cacheListResult(record, "count_cached", params, execution.result);
         // A covered zero the tool found no other reading for is the answer: code states it, and the pack's own
         // selection, rows that do not match the question, never reaches the model. Pinned rows of a large answer too.
+        if (listed?.plainList && listed.total === 0 && !listed.corrections && input.voice) {
+          // Voice states the zero from the block's exact match count. The block is withheld: no pack row reaches its
+          // model, its breakdowns follow the shared group-key rule and its field names come from the pack's selection.
+          // Recorded as read, as text records a covered zero: no row of it was kept from the model.
+          writeChatDebugEntry({ kind: "large-result", path: "answer-pack", reason: "covered zero, voice", rowCount: 0 });
+          result.matches[resource] = { total: 0, conditions: listed.conditions };
+          result.withheld.push(resource);
+          (result.read ??= []).push(resource);
+          continue;
+        }
         if (listed?.plainList && listed.total === 0 && !listed.corrections) {
           writeChatDebugEntry({ kind: "code-answer", path: "answer-pack", reason: pin ? "covered zero on pinned rows" : "covered zero" });
           const label = GRAPH_CACHE_RESOURCES.find((entry) => entry.resource === resource)?.label ?? resource;
@@ -5407,6 +5424,14 @@ async function packResultSize(input: {
           const size = resultSize({ covered: true, complete: listed.complete, rowTokens, ...(rowTokenLimit !== undefined ? { rowTokenLimit } : {}) });
           // Pinned rows of a large answer are answered by code whenever the question is covered (owner decision, 2026-12-06).
           const large = size.large || Boolean(pin);
+          if (large && input.voice) {
+            // Voice states the counts from the block: the rows are withheld, and no table is attached or promised.
+            writeChatDebugEntry({ kind: "large-result", path: "answer-pack", reason: `${size.large ? size.reason : "pinned rows of a large answer"}, voice`, rowCount: listed.total, rowTokens, rowTokenLimit, tableShown: false });
+            result.rows[resource] = listed.rows;
+            result.matches[resource] = { total: listed.total, conditions: listed.conditions };
+            result.withheld.push(resource);
+            continue;
+          }
           if (large) {
             const tableShown = listed.attachTable();
             writeChatDebugEntry({ kind: "large-result", path: "answer-pack", reason: size.large ? size.reason : "pinned rows of a large answer", rowCount: listed.total, rowTokens, rowTokenLimit, tableShown });

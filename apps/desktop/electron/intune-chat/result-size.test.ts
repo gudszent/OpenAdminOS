@@ -775,6 +775,21 @@ describe("large results never reach a model request (sentinel)", () => {
     });
   }
 
+  for (const { name, c, mode } of packCases.filter((entry) => entry.c.provider.local)) {
+    it(`voice answer pack: ${name}: the model reads counts only, with no code answer and no table (Astra)`, async () => {
+      await withApp(c, async ({ store, prompts, script }) => {
+        script(["Thirty."]);
+        const message = (await store.streamIntuneChatMessage({ content: c.question }, () => {}, { voice: true })).assistantMessage;
+        assert.equal(message.status, "completed", message.content);
+        assert.equal(message.content, "Thirty.", "the spoken answer is the model's, with no table line");
+        assert.equal(message.dataTables, undefined, "no table");
+        assert.ok(prompts.length > 0, "the model answered");
+        assert.ok(prompts.some((prompt) => prompt.includes("No sample rows: these rows are incomplete or too many")), "the pack withheld the rows");
+        for (const prompt of prompts) assert.doesNotMatch(prompt, SENTINEL);
+      }, { mode });
+    });
+  }
+
   it("answer pack: a question the pack's filter does not cover reads a large result as metadata only", async () => {
     await withApp(cases[0]!, async ({ store, prompts, script }) => {
       script(["Model answer."]);
@@ -892,6 +907,23 @@ describe("large results never reach a model request (sentinel)", () => {
       assert.match(message.content, /^None of the cached Sign-in logs failed\./);
       assert.equal(prompts.length, 0, "no model call");
       assert.equal(message.cacheRows?.withheld, undefined, "no row was kept from the model");
+    }, { mode: "auto", contextWindow: 10_000_000 });
+  });
+
+  it("voice answer pack: a covered zero reaches the model withheld, with field names and no row value, recorded as read (Fable)", async () => {
+    await withApp({ ...localSignIns, capped: false, rows: signInRows.map((row) => ({ ...row, status: { errorCode: 0 } })) }, async ({ store, prompts, script }) => {
+      script(["None failed."]);
+      const message = (await store.streamIntuneChatMessage({ content: "Which sign-ins failed?" }, () => {}, { voice: true })).assistantMessage;
+      assert.equal(message.status, "completed", message.content);
+      assert.equal(message.content, "None failed.", "the model states the zero; code writes no answer");
+      assert.equal(message.dataTables, undefined, "no table");
+      assert.equal(message.cacheRows?.withheld, undefined, "no row was kept from the model");
+      const pack = prompts.find((prompt) => prompt.includes('source="chat:answer-pack"'))!;
+      assert.ok(pack, "the model read the pack");
+      assert.match(pack, /"matchingRows":\s*0\b/);
+      assert.match(pack, /No sample rows: these rows are incomplete or too many/);
+      assert.match(pack, /"fieldNames":\s*\[[^\]]*"userPrincipalName"/);
+      for (const prompt of prompts) assert.doesNotMatch(prompt, SENTINEL);
     }, { mode: "auto", contextWindow: 10_000_000 });
   });
 

@@ -5841,11 +5841,13 @@ is deferred and not built.
   matched in any spelling (case, version prefix, trailing slash, query options).
   In voice, the tool loop applies the same rule to `query_cache` and
   `count_cached` lists, their breakdowns and `graph_get` lists; its model states
-  the counts from the metadata, and code does not write the voice answer. Known
-  limits: the voice answer pack (small local models in voice) does not apply
-  the size rule yet and sends its rows as before; and a path with no cached
-  resource is not carried to a later turn, so the next turn judges it fresh by
-  the same rule.
+  the counts from the metadata, and code does not write the voice answer. The
+  voice answer pack (small local models in voice) applies the same rule: a
+  covered large result or a covered zero reaches its model as the exact match
+  count, coverage and field names only, with no code answer and no table, and
+  an uncovered result keeps the row budget and its notes as in text. Known
+  limit: a path with no cached resource is not carried to a later turn, so the
+  next turn judges it fresh by the same rule.
 - **Measured threshold (2026-12-06).** Qwen3.5-4B Q4_K_M (unsloth GGUF) on the Llama
   app with llama.cpp 1.1.1, 65,536-token context, list-size split of the
   Chat cache eval, three runs each: lists of 10, 25 and 50 rows were answered
