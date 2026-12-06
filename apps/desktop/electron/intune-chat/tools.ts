@@ -44,7 +44,7 @@ import {
   type GraphCacheQueryPredicate,
   type IntelligenceSqliteStore,
 } from "./sqlite-store.js";
-import { CONTEXT_ID_LIMIT, type ChatListing } from "./structured-question.js";
+import { CONTEXT_ID_LIMIT, type ChatListing, type ChatResultLive } from "./structured-question.js";
 import { liveCountAnswer, liveCoverageText, liveDay, type LiveReadGap } from "./count-answer.js";
 import { LONGEST_SIGN_IN_RETENTION_DAYS, type LiveSignInCollection } from "./log-collection.js";
 import type { LargeResultMetadata } from "./result-size.js";
@@ -718,7 +718,7 @@ export interface IntuneChatToolContext {
   /** The rows of this resource were withheld and no table was attached: the answer showed none of them. */
   forgetListing?: (resource: GraphCacheResourceKind) => void;
   /** Set by withPinnedRows: every cache read of this resource is limited to the rows of an earlier answer. */
-  pinnedRows?: { resource: GraphCacheResourceKind; rows: number };
+  pinnedRows?: { resource: GraphCacheResourceKind; rows: number; /** The rows are an earlier answer's live rows: a list read of them is large. */ live?: true };
   noteTableOmission?: (note: string) => void;
   attachTable?: (table: import("@openadminos/agent-sdk").ChatDataTable) => boolean | void;
   sophos?: SophosChatContext;
@@ -1524,7 +1524,7 @@ function queryCache(ctx: IntuneChatToolContext, params: unknown): unknown {
     // and nested fields first.
     ...(snapshot ? logWindowCoverage(snapshot) : {}),
     ...pinnedRowsNote(ctx, resource),
-    scope: resultScope(resource, result.totalCount, snapshot?.rows, filters),
+    scope: resultScope(resource, result.totalCount, snapshot?.rows, filters, livePinned(ctx, resource)),
     snapshot,
     totalCount: result.totalCount,
     returnedRows: result.returnedRows,
@@ -1867,7 +1867,7 @@ function countCached(ctx: IntuneChatToolContext, params: unknown): unknown {
     resource,
     ...(snapshot ? logWindowCoverage(snapshot) : {}),
     ...pinnedRowsNote(ctx, resource),
-    scope: resultScope(resource, counted.total, snapshot.rows, filters),
+    scope: resultScope(resource, counted.total, snapshot.rows, filters, livePinned(ctx, resource)),
     snapshot,
     // The number to state: every cached row matching the filters, counted in code.
     totalCount: counted.total,
@@ -2035,11 +2035,13 @@ export function liveSignInResult(ctx: IntuneChatToolContext, tool: string, param
     answer() {
       const total = read.totalCount;
       let tableLine: string | undefined;
+      let listedTable = false;
       if (total > 0 && collection.list) {
         let attached = false;
         if (total <= CHAT_TABLE_ROW_CAP && ctx.attachTable) {
           const rows = ctx.store.countChatAnswerRows({ ...source, listLimit: total })?.rows ?? [];
           attached = table(chatCacheTable("signIns", caption, collection.collectedAt, rows, !read.exact));
+          listedTable = attached;
         }
         tableLine = attached ? "The table lists them."
           : total > CHAT_TABLE_ROW_CAP ? `Chat can list up to ${CHAT_TABLE_ROW_CAP.toLocaleString("en-US")} rows in a table, so they are not listed; narrow the question to see them.`
@@ -2053,8 +2055,15 @@ export function liveSignInResult(ctx: IntuneChatToolContext, tool: string, param
         });
         if (shown.length) tableLine = [tableLine, `The breakdown by ${shown.join(" and by ")} is in the table${shown.length > 1 ? "s" : ""}.`].filter(Boolean).join(" ");
       }
-      // The rows were never shown to the model or pinned by cache id: a later "these" re-reads.
+      // The rows were never shown to the model. A listed table pins its rows in the answer's temporary store, so a
+      // later "these" means them; without one, a later "these" re-reads.
       ctx.forgetListing?.("signIns");
+      if (listedTable && ctx.noteListing) {
+        const answerRows = { conversationId: collection.conversationId, messageId: collection.messageId };
+        const ids = ctx.store.graphCacheIds({ tenantId: ctx.tenantId, resource: "signIns", filters: collection.countFilters, order: { kind: "count" }, limit: CONTEXT_ID_LIMIT + 1, answer: answerRows });
+        const coverage = `The earlier list of ${total.toLocaleString("en-US")} ${total === 1 ? "sign-in" : "sign-ins"}, collected live for that answer. ${read.coverage}`;
+        ctx.noteListing({ resource: "signIns", filters: collection.countFilters, order: { kind: "count" }, live: { ...answerRows, collectedAt: collection.collectedAt, coverage, exact: read.exact }, ids, total, revision: {} });
+      }
       return liveCountAnswer({ collection, conditions, total, span, exact: read.exact, cutoff: collection.cutoff, ...(collection.missing ? { missing: collection.missing } : {}), ...(tableLine ? { tableLine } : {}) });
     },
   };
@@ -2092,9 +2101,13 @@ function pinnedRowsNote(ctx: IntuneChatToolContext, resource: GraphCacheResource
  * on those rows, not on what a refresh added since. The host applies the ids
  * to every count, list and page of the resource; the model never sees them.
  */
-export function withPinnedRows(ctx: IntuneChatToolContext, pin: { resource: GraphCacheResourceKind; ids: readonly string[] }, onApplied?: () => void): IntuneChatToolContext {
+export function withPinnedRows(ctx: IntuneChatToolContext, pin: { resource: GraphCacheResourceKind; ids: readonly string[]; live?: ChatResultLive | undefined }, onApplied?: () => void): IntuneChatToolContext {
   const base = ctx.store;
   const allowed = new Set(pin.ids);
+  // A live list's rows are in its answer's temporary store, not in the cache: reads of the resource go there.
+  const answer = pin.live ? { answer: { conversationId: pin.live.conversationId, messageId: pin.live.messageId } } : {};
+  let noted: IntuneChatToolContext["noteListing"];
+  let attached: IntuneChatToolContext["attachTable"];
   const within = (ids: string[] | undefined): string[] => (ids ? ids.filter((id) => allowed.has(id)) : [...pin.ids]);
   // Records that a read of the pinned resource ran, so the answer may say how that list changed.
   const applies = (input: { tenantId: string; resource: GraphCacheResourceKind }) => {
@@ -2103,15 +2116,29 @@ export function withPinnedRows(ctx: IntuneChatToolContext, pin: { resource: Grap
     return hit;
   };
   const store = Object.create(base) as IntelligenceSqliteStore;
-  store.countGraphCache = (input) => base.countGraphCache(applies(input) ? { ...input, ids: within(input.ids) } : input);
-  store.queryGraphCache = (input) => base.queryGraphCache(applies(input) ? { ...input, ids: within(input.ids) } : input);
+  store.countGraphCache = (input) => base.countGraphCache(applies(input) ? { ...input, ids: within(input.ids), ...answer } : input);
+  store.queryGraphCache = (input) => base.queryGraphCache(applies(input) ? { ...input, ids: within(input.ids), ...answer } : input);
   // The rows a read under the pin showed, for the next question's context.
-  store.graphCacheIds = (input) => base.graphCacheIds(input.tenantId === ctx.tenantId && input.resource === pin.resource ? { ...input, ids: within(input.ids) } : input);
+  store.graphCacheIds = (input) => base.graphCacheIds(input.tenantId === ctx.tenantId && input.resource === pin.resource ? { ...input, ids: within(input.ids), ...answer } : input);
   // Only the total is read from it here: the rows of the resource the read could match.
   store.aggregateGraphResource = (tenantId, resource) => applies({ tenantId, resource })
-    ? { total: base.countGraphCache({ tenantId, resource, ids: [...pin.ids] }).total, breakdowns: {} }
+    ? { total: base.countGraphCache({ tenantId, resource, ids: [...pin.ids], ...answer }).total, breakdowns: {} }
     : base.aggregateGraphResource(tenantId, resource);
-  return { ...ctx, store, pinnedRows: { resource: pin.resource, rows: pin.ids.length } };
+  if (pin.live) {
+    const live = pin.live;
+    // A list shown under the pin is of the same live rows: the next "these" keeps reading them.
+    const note = ctx.noteListing;
+    if (note) noted = (listing) => note(listing.resource === pin.resource ? { ...listing, live } : listing);
+    // A table of these rows reads "collected", with what the collection covered.
+    const attach = ctx.attachTable;
+    if (attach) attached = (table) => attach(table.resource === pin.resource ? { ...table, liveCoverage: live.coverage } : table);
+    // The status a read reports for the live list: its rows and its collection's coverage, not the cache window.
+    store.getGraphCacheStatus = (tenantId, definitions) => base.getGraphCacheStatus(tenantId, definitions).map((status) =>
+      tenantId === ctx.tenantId && status.resource === pin.resource
+        ? Object.assign({ ...status, rows: pin.ids.length, refreshedAt: live.collectedAt, pageLimitReached: !live.exact, liveCoverage: live.coverage }, { tenantTotal: undefined })
+        : status);
+  }
+  return { ...ctx, store, ...(noted ? { noteListing: noted } : {}), ...(attached ? { attachTable: attached } : {}), pinnedRows: { resource: pin.resource, rows: pin.ids.length, ...(pin.live ? { live: true as const } : {}) } };
 }
 
 /** A cache read that lists rows, as the large-result rule (result-size.ts) reads it. */
@@ -2329,10 +2356,34 @@ export function cacheCallWhere(call: Record<string, unknown>): Record<string, un
  * 0". A model that left out a condition the question named (counted all
  * groups as "Microsoft 365 groups") sees that the condition is missing.
  */
-function resultScope(resource: GraphCacheResourceKind, matched: number, cached: number | undefined, filters: readonly GraphCacheQueryPredicate[] | undefined): string {
+function resultScope(resource: GraphCacheResourceKind, matched: number, cached: number | undefined, filters: readonly GraphCacheQueryPredicate[] | undefined, collected = false): string {
+  // An earlier answer's live rows were collected for it, not cached.
+  const source = collected ? "collected" : "cached";
   return filters?.length
-    ? `${matched} of ${cached ?? matched} cached ${resource} matching ${describeCacheFilters(filters)}`
-    : `all ${cached ?? matched} cached ${resource}, no filter applied`;
+    ? `${matched} of ${cached ?? matched} ${source} ${resource} matching ${describeCacheFilters(filters)}`
+    : `all ${cached ?? matched} ${source} ${resource}, no filter applied`;
+}
+
+/** Words that point back to the earlier answer's rows ("of these", "them"), as followUpReference reads them. */
+const POINTS_BACK = /\b(?:of )?(?:these|those|them)\b/gi;
+/** A noun the coverage check reads for a pinned resource, when the follow-up names none ("which of these failed"). */
+const PINNED_NOUNS: Partial<Record<GraphCacheResourceKind, string>> = {
+  users: "users", groups: "groups", managedDevices: "devices", signIns: "sign-ins", directoryAudits: "audit log entries",
+  securityAlerts: "alerts", securityIncidents: "incidents", servicePrincipals: "service principals",
+};
+
+/**
+ * A follow-up on pinned rows as the coverage check reads it: its pointing words are not a condition, so "which of
+ * these failed" asks "which sign-ins failed" of the pinned rows.
+ */
+export function pinnedQuestionForms(question: string, resource: GraphCacheResourceKind): string[] {
+  const noun = PINNED_NOUNS[resource];
+  return [question.replace(POINTS_BACK, " "), ...(noun ? [question.replace(POINTS_BACK, ` ${noun} `)] : [])].map((text) => text.replace(/\s+/g, " ").trim());
+}
+
+/** Reads of this resource are limited to an earlier answer's live rows (withPinnedRows). */
+export function livePinned(ctx: IntuneChatToolContext, resource: GraphCacheResourceKind | string | undefined): boolean {
+  return ctx.pinnedRows?.live === true && ctx.pinnedRows.resource === resource;
 }
 
 /** " · value counts by status.errorCode" when a cache read carried them. */

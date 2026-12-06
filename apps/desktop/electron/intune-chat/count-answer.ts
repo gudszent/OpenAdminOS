@@ -170,8 +170,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * The line a follow-up answer leads with when the planner re-read the
  * current data instead of the earlier list (SPEC "Follow-ups on pinned ids").
  */
-export function reReadLine(reason: "over-cap" | "not-kept"): string {
+export function reReadLine(reason: "over-cap" | "not-kept" | "expired"): string {
   // TODO(ugur): the not-kept copy is the plan's proposal (tasks/chat-large-results-checks-plan.md, open question 3).
+  if (reason === "expired") return "The sign-ins collected for the earlier list have expired, so this re-read the current data.";
   return reason === "over-cap"
     ? "The earlier list had more than 500 rows, so this re-read the current data."
     : "The earlier list was not kept, so this re-read the current data.";

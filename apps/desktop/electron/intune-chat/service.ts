@@ -156,6 +156,7 @@ import {
   readChatResultContext,
   type ChatListing,
   type ChatResultContext,
+  type ChatResultLive,
   type ComputedResult,
   type FollowUpReference,
   type StructuredQuery,
@@ -181,7 +182,7 @@ import {
   selfTrainingCandidateFromPrompt,
   type PlannedChatContext,
 } from "./planner.js";
-import { cacheListResult, executeIntuneChatTool, isTenantTool, liveSignInResult, mcpPrivateTermsForTenant, withPinnedRows, type IntuneChatToolContext, type LiveSignInAsk, type LiveSignInCollector, type McpChatContext, type SplashtopChatContext, type SophosChatContext } from "./tools.js";
+import { cacheListResult, executeIntuneChatTool, isTenantTool, liveSignInResult, pinnedQuestionForms, mcpPrivateTermsForTenant, withPinnedRows, type IntuneChatToolContext, type LiveSignInAsk, type LiveSignInCollector, type McpChatContext, type SplashtopChatContext, type SophosChatContext } from "./tools.js";
 import {
   CitationRegistry,
   MICROSOFT_GRAPH,
@@ -2307,7 +2308,8 @@ export class IntuneChatService {
     if (structured) planned.resources = [structured.resource];
     // A follow-up no shape answered that points at the earlier rows ("which of these have encryption off?") is answered
     // by the loop on those rows; without kept rows the current data is re-read, and the answer says so.
-    const reference = followUp && !structured && !planned.hasWriteIntent ? followUpReference({ question: content, generatedAt: now, ...(followUp.result ? { previous: followUp.result } : {}), ...(followUp.previousQuestion ? { previousQuestion: followUp.previousQuestion } : {}), earlierShowedRows: earlierAnswerShowedRows(history) }) : undefined;
+    const referenced = followUp && !structured && !planned.hasWriteIntent ? followUpReference({ question: content, generatedAt: now, ...(followUp.result ? { previous: followUp.result } : {}), ...(followUp.previousQuestion ? { previousQuestion: followUp.previousQuestion } : {}), earlierShowedRows: earlierAnswerShowedRows(history) }) : undefined;
+    const reference = liveRowsKept(store, tenant.id, referenced);
     const pin = reference?.kind === "pin" ? reference : undefined;
     if (pin && !planned.resources.includes(pin.context.resource)) planned.resources = [...planned.resources, pin.context.resource];
     // Whether the answer read the pinned rows: through a tool (withPinnedRows) or in the answer pack.
@@ -2993,7 +2995,8 @@ export class IntuneChatService {
     if (structured) planned.resources = [structured.resource];
     // A follow-up no shape answered that points at the earlier rows ("which of these have encryption off?") is answered
     // by the loop on those rows; without kept rows the current data is re-read, and the answer says so.
-    const reference = followUp && !structured && !planned.hasWriteIntent ? followUpReference({ question: content, generatedAt: now, ...(followUp.result ? { previous: followUp.result } : {}), ...(followUp.previousQuestion ? { previousQuestion: followUp.previousQuestion } : {}), earlierShowedRows: earlierAnswerShowedRows(history) }) : undefined;
+    const referenced = followUp && !structured && !planned.hasWriteIntent ? followUpReference({ question: content, generatedAt: now, ...(followUp.result ? { previous: followUp.result } : {}), ...(followUp.previousQuestion ? { previousQuestion: followUp.previousQuestion } : {}), earlierShowedRows: earlierAnswerShowedRows(history) }) : undefined;
+    const reference = liveRowsKept(store, tenant.id, referenced);
     const pin = reference?.kind === "pin" ? reference : undefined;
     if (pin && !planned.resources.includes(pin.context.resource)) planned.resources = [...planned.resources, pin.context.resource];
     // Whether the answer read the pinned rows: through a tool (withPinnedRows) or in the answer pack.
@@ -5016,7 +5019,23 @@ function earlierWithheldRows(history: readonly IntuneChatMessage[]): ReadonlySet
 
 /** The tool context of a follow-up answered on an earlier list: every cache read of its resource sees only those rows. */
 function pinnedTools(ctx: IntuneChatToolContext, pin: Extract<FollowUpReference, { kind: "pin" }> | undefined, onApplied: () => void): IntuneChatToolContext {
-  return pin ? withPinnedRows(ctx, { resource: pin.context.resource, ids: pin.ids }, onApplied) : ctx;
+  return pin ? withPinnedRows(ctx, pinnedRowsOf(pin), onApplied) : ctx;
+}
+
+/** The rows a pin limits reads to: cache ids, or an earlier answer's live rows. */
+function pinnedRowsOf(pin: Extract<FollowUpReference, { kind: "pin" }>): { resource: GraphCacheResourceKind; ids: string[]; live?: ChatResultLive } {
+  return { resource: pin.context.resource, ids: pin.ids, ...(pin.context.live ? { live: pin.context.live } : {}) };
+}
+
+/**
+ * A pin on an earlier answer's live rows holds only while they are kept: once
+ * they expired (24 hours, or the conversation's rows were removed), the
+ * follow-up re-reads the current data and says so.
+ */
+function liveRowsKept(store: IntelligenceSqliteStore, tenantId: string, reference: FollowUpReference | undefined): FollowUpReference | undefined {
+  const live = reference?.kind === "pin" ? reference.context.live : undefined;
+  if (!live || store.getChatAnswerCollection({ tenantId, conversationId: live.conversationId, messageId: live.messageId })) return reference;
+  return { kind: "re-read", reason: "expired" };
 }
 
 /**
@@ -5068,7 +5087,8 @@ function pinnedPack<T extends {
   if (!pin || !resource || !Object.prototype.hasOwnProperty.call(pack.rows, resource)) return pack;
   onPinned();
   const fields = Object.keys(pack.packAggregates[resource]?.breakdowns ?? {});
-  const counted = store.countGraphCache({ tenantId, resource, ids: pin.ids, groupBy: fields, listLimit: Math.min(limit, pin.ids.length) });
+  const live = pin.context.live;
+  const counted = store.countGraphCache({ tenantId, resource, ids: pin.ids, groupBy: fields, listLimit: Math.min(limit, pin.ids.length), ...(live ? { answer: { conversationId: live.conversationId, messageId: live.messageId } } : {}) });
   const earlierList = (statuses: GraphCacheResourceStatus[]) => statuses.map((status) => {
     if (status.resource !== resource) return status;
     // The block counts the earlier list, not the tenant's total. A capped log window stays capped: the list was read
@@ -5076,6 +5096,9 @@ function pinnedPack<T extends {
     const { tenantTotal: _tenantTotal, pageLimitReached, ...rest } = status;
     const log = isGraphCacheLogResource(resource);
     // A log block keeps the cache's row count apart, so its coverage describes the window, not the list (planner.ts logWindowCoverage).
+    // A live list's block describes its collection, not the cache window.
+    // An inexact collection keeps its list incomplete, so a read of it stays large (rule b).
+    if (live) return { ...rest, refreshedAt: live.collectedAt, liveCoverage: live.coverage, ...(live.exact ? {} : { pageLimitReached: true }), label: `${status.label}, the earlier list`, rows: counted.total } as GraphCacheResourceStatus;
     return { ...rest, ...(pageLimitReached && log ? { pageLimitReached } : {}), ...(log ? { pinnedFromRows: status.rows } : {}), label: `${status.label}, the earlier list`, rows: counted.total };
   });
   return {
@@ -5103,13 +5126,6 @@ interface PackSize {
   code?: { answer: string; trace: IntuneChatToolTraceEntry; resource: GraphCacheResourceKind; empty?: true };
 }
 
-/** Words that point back to the earlier answer's rows ("of these", "them"), as followUpReference reads them. */
-const POINTS_BACK = /\b(?:of )?(?:these|those|them)\b/gi;
-/** A noun the coverage check reads for a pinned resource, when the follow-up names none ("which of these failed"). */
-const PINNED_NOUNS: Partial<Record<GraphCacheResourceKind, string>> = {
-  users: "users", groups: "groups", managedDevices: "devices", signIns: "sign-ins", directoryAudits: "audit log entries",
-  securityAlerts: "alerts", securityIncidents: "incidents", servicePrincipals: "service principals",
-};
 
 /** The where map the question's known terms and day window give for a resource, and whether it covers the question. */
 function packCoverage(ctx: IntuneChatToolContext, question: string, resource: GraphCacheResourceKind): { covered: boolean; where: Record<string, unknown> } {
@@ -5189,16 +5205,14 @@ async function packResultSize(input: {
     let coveredSmall = false;
     if (input.codeAnswer) {
       // A follow-up's pointing words are not a condition: "which of these failed" asks "which sign-ins failed" of the pinned rows.
-      const questions = pin
-        ? [input.question.replace(POINTS_BACK, " "), ...(PINNED_NOUNS[resource] ? [input.question.replace(POINTS_BACK, ` ${PINNED_NOUNS[resource]} `)] : [])].map((text) => text.replace(/\s+/g, " ").trim())
-        : [input.question];
+      const questions = pin ? pinnedQuestionForms(input.question, resource) : [input.question];
       const match = questions.map((text) => packCoverage(input.probe, text, resource)).find((entry) => entry.covered);
       if (match) {
         const params = { resource, where: match.where, list: true };
-        const probe = pin ? withPinnedRows(input.probe, { resource, ids: pin.ids }) : input.probe;
+        const probe = pin ? withPinnedRows(input.probe, pinnedRowsOf(pin)) : input.probe;
         const execution = await executeIntuneChatTool(probe, "count_cached", params);
         if (input.signal?.aborted) break;
-        const record = pin ? withPinnedRows(input.record, { resource, ids: pin.ids }) : input.record;
+        const record = pin ? withPinnedRows(input.record, pinnedRowsOf(pin)) : input.record;
         // Sign-ins collected live past the cached window: code writes the answer and its tables, as in the loop.
         const live = execution.trace.error ? undefined : liveSignInResult(record, "count_cached", params, execution.result);
         if (live) {
@@ -5215,7 +5229,7 @@ async function packResultSize(input: {
           // Rows the comparison left out for want of a value are said, as countAnswer says them; the names of a large
           // answer's pinned rows are not written.
           const more = missingValueLines(execution.result, { names: !pin });
-          return { ...result, code: { answer: largeResultAnswer({ label: pin ? `${label} of the earlier list` : label, conditions: listed.conditions, metadata, more }), trace: execution.trace, resource, empty: true } };
+          return { ...result, code: { answer: largeResultAnswer({ label: pin ? `${label} of the earlier list` : label, conditions: listed.conditions, metadata, more, collected: Boolean(pin?.context.live) }), trace: execution.trace, resource, empty: true } };
         }
         // A corrected result needs the model's reading, as in the loop.
         if (listed?.plainList && listed.total > 0 && !listed.corrections) {
@@ -5237,7 +5251,7 @@ async function packResultSize(input: {
               queryDescription: `count_cached on ${resource}${listed.conditions ? ` where ${listed.conditions}` : ", no filter"}`,
             };
             // Rows the comparison left out for want of a value are said, without names: these rows stay with the table.
-            return { ...result, code: { answer: largeResultAnswer({ label: pin ? `${label} of the earlier list` : label, conditions: listed.conditions, metadata, more: missingValueLines(execution.result, { names: false }) }), trace: execution.trace, resource } };
+            return { ...result, code: { answer: largeResultAnswer({ label: pin ? `${label} of the earlier list` : label, conditions: listed.conditions, metadata, more: missingValueLines(execution.result, { names: false }), collected: Boolean(pin?.context.live) }), trace: execution.trace, resource } };
           }
           selected = listed.rows;
           result.rows[resource] = selected;

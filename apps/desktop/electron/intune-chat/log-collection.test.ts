@@ -12,6 +12,7 @@ import { collectSignIns, knownSignInRetentionDays, liveCollectionErrorCopy, Live
 import { GRAPH_CACHE_RESOURCES } from "./planner.js";
 import { ReportPacer } from "./report-pacer.js";
 import { IntelligenceSqliteStore, type ChatAnswerCollectionRecord } from "./sqlite-store.js";
+import { readChatResultContext } from "./structured-question.js";
 import { executeIntuneChatTool, liveSignInResult, type IntuneChatToolContext } from "./tools.js";
 import { liveCollectionProgressText, liveCollectionThrottleText } from "./chat-steps.js";
 
@@ -710,6 +711,97 @@ describe("live sign-ins in Chat (sentinel, Stop, one collection per answer)", ()
       assert.ok(prompts.some((prompt) => prompt.includes("Sign-ins are collected once per answer")), "the wider read's metadata says so");
       assert.equal(first.assistantMessage.dataTables, undefined, "no table for reads that do not answer the question");
       for (const prompt of prompts) assert.doesNotMatch(prompt, SENTINEL);
+    });
+  });
+
+  it("pins a live list's shown rows, in display order, so 'which of these' reads them from the answer's rows (A7 live part)", async () => {
+    await withChatApp(LOCAL, "always-agentic", async ({ store, cache, graph, prompts, script }) => {
+      script([{ kind: "tenant", sources: [], tool: "count_cached", params: failedThirtyDays }, { final: true, answer: "Model answer." }]);
+      const first = await store.sendIntuneChatMessage({ content: "Which sign-ins failed in the last 30 days?" });
+      const table = first.assistantMessage.dataTables?.[0];
+      assert.ok(table?.liveCoverage, "a live table was shown");
+      const context = readChatResultContext(cache, first.conversation.id, tenant.id);
+      assert.equal(context?.live?.messageId, first.assistantMessage.id);
+      assert.equal(context?.resource, "signIns");
+      // The pinned ids are the table's rows, in the order shown.
+      assert.deepEqual(context?.ids, table!.rows.map((row) => row[table!.columns.indexOf("id")]));
+      assert.equal(context?.ids?.length, 12);
+      const cachedFailures = cache.countGraphCache({ tenantId: tenant.id, resource: "signIns", filters: [{ field: "status.errorCode", op: "neq", value: 0 }] }).total;
+      assert.ok(cachedFailures < 12, "some of the shown rows are older than the cache window");
+
+      const liveReads = graph.requests.filter(isLive).length;
+      const before = prompts.length;
+      script([{ kind: "tenant", sources: [], tool: "count_cached", params: { resource: "signIns" } }, { final: true, answer: "Twelve." }]);
+      const second = (await store.sendIntuneChatMessage({ content: "How many of these are there?", conversationId: first.conversation.id })).assistantMessage;
+      assert.equal(second.status, "completed", second.content);
+      assert.equal(graph.requests.filter(isLive).length, liveReads, "the follow-up collected nothing");
+      const observed = prompts.slice(before).find((prompt) => prompt.includes("Observation:"));
+      assert.ok(observed, "the model read the follow-up's tool result");
+      assert.match(observed!, /"totalCount":\s*12\b/);
+      assert.match(observed!, /The earlier list of 12 sign-ins, collected live for that answer\./);
+      assert.doesNotMatch(second.content, /re-read the current data/);
+      for (const prompt of prompts) assert.doesNotMatch(prompt, SENTINEL);
+    });
+  });
+
+  for (const c of [
+    { name: "local provider", provider: LOCAL, stop: false },
+    { name: "mocked hosted provider", provider: HOSTED, stop: false },
+    { name: "local provider, stopped collection", provider: LOCAL, stop: true },
+    { name: "mocked hosted provider, stopped collection", provider: HOSTED, stop: true },
+  ]) {
+    it(`a covered list of a live answer's pinned rows is answered by code, with no row value to the model: ${c.name} (A7L-1)`, async () => {
+      await withChatApp(c.provider, "always-agentic", async ({ store, cache, prompts, script, consent, onLiveRead }) => {
+        const stop = new AbortController();
+        if (c.stop) onLiveRead((call) => { if (call === 15) stop.abort(); });
+        script([{ kind: "tenant", sources: [], tool: "count_cached", params: failedThirtyDays }, { final: true, answer: "Model answer." }]);
+        const first = await store.streamIntuneChatMessage({ content: "Which sign-ins failed in the last 30 days?", ...consent }, () => {}, ...(c.stop ? [{ signal: stop.signal }] : []));
+        assert.equal(first.assistantMessage.status, "completed", first.assistantMessage.content);
+        const context = readChatResultContext(cache, first.conversation.id, tenant.id);
+        assert.ok(context?.live, "the live list was pinned");
+        assert.equal(context!.live!.exact, !c.stop);
+
+        script([
+          { kind: "tenant", sources: [], tool: "count_cached", params: { resource: "signIns", where: { "status.errorCode": { neq: 0 } }, list: true } },
+          { final: true, answer: "Model answer." },
+        ]);
+        const second = (await store.sendIntuneChatMessage({ content: "Which of these sign-ins failed?", conversationId: first.conversation.id, ...consent })).assistantMessage;
+        assert.equal(second.status, "completed", second.content);
+        assert.match(second.content, new RegExp(`^${context!.ids!.length} collected Sign-in logs of the earlier list match status\\.errorCode neq 0\\.`));
+        assert.doesNotMatch(second.content, /Model answer|cached/);
+        const table = second.dataTables?.[0];
+        assert.ok(table?.liveCoverage, "the table reads collected");
+        assert.match(JSON.stringify(second.dataTables), SENTINEL);
+        for (const prompt of prompts) assert.doesNotMatch(prompt, SENTINEL);
+      });
+    });
+  }
+
+  it("a breakdown of a live answer's pinned rows gives the model no group key that is a row value (A7L-1)", async () => {
+    await withChatApp(LOCAL, "always-agentic", async ({ store, prompts, script }) => {
+      script([{ kind: "tenant", sources: [], tool: "count_cached", params: failedThirtyDays }, { final: true, answer: "Model answer." }]);
+      const first = await store.sendIntuneChatMessage({ content: "Which sign-ins failed in the last 30 days?" });
+      script([
+        { kind: "tenant", sources: [], tool: "count_cached", params: { resource: "signIns", groupBy: "userPrincipalName" } },
+        { final: true, answer: "Model answer." },
+      ]);
+      const before = prompts.length;
+      await store.sendIntuneChatMessage({ content: "Which users are behind these?", conversationId: first.conversation.id });
+      assert.ok(prompts.slice(before).some((prompt) => /"withheldGroups":\{"userPrincipalName":\d+\}/.test(prompt)), "the breakdown reached the model without its keys");
+      for (const prompt of prompts) assert.doesNotMatch(prompt, SENTINEL);
+    });
+  });
+
+  it("re-reads and says so when the live rows behind 'these' expired (A7 live part)", async () => {
+    await withChatApp(LOCAL, "always-agentic", async ({ store, cache, script }) => {
+      script([{ kind: "tenant", sources: [], tool: "count_cached", params: failedThirtyDays }, { final: true, answer: "Model answer." }]);
+      const first = await store.sendIntuneChatMessage({ content: "Which sign-ins failed in the last 30 days?" });
+      assert.ok(readChatResultContext(cache, first.conversation.id, tenant.id)?.live);
+      cache.resetChatAnswerRows({ tenantId: tenant.id, conversationId: first.conversation.id, messageId: first.assistantMessage.id });
+      script([{ kind: "tenant", sources: [], tool: "count_cached", params: { resource: "signIns" } }, { final: true, answer: "Model answer." }]);
+      const second = (await store.sendIntuneChatMessage({ content: "How many of these are there?", conversationId: first.conversation.id })).assistantMessage;
+      assert.equal(second.status, "completed", second.content);
+      assert.match(second.content, /^The sign-ins collected for the earlier list have expired, so this re-read the current data\.\n\n/);
     });
   });
 });

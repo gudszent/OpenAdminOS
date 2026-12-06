@@ -107,15 +107,16 @@ export function largeResultObservation(metadata: LargeResultMetadata): Record<st
  * value, so conversation memory cannot carry one into a later turn. The table
  * itself travels in the message's table data.
  */
-export function largeResultAnswer(input: { label: string; conditions: string; metadata: LargeResultMetadata; /** Code-written lines after the count, such as rows the comparison left out. */ more?: readonly string[] }): string {
+export function largeResultAnswer(input: { label: string; conditions: string; metadata: LargeResultMetadata; /** Code-written lines after the count, such as rows the comparison left out. */ more?: readonly string[]; /** The rows were collected live for an earlier answer, not cached. */ collected?: boolean }): string {
   const { rowCount, coverage } = input.metadata;
   const count = rowCount.toLocaleString("en-US");
+  const source = input.collected ? "collected" : "cached";
   const lines = [
     rowCount === 0
-      ? input.conditions ? `No cached ${input.label} match ${input.conditions}.` : `No ${input.label} are cached.`
+      ? input.conditions ? `No ${source} ${input.label} match ${input.conditions}.` : `No ${input.label} are ${source}.`
       : input.conditions
-        ? `${count} cached ${input.label} match ${input.conditions}.`
-        : `${count} ${input.label} are cached.`,
+        ? `${count} ${source} ${input.label} match ${input.conditions}.`
+        : `${count} ${input.label} are ${source}.`,
   ];
   lines.push(...(input.more ?? []));
   if (coverage) lines.push(coverage.replace(/\brefreshedAt\b/g, "the last refresh"));

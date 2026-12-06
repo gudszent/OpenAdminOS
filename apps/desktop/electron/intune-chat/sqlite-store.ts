@@ -330,6 +330,15 @@ export interface ProjectRowsInput {
   ids?: string[];
 }
 
+/**
+ * One answer's live rows (chat_answer_rows) read in place of the cache, for a
+ * follow-up pinned to them. A read under it sees nothing once they expire.
+ */
+export interface ChatAnswerRowsRef {
+  conversationId: string;
+  messageId: string;
+}
+
 /** At most this many live rows are kept for one answer (SPEC, 30-day sign-ins). */
 export const CHAT_ANSWER_ROW_LIMIT = 100_000;
 /** Temporary answer rows are removed this long after their collection. */
@@ -2643,15 +2652,17 @@ export class IntelligenceSqliteStore {
     sort?: { field: string; direction?: "asc" | "desc" };
     /** Restricts the read to these rows, as in countGraphCache. */
     ids?: string[];
+    /** Reads one answer's live rows instead of the cache. */
+    answer?: ChatAnswerRowsRef;
     limit?: number;
     offset?: number;
   }): GraphCacheQueryResult {
     const offset = input.offset ?? 0;
     const limit = Math.max(1, Math.min(50, Math.floor(input.limit ?? 25)));
-    const { where, args } = graphCacheWhere(input);
+    const { table, where, args } = graphCacheWhere(input);
     const sql = `
       SELECT raw_json, refreshed_at, COUNT(*) OVER () AS total_count
-      FROM graph_resources
+      FROM ${table}
       WHERE ${where.join(" AND ")}
       ORDER BY ${this.queryGraphCacheOrder(input.tenantId, input.resource, input.sort)}
       LIMIT ? OFFSET ?`;
@@ -2659,7 +2670,7 @@ export class IntelligenceSqliteStore {
       .prepare(sql)
       .all(...args, limit, offset) as unknown as QueryCacheRow[];
     const totalCount = rows[0]?.total_count ?? (offset > 0
-      ? (this.db.prepare(`SELECT COUNT(*) AS n FROM graph_resources WHERE ${where.join(" AND ")}`).get(...args) as { n: number }).n
+      ? (this.db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE ${where.join(" AND ")}`).get(...args) as { n: number }).n
       : 0);
     const hasMore = offset + rows.length < totalCount;
     return {
@@ -2692,10 +2703,12 @@ export class IntelligenceSqliteStore {
     ids?: string[];
     listLimit?: number;
     sort?: { field: string; direction?: "asc" | "desc" };
+    /** Counts one answer's live rows instead of the cache. */
+    answer?: ChatAnswerRowsRef;
   }): { total: number; groups: Record<string, Record<string, number>>; missing?: Record<string, number>; rows?: unknown[] } {
-    const { where, args } = graphCacheWhere(input);
-    const order = input.sort ? this.queryGraphCacheOrder(input.tenantId, input.resource, input.sort) : COUNT_LIST_ORDER;
-    return this.countRowsWhere("graph_resources", where, args, input.groupBy, input.listLimit, order);
+    const { table, where, args } = graphCacheWhere(input);
+    const order = input.sort ? this.queryGraphCacheOrder(input.tenantId, input.resource, input.sort) : input.answer ? ANSWER_LIST_ORDER : COUNT_LIST_ORDER;
+    return this.countRowsWhere(table, where, args, input.groupBy, input.listLimit, order);
   }
 
   /** The ORDER BY of a query_cache read: its sort, or the most recently seen first. */
@@ -2724,11 +2737,13 @@ export class IntelligenceSqliteStore {
     ids?: string[];
     order: { kind: "count" } | { kind: "query"; sort?: { field: string; direction?: "asc" | "desc" } };
     limit: number;
+    /** Reads one answer's live rows instead of the cache. */
+    answer?: ChatAnswerRowsRef;
   }): string[] {
-    const { where, args } = graphCacheWhere(input);
-    const order = input.order.kind === "count" ? COUNT_LIST_ORDER : this.queryGraphCacheOrder(input.tenantId, input.resource, input.order.sort);
+    const { table, where, args } = graphCacheWhere(input);
+    const order = input.order.kind === "count" ? (input.answer ? ANSWER_LIST_ORDER : COUNT_LIST_ORDER) : this.queryGraphCacheOrder(input.tenantId, input.resource, input.order.sort);
     const rows = this.db
-      .prepare(`SELECT graph_id FROM graph_resources WHERE ${where.join(" AND ")} ORDER BY ${order} LIMIT ?`)
+      .prepare(`SELECT graph_id FROM ${table} WHERE ${where.join(" AND ")} ORDER BY ${order} LIMIT ?`)
       .all(...args, Math.max(0, Math.floor(input.limit))) as unknown as Array<{ graph_id: string }>;
     return rows.map((row) => row.graph_id);
   }
@@ -5299,9 +5314,14 @@ function isChatInvestigationMode(value: unknown): value is ChatInvestigationMode
 const COUNT_LIST_ORDER = "lower(COALESCE(display_name, graph_id)) ASC, graph_id ASC";
 
 /** The WHERE of a cache read: the tenant's resource, its filters and, when given, only these graph ids. */
-function graphCacheWhere(input: { tenantId: string; resource: GraphCacheResourceKind; filters?: GraphCacheQueryPredicate[]; ids?: string[] }): { where: string[]; args: Array<string | number> } {
+function graphCacheWhere(input: { tenantId: string; resource: GraphCacheResourceKind; filters?: GraphCacheQueryPredicate[]; ids?: string[]; answer?: ChatAnswerRowsRef }): { table: "graph_resources" | "chat_answer_rows"; where: string[]; args: Array<string | number> } {
   const where: string[] = ["tenant_id = ?", "resource = ?"];
   const args: Array<string | number> = [input.tenantId, input.resource];
+  if (input.answer) {
+    // One answer's live rows, while they have not expired.
+    where.push("message_id = ?", "conversation_id = ?", "EXISTS (SELECT 1 FROM chat_answer_collections c WHERE c.message_id = chat_answer_rows.message_id AND c.expires_at > ?)");
+    args.push(input.answer.messageId, input.answer.conversationId, utcIso());
+  }
   for (const predicate of input.filters ?? []) {
     const built = buildGraphCachePredicateSql(predicate);
     where.push(built.sql);
@@ -5311,8 +5331,11 @@ function graphCacheWhere(input: { tenantId: string; resource: GraphCacheResource
     where.push("graph_id IN (SELECT value FROM json_each(?))");
     args.push(JSON.stringify(input.ids));
   }
-  return { where, args };
+  return { table: input.answer ? "chat_answer_rows" : "graph_resources", where, args };
 }
+
+/** A live answer's rows keep the order the answer showed them in. */
+const ANSWER_LIST_ORDER = "display_order ASC";
 
 function buildGraphCachePredicateSql(predicate: GraphCacheQueryPredicate): {
   sql: string;

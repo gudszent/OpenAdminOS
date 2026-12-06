@@ -82,9 +82,22 @@ export interface ChatResultContext {
   partOfMatch?: true;
   /** The cache the answer read: a follow-up says how it changed since. */
   revision?: ChatResultRevision;
+  /** The rows are sign-ins collected live for that answer (chat_answer_rows), not cache rows: the ids are theirs. */
+  live?: ChatResultLive;
   /** The question's shape (its set, subset, split and list), so "what about macOS?" asks it again with macOS. */
   shape?: { filters: GraphCacheQueryPredicate[]; focus?: { label: string; filters: GraphCacheQueryPredicate[] }; breakdown: string[]; list: boolean; breakdownOnSubset?: boolean; subsetReplacesSet?: boolean; windowQuestion?: string };
   computedAt: string;
+}
+
+/** An answer's live rows a context points to, and what their collection covered, in words. */
+export interface ChatResultLive {
+  conversationId: string;
+  messageId: string;
+  collectedAt: string;
+  /** Code-written: the list and the interval its collection covered, for a follow-up's read. */
+  coverage: string;
+  /** The list's read lay within what was collected. An inexact list is incomplete, so a read of it is large (rule b). */
+  exact: boolean;
 }
 
 /** How many matched row ids a follow-up context keeps; a larger set is narrowed by its filters. */
@@ -929,6 +942,8 @@ export function readChatResultContext(store: IntelligenceSqliteStore, conversati
   // Written by this app only; a resource it no longer caches reads no rows.
   if (typeof value.resource !== "string" || typeof value.total !== "number") return undefined;
   if (value.ids !== undefined && (!Array.isArray(value.ids) || value.ids.some((id) => typeof id !== "string"))) return undefined;
+  const live = value.live as Partial<ChatResultLive> | undefined;
+  if (live !== undefined && (typeof live !== "object" || live === null || ([live.conversationId, live.messageId, live.collectedAt, live.coverage].some((field) => typeof field !== "string") || typeof live.exact !== "boolean"))) return undefined;
   // Version 1 was managed devices only and kept no revision.
   if (value.version === 1) {
     if (value.resource !== "managedDevices") return undefined;
@@ -967,6 +982,8 @@ export type ChatListing = (
   total: number;
   /** The cache revision the rows were read from. */
   revision: ChatResultRevision;
+  /** The rows are an answer's live rows (chat_answer_rows), and the ids are theirs. */
+  live?: ChatResultLive;
 };
 
 /**
@@ -986,7 +1003,7 @@ export function listingContext(input: {
 }): ChatResultContext | undefined {
   const last = input.listings.at(-1);
   if (!last) return undefined;
-  const setKey = (listing: ChatListing) => `${listing.resource}\u0000${JSON.stringify(listing.filters)}\u0000${JSON.stringify(listing.revision)}`;
+  const setKey = (listing: ChatListing) => `${listing.resource}\u0000${JSON.stringify(listing.filters)}\u0000${JSON.stringify(listing.revision)}\u0000${listing.live?.messageId ?? ""}`;
   if (input.listings.some((listing) => setKey(listing) !== setKey(last))) return undefined;
   const { tenantId } = input;
   const resource = last.resource;
@@ -1026,6 +1043,7 @@ export function listingContext(input: {
     ...(within ? { withinEarlier: true as const } : {}),
     ...(partOfMatch ? { partOfMatch: true as const } : {}),
     revision: last.revision,
+    ...(last.live ? { live: last.live } : {}),
     computedAt: input.computedAt,
   };
 }
@@ -1040,8 +1058,8 @@ const NUMBER_WORDS: Record<string, number> = { one: 1, two: 2, three: 3, four: 4
 export type FollowUpReference =
   /** The loop answers it on these rows, applied by the host to every cache call on the resource. */
   | { kind: "pin"; context: ChatResultContext; ids: string[] }
-  /** No rows were kept, so the planner re-reads the current data, and the answer says so. */
-  | { kind: "re-read"; reason: "over-cap" | "not-kept" };
+  /** No rows were kept (or the live rows kept expired), so the planner re-reads the current data, and the answer says so. */
+  | { kind: "re-read"; reason: "over-cap" | "not-kept" | "expired" };
 
 /**
  * How a follow-up no sentence shape answered refers to the earlier answer:
@@ -1074,7 +1092,8 @@ export function followUpReference(input: { question: string; previous?: ChatResu
  */
 export function pinnedRowChanges(store: IntelligenceSqliteStore, tenantId: string, pin: { context: ChatResultContext; ids: string[] }): { added: number; gone: number; pinned: number } | undefined {
   const then = pin.context.revision;
-  if (!then) return undefined;
+  // Live rows are the answer's own copy: a cache refresh does not change them.
+  if (!then || pin.context.live) return undefined;
   const now = chatResultRevision(store, tenantId, pin.context.resource);
   if (then.snapshotId === now.snapshotId && then.refreshedAt === now.refreshedAt) return undefined;
   const resource = pin.context.resource;

@@ -1058,8 +1058,11 @@ export function logWindowCoverage(status: {
    * not the list's.
    */
   pinnedFromRows?: number;
+  /** Set when the rows are an earlier answer's live list (tools.ts withPinnedRows): what its collection covered. */
+  liveCoverage?: string;
 }): { coverage?: string } {
   if (!isGraphCacheLogResource(status.resource)) return {};
+  if (status.liveCoverage) return { coverage: status.liveCoverage };
   const days = GRAPH_CACHE_LOG_WINDOW_DAYS;
   if (status.pinnedFromRows !== undefined) {
     // TODO(ugur): new copy for a follow-up on a pinned log list (tasks/chat-large-results-checks-plan.md, A7).

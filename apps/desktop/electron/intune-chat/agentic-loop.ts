@@ -21,7 +21,7 @@ import type {
 import { GRAPH_CACHE_RESOURCES, asksAboutMicrosoftRoadmap, asksHowTo, pathForResource, resolveQuestionKind } from "./planner.js";
 import { buildIntuneChatSystemPrompt } from "../state-helpers.js";
 import { fenceTenantData, HostedRedactionResidueError, reasoningWithoutAnswerInChain, resolveContextWindow, stripTenantDataFences } from "@openadminos/runtime";
-import { cacheCallWhere, cacheListResult, liveSignInResult, missingOptionalFieldNote, tenantDataSourceForTool, withoutRowValues } from "./tools.js";
+import { cacheCallWhere, cacheListResult, livePinned, liveSignInResult, pinnedQuestionForms, missingOptionalFieldNote, tenantDataSourceForTool, withoutRowValues } from "./tools.js";
 import { estimateRowTokens, largeResultAnswer, largeResultObservation, resultRowTokenLimit, resultSize } from "./result-size.js";
 import { writeMcpQuery } from "./mcp-query-writer.js";
 import { writeChatDebugEntry } from "./debug-log.js";
@@ -1112,14 +1112,20 @@ export async function runAgenticChat(
       // shape or with any conditions (sorted, paged, grouped, rewritten, wider or narrower).
       const earlier = largeReads.has(listed.key);
       let size: ReturnType<typeof resultSize> = { large: false };
+      let covered = false;
+      const livePin = livePinned(input.tools, listed.resource);
       let rowTokens = 0;
       let rowTokenLimit: number | undefined;
       // A zero or a result the tool corrected (cachedValues, correctedCount, widerMatches) needs the model's reading.
       if (!earlier && listed.plainList && listed.total > 0 && !listed.corrections) {
         const question = input.adminQuestion ?? input.question;
         // Rule (a): the call's conditions, in the where or the filters form, cover the whole question.
-        const coverage = listed.where ? callCoverage(input, question, listed.resource, { where: listed.where }) : undefined;
-        const covered = Boolean(coverage?.covered && !coverage.drop?.length && !coverage.sameAs?.length && !coverage.rank);
+        // Under a live pin the pointing words are not a condition, as in the answer pack.
+        const forms = livePin ? pinnedQuestionForms(question, listed.resource) : [question];
+        covered = forms.some((form) => {
+          const coverage = listed.where ? callCoverage(input, form, listed.resource, { where: listed.where }) : undefined;
+          return Boolean(coverage?.covered && !coverage.drop?.length && !coverage.sameAs?.length && !coverage.rank);
+        });
         // Rule (c) needs the provider's context window: looked up once per run, and only when rules (a) and (b) leave it to decide.
         if (covered && listed.complete && input.providerIsLocal && !rowLimit) {
           const model = input.model ?? input.llm.defaultModel;
@@ -1131,6 +1137,9 @@ export async function runAgenticChat(
         rowTokenLimit = rowLimit?.tokens;
         rowTokens = estimateRowTokens(listed.rows, listed.total);
         size = resultSize({ covered, complete: listed.complete, rowTokens, ...(rowTokenLimit !== undefined ? { rowTokenLimit } : {}) });
+        // "These" after a live answer, which was large whatever its size: a covered list of its rows is answered by
+        // code with its table, and no row reaches the model (owner decision 2, 2026-12-06).
+        if (livePin && covered) size = { large: true, reason: size.large ? size.reason : "incomplete" };
       }
       if (earlier || size.large) {
         large = true;
@@ -1148,7 +1157,7 @@ export async function runAgenticChat(
         if (!earlier && invalidQueries.size === 0 && [...required].every(id => attemptedServers.has(id))) {
           const label = GRAPH_CACHE_RESOURCES.find(entry => entry.resource === listed.resource)?.label ?? listed.resource;
           // Rows the comparison left out for want of a value are said, without names: these rows stay with the table.
-          const answer = largeResultAnswer({ label, conditions: listed.conditions, metadata, more: missingValueLines(execution.result, { names: false }) });
+          const answer = largeResultAnswer({ label: livePin ? `${label} of the earlier list` : label, conditions: listed.conditions, metadata, more: missingValueLines(execution.result, { names: false }), collected: livePin });
           return { ok: true, answer, toolTrace, iterations: iteration, ...(responseModel ? { model: responseModel } : {}), documentationSources: [], followUps: [] };
         }
       }
@@ -1157,7 +1166,8 @@ export async function runAgenticChat(
     // but not a group key or name that is a row value (a breakdown by userPrincipalName lists the principals).
     if (!large && !listed && !live && action.tool === "count_cached" && !execution.trace.error && !input.voice) {
       const resource = cacheToolResource(action.tool, action.params);
-      if (resource && largeReads.has(resource)) {
+      // An earlier answer's live rows were large: their breakdowns follow the same group-key rule.
+      if (resource && (largeReads.has(resource) || livePinned(input.tools, resource))) {
         observed = withoutRowValues(input.tools, resource, observed);
         // The nudge reads what the model reads: no pointer to names or values withheld from it.
         missedValues = missedValuesNudge(observed as MissedValuesRead);
