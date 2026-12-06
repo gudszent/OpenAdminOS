@@ -1,7 +1,7 @@
 import { buildReplySchema } from "./reply-schema.js";
-import { countAnswer, missingValueLines } from "./count-answer.js";
+import { countAnswer, fieldWords, missingValueLines } from "./count-answer.js";
 import { questionCoverage, type Coverage, type KnownTerm } from "./question-coverage.js";
-import { formatCacheSchema } from "./cache-schema.js";
+import { formatCacheSchema, type CacheSchema } from "./cache-schema.js";
 import { isSophosReadTool, SOPHOS_READ_TOOLS } from "../sophos/reads.js";
 import { assertVoicePromptBudget, clipVoiceText, VOICE_ANSWER_INSTRUCTIONS, VOICE_PROMPT_BYTE_LIMIT } from "./voice-context.js";
 import { NOVA_PROFILE_BLOCK_END } from "../nova-profile.js";
@@ -1782,6 +1782,7 @@ function agenticSystemParts(input: RunAgenticChatInput, questionKind: IntuneChat
     'Use only the field paths listed for a resource. Name nested fields by their dotted path, for example where:{"deviceDetail.isManaged":false}. Where values are listed, filter with one of them exactly. Compare numbers as numbers and booleans as true or false. A list field matches an item with {"contains":"value"}. To count rows without a value, use {"neq":value}, for example every value except 0 is {"neq":0}.',
     'For a period relative to today, use a day window on a datetime field and never compute a date yourself: "in the last 90 days" or "recently" is {"withinLastDays":90}, for example where:{"enrolledDateTime":{"withinLastDays":90}}; "not in the last 30 days", "older than" or "stale" is {"olderThanDays":30}, for example where:{"lastSyncDateTime":{"olderThanDays":30}}.',
     'For a breakdown or the largest group, make one count_cached call with groupBy, not one call per value.',
+    'In the answer, name a field by its label in fieldLabels (for example "account enabled", not accountEnabled), never by its field path.',
     'When the admin names a person by name, filter a display name field with contains, for example where:{"userDisplayName":{"contains":"Anna Kovacs"}}. Never guess a userPrincipalName.',
     'Filters preserve JSON types: accountEnabled, securityEnabled and isEncrypted take boolean true or false. For every count, total or breakdown (per OS, per state), call count_cached with the filter and groupBy and state its totalCount and groups; never count returned rows yourself. For list requests, use count_cached with list:true and state the match count. The host handles table and CSV notices. Do not claim a table or file is attached. To read additional query_cache pages, pass nextOffset as offset while hasMore is true.',
     "",
@@ -1822,7 +1823,7 @@ function agenticSystemParts(input: RunAgenticChatInput, questionKind: IntuneChat
       const schema = input.tools.store.graphCacheSchema(input.tenant.id, resource);
       // An optional property Graph refused for this tenant is named with what it needs, so the model says so.
       const missingOptional = (pathForResource(resource).optionalSelect?.fields ?? []).flatMap(field => missingOptionalFieldNote(input.tools, resource, field) ?? []);
-      if (schema) return `${label}. ${fenceTenantData(formatCacheSchema(resource, schema), "cache:schema")}${missingOptional.length ? `\n${missingOptional.join(" ")}` : ""}`;
+      if (schema) return `${label}. ${fenceTenantData(`${formatCacheSchema(resource, schema)}${fieldLabelsLine(schema)}`, "cache:schema")}${missingOptional.length ? `\n${missingOptional.join(" ")}` : ""}`;
       const fields = [...new Set([...(pathForResource(resource).select ?? []), ...input.tools.store.graphCacheFields(input.tenant.id, resource)])];
       return `${label}, not cached yet, fields: ${fenceTenantData(fields.slice(0, 24), "cache:fields")}.`;
     }),
@@ -1861,6 +1862,15 @@ function agenticSystemParts(input: RunAgenticChatInput, questionKind: IntuneChat
     questionKind === undefined ? kindProtocol([...servers.map((server) => server.id), ...(docsIndexInPlay ? ["docs-index"] : [])]) : "",
   ].filter(Boolean).join("\n");
   return { fixed, notes };
+}
+
+/** The words the answer uses for a schema's field paths, for the fields the schema lists (e2e round 2, W1). */
+function fieldLabelsLine(schema: CacheSchema): string {
+  const labels = Object.fromEntries(schema.fields
+    .filter((field) => field.filled > 0 && !(field.types.length === 1 && field.types[0] === "object") && !/@odata\./.test(field.path))
+    .map((field) => [field.path, fieldWords(field.path)])
+    .filter(([path, words]) => path !== words));
+  return Object.keys(labels).length ? `\nfieldLabels: ${JSON.stringify(labels)}` : "";
 }
 
 function buildLoopPrompt(input: RunAgenticChatInput, turns: LoopTurn[], turnNotes = ""): string {

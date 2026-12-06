@@ -1749,3 +1749,24 @@ it("does not rerun a call the host rejected for its parameters, and says it fail
     assert.equal(result.ok && result.answer, "There is 1 managed device.");
   } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
 });
+
+it("gives the model plain-word labels for the schema's field paths and a rule to use them (e2e round 2, W1)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "field-labels-loop-"));
+  const store = seededStore(dir);
+  try {
+    store.replaceGraphResources({ tenantId: tenant.id, resource: "managedDevices", label: "Devices", scopeSet: [], refreshedAt: new Date().toISOString(),
+      rows: [{ id: "device-1", deviceName: "WIN-01", operatingSystem: "Windows", isEncrypted: false, complianceState: "compliant", deviceDetail: { isManaged: true } }] });
+    const systems: string[] = [];
+    const llm: RunLlmApi = { ...scriptedLlm([]), async complete(options) { systems.push(options.system ?? ""); return { text: JSON.stringify({ kind: "tenant", sources: [], final: true, answer: "One device." }), model: "mock-model" }; } };
+    await runAgenticChat(baseInput(store, llm));
+    const system = systems[0]!;
+    assert.match(system, /fieldLabels: \{[^}]*"isEncrypted":"encryption"/);
+    assert.match(system, /fieldLabels: \{[^}]*"complianceState":"compliance state"/);
+    assert.match(system, /fieldLabels: \{[^}]*"deviceDetail\.isManaged":"managed device"/);
+    assert.doesNotMatch(system, /fieldLabels: \{[^}]*"id":/, "a path that is already a word gets no label");
+    assert.match(system, /name a field by its label in fieldLabels \(for example "account enabled", not accountEnabled\), never by its field path/);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
