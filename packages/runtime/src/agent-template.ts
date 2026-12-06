@@ -1124,7 +1124,7 @@ async function runGraphSkill(
     const fetchedAt = new Date();
     const devices = await ctx.graph.listManagedDevices();
     ctx.log("info", `Loaded ${devices.length} managed devices.`);
-    GRAPH_READS.set(devices, { fetchedAt: isoSeconds(fetchedAt) });
+    GRAPH_READS.set(devices, { fetchedAt: isoSeconds(fetchedAt), path: settings.path });
     return devices as ManagedDeviceRecord[];
   }
 
@@ -1163,7 +1163,7 @@ async function runGraphSkill(
     const window = windowFrom && settings.window
       ? { from: windowFrom, to: windowEnd(unwrapped, settings.window.field) }
       : undefined;
-    GRAPH_READS.set(unwrapped, { fetchedAt: isoSeconds(runTime), ...(window ? { window } : {}) });
+    GRAPH_READS.set(unwrapped, { fetchedAt: isoSeconds(runTime), path: settings.path, ...(window ? { window } : {}) });
     ctx.log(
       "info",
       `Loaded ${unwrapped.length} items from ${settings.method} ${settings.path}.`,
@@ -1181,9 +1181,15 @@ async function runGraphSkill(
  */
 interface GraphRead {
   fetchedAt: string;
+  /** The Graph path read, so a check runs only over rows of its own resource. */
+  path: string;
   window?: { from: string; to: string };
 }
 const GRAPH_READS = new WeakMap<object, GraphRead>();
+
+function normalizedGraphPath(path: string): string {
+  return path.split("?")[0]!.replace(/\/+$/, "").toLowerCase();
+}
 
 /** ISO 8601 in UTC to the second, the form Graph `$filter` accepts. */
 function isoSeconds(date: Date): string {
@@ -1379,6 +1385,17 @@ function transformRunChecks(
     throw new Error(
       `transform "${skillId}": run-checks source must be a Graph step's output, such as "{{ load.output }}"; other arrays may hold only part of a read.`,
     );
+  }
+  // An empty read of another resource would otherwise report "none" for a
+  // check whose rows were never read, so the read path must be the check's.
+  const readPath = normalizedGraphPath(read.path);
+  for (const id of checks) {
+    const check = builtInCheck(id)!;
+    if (normalizedGraphPath(check.graphPath) !== readPath) {
+      throw new Error(
+        `transform "${skillId}": check "${id}" reads ${check.resource} from ${check.graphPath}, but the source was read from ${read.path}. Point source at a Graph step that reads ${check.graphPath}.`,
+      );
+    }
   }
   const revision = `${ctx.runId ?? "run"}@${read.fetchedAt}`;
   const results = runChecks(checks, {

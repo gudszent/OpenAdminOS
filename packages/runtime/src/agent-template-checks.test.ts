@@ -113,6 +113,29 @@ describe("run-checks transform", () => {
       /transform "checks": run-checks source must be a Graph step's output/);
   });
 
+  it("refuses a check whose resource the source did not read, even when the source is empty", async () => {
+    const template = parseAgentTemplate(manifest({
+      services: ["entra", "intune"], checks: ["devices.noncompliant-by-os-version"],
+    }));
+    await assert.rejects(run(template, []),
+      /transform "checks": check "devices\.noncompliant-by-os-version" reads managedDevices from \/deviceManagement\/managedDevices, but the source was read from \/auditLogs\/signIns/);
+  });
+
+  it("runs a check whose resource the source read", async () => {
+    const template = JSON.parse(manifest({ services: ["intune"], checks: ["devices.noncompliant-by-os-version"], tier: "free" }));
+    template.skills[0].settings = {
+      method: "GET", path: "/deviceManagement/managedDevices/", scopes: ["DeviceManagementManagedDevices.Read.All"],
+      select: ["id", "complianceState", "operatingSystem", "osVersion"],
+    };
+    const rows = [
+      { id: "d1", complianceState: "noncompliant", operatingSystem: "Windows", osVersion: "10.0.19045" },
+      { id: "d2", complianceState: "compliant", operatingSystem: "Windows", osVersion: "10.0.19045" },
+    ];
+    const { output } = await run(parseAgentTemplate(JSON.stringify(template)), rows);
+    assert.equal(output.results[0]!.state, "findings");
+    assert.equal(output.results[0]!.coverage.resource, "managedDevices");
+  });
+
   it("keeps the schema's check id list equal to the built-in checks", () => {
     const schema = JSON.parse(readFileSync(new URL("../../../schemas/agent-template.schema.json", import.meta.url), "utf8"));
     const ids = schema.$defs.transformSkill.allOf[1].properties.settings.properties.checks.items.enum;
