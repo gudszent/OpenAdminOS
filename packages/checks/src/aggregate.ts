@@ -237,7 +237,7 @@ function matches(predicate: AggregatePredicate, value: ScalarValue): boolean {
 }
 
 /** The scalar at a path, or undefined when it is absent, null, empty or not a scalar. */
-function scalarAt(row: AggregateRow, path: FieldPath): ScalarValue | undefined {
+export function scalarAt(row: AggregateRow, path: FieldPath): ScalarValue | undefined {
   let current: unknown = row;
   for (const part of path.split(".")) {
     if (current === null || typeof current !== "object" || !Object.hasOwn(current, part)) return undefined;
@@ -258,7 +258,7 @@ function isRepresentableTime(ms: number): boolean {
 }
 
 /** Epoch milliseconds from a zoned ISO string or a number, or undefined. */
-function timeAt(row: AggregateRow, path: FieldPath): number | undefined {
+export function timeAt(row: AggregateRow, path: FieldPath): number | undefined {
   const value = scalarAt(row, path);
   let ms = Number.NaN;
   if (typeof value === "string" && ZONED_ISO_TIME.test(value)) ms = Date.parse(value);
