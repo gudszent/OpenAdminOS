@@ -7,6 +7,7 @@ const VERSIONED_PACKAGES = [
   "package.json",
   "apps/desktop/package.json",
   "packages/agent-sdk/package.json",
+  "packages/checks/package.json",
   "packages/runtime/package.json",
   "packages/qa-graph/package.json",
   "packages/connector-discord/package.json",
