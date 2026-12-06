@@ -316,6 +316,17 @@ export interface GraphCacheQueryPredicate {
   value: string | number | boolean | null | Array<string | number | boolean>;
 }
 
+/** What projectRows reads: one organization's cached resource or one answer's live rows. */
+export interface ProjectRowsInput {
+  source:
+    | { kind: "cache"; tenantId: string; resource: GraphCacheResourceKind }
+    | { kind: "answer"; tenantId: string; conversationId: string; messageId: string; now?: string };
+  /** Field names or dotted paths, such as `status.errorCode`; the graph id always comes back as `id`. */
+  fields: string[];
+  filters?: GraphCacheQueryPredicate[];
+  ids?: string[];
+}
+
 /** At most this many live rows are kept for one answer (SPEC, 30-day sign-ins). */
 export const CHAT_ANSWER_ROW_LIMIT = 100_000;
 /** Temporary answer rows are removed this long after their collection. */
@@ -2899,6 +2910,76 @@ export class IntelligenceSqliteStore {
     return this.countRowsWhere("chat_answer_rows", where, args, input.groupBy, input.listLimit, "display_order ASC");
   }
 
+  /**
+   * The named fields of each row plus its graph id as `id`, read in SQL
+   * with json_extract and yielded one row at a time, so a Checks input of
+   * 100,000 rows never parses or holds raw_json in JavaScript. A dotted
+   * field (`status.errorCode`) comes back nested; an absent field is left
+   * out; a JSON null comes back as null. Filters and ids mean what they
+   * mean in countGraphCache, so a filter drops rows whose field is null or
+   * missing: do not push a check's own predicate into `filters`, or the
+   * check loses its count of rows set apart for a missing field. The cache
+   * source reads one organization's resource in graph id order; the answer
+   * source reads one answer's live rows in display order, and is undefined
+   * when they are gone, expired or not this organization's and
+   * conversation's. That expiry is checked once, at call time. The iterator
+   * reads the live table with no snapshot: drain it synchronously, with no
+   * await between rows, so no write lands mid-read.
+   */
+  projectRows(input: ProjectRowsInput & { source: { kind: "cache" } }): IterableIterator<Record<string, unknown>>;
+  projectRows(input: ProjectRowsInput): IterableIterator<Record<string, unknown>> | undefined;
+  projectRows(input: ProjectRowsInput): IterableIterator<Record<string, unknown>> | undefined {
+    const fields = [...new Set(input.fields.map((field) => field.trim()))].filter((field) => field !== "id" && field !== "graphId");
+    const paths = fields.map(projectionJsonPath);
+    const where: string[] = [];
+    const args: Array<string | number> = [];
+    const source = input.source;
+    let table: "graph_resources" | "chat_answer_rows";
+    let order: string;
+    if (source.kind === "cache") {
+      table = "graph_resources";
+      order = "graph_id ASC";
+      where.push("tenant_id = ?", "resource = ?");
+      args.push(source.tenantId, source.resource);
+    } else {
+      if (!this.getChatAnswerCollection(source)) return undefined;
+      table = "chat_answer_rows";
+      order = "display_order ASC";
+      where.push("message_id = ?", "conversation_id = ?", "tenant_id = ?");
+      args.push(source.messageId, source.conversationId, source.tenantId);
+    }
+    for (const predicate of input.filters ?? []) {
+      const built = buildGraphCachePredicateSql(predicate);
+      where.push(built.sql);
+      args.push(...built.args);
+    }
+    if (input.ids) {
+      where.push("graph_id IN (SELECT value FROM json_each(?))");
+      args.push(JSON.stringify(input.ids));
+    }
+    const columns = paths.map((_, index) => `json_type(raw_json, ?) AS t${index}, json_extract(raw_json, ?) AS v${index}`);
+    const statement = this.db.prepare(
+      `SELECT graph_id${columns.map((column) => `, ${column}`).join("")} FROM ${table} WHERE ${where.join(" AND ")} ORDER BY ${order}`,
+    );
+    const rows = statement.iterate(...paths.flatMap((path) => [path, path]), ...args) as Iterable<Record<string, unknown>>;
+    return (function* () {
+      for (const row of rows) {
+        const projected: Record<string, unknown> = { id: row.graph_id };
+        fields.forEach((field, index) => {
+          const type = row[`t${index}`];
+          if (type === null || type === undefined) return;
+          const raw = row[`v${index}`];
+          const value = type === "true" ? true
+            : type === "false" ? false
+            : type === "object" || type === "array" ? readJson<unknown>(String(raw), null)
+            : raw;
+          setProjectedField(projected, field, value);
+        });
+        yield projected;
+      }
+    })();
+  }
+
   /** Removes every answer's rows whose 24 hours have passed. Runs at store open and hourly. */
   purgeExpiredChatAnswerRows(now?: string): number {
     const result = this.db
@@ -5277,6 +5358,39 @@ function graphCacheFieldSql(field: string): string {
     throw new Error(`Unsupported cache field: ${field}`);
   }
   return `json_extract(raw_json, '$.${normalized}')`;
+}
+
+/** Path segments that would reach an object's prototype; never a Graph property. */
+const PROJECTION_FORBIDDEN_SEGMENTS = new Set(["__proto__", "constructor", "prototype"]);
+
+/** The JSON path projectRows reads a named field from; the cache's field-name rule applies. */
+function projectionJsonPath(field: string): string {
+  if (field === "@odata.type") return "$.\"@odata.type\"";
+  if (
+    !/^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*){0,3}$/.test(field)
+    || field.split(".").some((part) => PROJECTION_FORBIDDEN_SEGMENTS.has(part))
+  ) {
+    throw new Error(`Unsupported cache field: ${field}`);
+  }
+  return `$.${field}`;
+}
+
+/** Sets a projected value under its dotted path, as nested objects, through own data properties only. */
+function setProjectedField(target: Record<string, unknown>, field: string, value: unknown): void {
+  const define = (node: Record<string, unknown>, key: string, next: unknown) =>
+    Object.defineProperty(node, key, { value: next, writable: true, enumerable: true, configurable: true });
+  if (field === "@odata.type") {
+    define(target, field, value);
+    return;
+  }
+  const parts = field.split(".");
+  let node = target;
+  for (const part of parts.slice(0, -1)) {
+    const next = Object.hasOwn(node, part) ? node[part] : undefined;
+    if (next === null || typeof next !== "object" || Array.isArray(next)) define(node, part, {});
+    node = node[part] as Record<string, unknown>;
+  }
+  define(node, parts[parts.length - 1]!, value);
 }
 
 /**

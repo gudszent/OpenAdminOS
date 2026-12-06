@@ -1562,6 +1562,84 @@ describe("temporary answer rows (chat_answer_rows)", () => {
     });
   });
 
+  it("projects only the named fields of 10,000 cached rows in SQL, bound to the organization", async () => {
+    await withStore((store) => {
+      const rows = Array.from({ length: 10_000 }, (_, index) => ({ ...signIn(index), isInteractive: index % 2 === 0, deviceDetail: { browser: "Edge" } }));
+      store.replaceGraphResources({ tenantId: "tenant-1", resource: "signIns", label: "Sign-ins", scopeSet: ["AuditLog.Read.All"], refreshedAt: collectedAt, rows });
+      store.replaceGraphResources({ tenantId: "tenant-2", resource: "signIns", label: "Sign-ins", scopeSet: ["AuditLog.Read.All"], refreshedAt: collectedAt, rows: [signIn(99_999)] });
+      const fields = ["userPrincipalName", "status.errorCode", "createdDateTime", "isInteractive", "ipAddress"];
+      const parse = mock.method(JSON, "parse");
+      let projected: Array<Record<string, unknown>>;
+      try {
+        projected = [...store.projectRows({ source: { kind: "cache", tenantId: "tenant-1", resource: "signIns" }, fields })];
+        assert.equal(parse.mock.callCount(), 0, "raw_json is never parsed in JavaScript");
+      } finally {
+        parse.mock.restore();
+      }
+      assert.equal(projected.length, 10_000);
+      assert.deepEqual(projected.find((row) => row.id === "signin-5"), {
+        id: "signin-5",
+        userPrincipalName: "user5@contoso.test",
+        status: { errorCode: 50126 },
+        createdDateTime: signIn(5).createdDateTime,
+        isInteractive: false,
+      }, "only the named fields, nested by path; an absent field is left out");
+      assert.ok(projected.every((row) => !("deviceDetail" in row) && !("appDisplayName" in row)));
+
+      const failed = [...store.projectRows({
+        source: { kind: "cache", tenantId: "tenant-1", resource: "signIns" },
+        fields: ["status.errorCode"],
+        filters: [{ field: "status.errorCode", op: "neq", value: 0 }],
+        ids: ["signin-0", "signin-1", "signin-5", "signin-99999"],
+      })];
+      assert.deepEqual(failed, [{ id: "signin-0", status: { errorCode: 50126 } }, { id: "signin-5", status: { errorCode: 50126 } }], "filters and ids apply, other organizations' rows never come back");
+      assert.deepEqual([...store.projectRows({ source: { kind: "cache", tenantId: "tenant-2", resource: "signIns" }, fields: [] })], [{ id: "signin-99999" }]);
+      assert.throws(() => store.projectRows({ source: { kind: "cache", tenantId: "tenant-1", resource: "signIns" }, fields: ["status'); DROP"] }), /Unsupported cache field/);
+    });
+  });
+
+  it("projects null, missing, boolean, array and object values as they are, and refuses prototype paths", async () => {
+    await withStore((store) => {
+      store.replaceGraphResources({
+        tenantId: "tenant-1", resource: "signIns", label: "Sign-ins", scopeSet: ["AuditLog.Read.All"], refreshedAt: collectedAt,
+        rows: [
+          { id: "a", ipAddress: null, isInteractive: true, conditionalAccessPolicies: [{ id: "p1" }], status: { errorCode: 0, failureReason: "Other." } },
+          { id: "b", isInteractive: false },
+        ],
+      });
+      const source = { kind: "cache" as const, tenantId: "tenant-1", resource: "signIns" as const };
+      const fields = ["ipAddress", "isInteractive", "conditionalAccessPolicies", "status", "status.errorCode"];
+      assert.deepEqual([...store.projectRows({ source, fields })], [
+        { id: "a", ipAddress: null, isInteractive: true, conditionalAccessPolicies: [{ id: "p1" }], status: { errorCode: 0, failureReason: "Other." } },
+        { id: "b", isInteractive: false },
+      ], "null stays null, a missing field is left out");
+
+      for (const field of ["__proto__.polluted", "constructor.prototype.polluted", "status.__proto__", "prototype"]) {
+        assert.throws(() => store.projectRows({ source, fields: [field] }), /Unsupported cache field/, field);
+      }
+      const [row] = [...store.projectRows({ source, fields: ["status.errorCode"], ids: ["a"] })];
+      assert.ok(row && Object.hasOwn(row, "status") && Object.hasOwn(row.status as object, "errorCode"), "nested values are own properties");
+      assert.equal(({} as Record<string, unknown>).polluted, undefined);
+    });
+  });
+
+  it("projects one answer's live rows in display order, only for its organization and conversation", async () => {
+    await withStore((store) => {
+      addAnswer(store, "chat_1", "msg_1", "tenant-1", 6);
+      store.createConversation({ id: "chat_2", title: "Other", tenantId: "tenant-1", now: collectedAt });
+      const source = { kind: "answer" as const, ...answer1, now: collectedAt };
+      const fields = ["userPrincipalName", "status.errorCode"];
+      assert.deepEqual([...store.projectRows({ source, fields, filters: [{ field: "status.errorCode", op: "neq", value: 0 }] }) ?? []], [
+        { id: "signin-0", userPrincipalName: "user0@contoso.test", status: { errorCode: 50126 } },
+        { id: "signin-5", userPrincipalName: "user5@contoso.test", status: { errorCode: 50126 } },
+      ]);
+      assert.equal([...store.projectRows({ source, fields }) ?? []].length, 6);
+      for (const wrong of [{ tenantId: "tenant-2" }, { conversationId: "chat_2" }, { now: "2026-12-07T10:00:00.000Z" }]) {
+        assert.equal(store.projectRows({ source: { ...source, ...wrong }, fields }), undefined, JSON.stringify(wrong));
+      }
+    });
+  });
+
   it("purges expired rows hourly while the store is open", async () => {
     await withStore((store) => {
       addAnswer(store, "chat_1", "msg_1", "tenant-1", 3);
