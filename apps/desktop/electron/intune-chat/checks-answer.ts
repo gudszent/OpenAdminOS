@@ -44,8 +44,35 @@ const RESOURCE_WORDS: ReadonlyArray<readonly [GraphCacheResourceKind, RegExp]> =
   ["managedDevices", /\b(?:devices?|endpoints?|computers?|laptops?|phones?)\b/],
 ];
 
-/** Nouns of resources without checks: a question about them is not a Checks question ("compliance policies"). */
+/**
+ * Nouns of resources without checks ("compliance policies", "users"): named
+ * before any resource that has checks, they are the subject. A question
+ * about them is not a Checks question; an explicit "run checks" on them gets
+ * the answer that Checks cover sign-ins and devices only.
+ */
 const OTHER_RESOURCE_WORDS = /\b(?:polic(?:y|ies)|profiles?|configurations?|apps?|applications?|groups?|scripts?|audits?|audit logs?|roles?|role assignments?|baselines?|autopilot|assignment filters?|updates?|conditional access|secure score|licen[cs]es?)\b/;
+
+/**
+ * Users and guests are a resource without checks when they are the head of
+ * the subject ("run checks on users assigned to these devices"); directly
+ * before a noun that has checks they only modify it ("user sign-ins",
+ * "users' devices"), and that resource runs.
+ */
+const PERSON_WORDS = /\b(?:user accounts?|guest users?|users?|guests?)\b/g;
+const BEFORE_CHECKED_NOUN = new RegExp(`^(?:'s|')?\\s+(?:${RESOURCE_WORDS.map(([, words]) => words.source).join("|")})`);
+
+/** Where the first resource without checks is named, a user or guest word that only modifies a checked noun aside. */
+function otherResourceIndex(text: string): number | undefined {
+  const indexes = [OTHER_RESOURCE_WORDS.exec(text)?.index];
+  for (const match of text.matchAll(PERSON_WORDS)) {
+    if (!BEFORE_CHECKED_NOUN.test(text.slice(match.index + match[0].length))) {
+      indexes.push(match.index);
+      break;
+    }
+  }
+  const found = indexes.filter((index): index is number => index !== undefined);
+  return found.length ? Math.min(...found) : undefined;
+}
 
 const NOUNS: Partial<Record<GraphCacheResourceKind, string>> = { signIns: "sign-ins", managedDevices: "devices" };
 const LABELS: Partial<Record<GraphCacheResourceKind, string>> = { signIns: "Sign-in logs", managedDevices: "Intune managed devices" };
@@ -60,6 +87,8 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const CHECKS_TABLE_PREFIX = "Checks: ";
 /** Where an admin refreshes cached data. */
 const REFRESH_PLACE = "Settings, Data";
+/** The answer when the question names a resource without checks: no check runs and no model is asked. */
+export const CHECKS_UNSUPPORTED_RESOURCE = 'Checks cover sign-ins and devices only, so no check ran. Ask to run checks on sign-ins or devices, for example "Run checks on the sign-ins".';
 
 function normalize(question: string): string {
   return question.toLowerCase().replace(/[’`]/g, "'").replace(/\s+/g, " ").trim();
@@ -89,7 +118,11 @@ export interface ChecksRequest {
  * The checks a question asks for, or undefined when it is not a Checks
  * question: a phrase of the list, worded as a request, on a resource that
  * has checks, named in the question or taken from the earlier answer. A
- * question that names another resource ("compliance policies") is not one.
+ * question that names another resource first ("compliance policies") is
+ * not one and never falls back to the earlier answer's resource; an explicit
+ * "run checks" on it gets no request (an empty list), and answerWithChecks
+ * says what Checks cover. With "these" or "those" right before that noun the
+ * earlier result is the subject ("run checks on these users" after a sign-in list).
  * "These" reads the earlier answer's pinned rows (cache or live); without
  * kept rows it re-reads the cached window and says so.
  */
@@ -103,15 +136,23 @@ export function checksRequests(input: {
 }): ChecksRequest[] | undefined {
   if (!isChecksQuestion(input.question)) return undefined;
   const text = normalize(input.question);
-  const named = RESOURCE_WORDS.filter(([, words]) => words.test(text)).map(([resource]) => resource);
+  let named = RESOURCE_WORDS.filter(([, words]) => words.test(text)).map(([resource]) => resource);
   // Another resource named first is the subject: "app installs on these devices" asks about app installs.
-  const other = OTHER_RESOURCE_WORDS.exec(text)?.index;
+  const other = otherResourceIndex(text);
   const first = Math.min(...RESOURCE_WORDS.map(([, words]) => words.exec(text)?.index ?? Number.POSITIVE_INFINITY));
-  if (other !== undefined && other < first) return undefined;
   const fits = (resource: GraphCacheResourceKind) => checksForResource(resource).length > 0 && (named.length === 0 || named.includes(resource));
   // The current result: the stored context's resource, else what the earlier answer showed or reported rows of.
   const contextResource = [input.context?.resource, ...(input.lastAnswer?.cacheRows?.resources ?? []), ...(input.lastAnswer?.dataTables ?? []).map((table) => table.resource)]
     .find((resource): resource is GraphCacheResourceKind => resource !== undefined && checksForResource(resource).length > 0);
+  if (other !== undefined && other < first) {
+    const explicitRun = /\brun checks\b/.test(text);
+    if (!explicitRun) return undefined;
+    // "These" points at the earlier result only when it is the subject's own word ("these users"), not
+    // elsewhere in the sentence ("users assigned to these devices" asks about users).
+    if (!(/\b(?:these|those) $/.test(text.slice(0, other)) && contextResource)) return [];
+    // The subject is the earlier result: a resource named in a later clause ("assigned to devices") does not change it.
+    named = [];
+  }
   const reference = input.previousQuestion
     ? followUpReference({ question: input.question, generatedAt: input.generatedAt, ...(input.context ? { previous: input.context } : {}), previousQuestion: input.previousQuestion, earlierShowedRows: input.earlierShowedRows })
     : undefined;
@@ -154,6 +195,7 @@ export function answerWithChecks(input: {
   requests: readonly ChecksRequest[];
   timestampLocale?: ChatDateTimeLocale | undefined;
 }): ChecksAnswer {
+  if (input.requests.length === 0) return { content: CHECKS_UNSUPPORTED_RESOURCE, tables: [], trace: [], results: [], detail: "No check ran: Checks cover sign-ins and devices only" };
   const parts: string[] = [];
   const tables: ChatDataTable[] = [];
   const trace: IntuneChatToolTraceEntry[] = [];

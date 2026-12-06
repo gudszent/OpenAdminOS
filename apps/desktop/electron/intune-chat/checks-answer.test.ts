@@ -11,7 +11,7 @@ import { parseAgentTemplate, runAgentTemplate } from "@openadminos/runtime";
 import { deviceFixture } from "@openadminos/checks/fixtures/devices";
 import { CAPPED_ASKED_WINDOW, LARGE_ROWS, bucketEdgeSignIns, cappedSignIns, largeSignIns, missingKeySignIns, normalSignIns, sharedIpSignIns } from "@openadminos/checks/fixtures/signins";
 import { AppStateStore } from "../state.js";
-import { answerWithChecks, CHECKS_TRIGGER_PHRASES, checksRequests, isChecksQuestion } from "./checks-answer.js";
+import { answerWithChecks, CHECKS_TRIGGER_PHRASES, CHECKS_UNSUPPORTED_RESOURCE, checksRequests, isChecksQuestion } from "./checks-answer.js";
 import { GRAPH_CACHE_RESOURCES } from "./planner.js";
 import { IntelligenceSqliteStore, type ChatAnswerCollectionRecord } from "./sqlite-store.js";
 
@@ -155,12 +155,61 @@ describe("Checks trigger (closed English phrase list)", () => {
     });
   }
 
-  // A request about another resource, which has no checks (Fable): the phrase alone does not make it a Checks question.
-  for (const other of ["What stands out in the compliance policies?", "Anything unusual in the configuration profiles?", "Anything suspicious in the conditional access policies?", "Run checks on the apps", "Anything unusual when users log in to the portal?", "Anything unusual in app installs on these devices?"]) {
+  // A question about another resource, which has no checks (Fable): the phrase alone does not make it a Checks question.
+  for (const other of ["What stands out in the compliance policies?", "Anything unusual in the configuration profiles?", "Anything suspicious in the conditional access policies?", "Anything unusual when users log in to the portal?", "Anything unusual in app installs on these devices?"]) {
     it(`"${other}" is not a Checks question`, () => {
       assert.equal(checksRequests({ question: other, generatedAt: REFRESHED_AT, earlierShowedRows: false }), undefined);
     });
   }
+
+  const deviceContext = { version: 2 as const, tenantId: tenant.id, question: "Show me all devices", resource: "managedDevices" as const, filters: [], label: "devices", total: 2, ids: ["a", "b"], computedAt: REFRESHED_AT };
+  const deviceAnswer = { id: "m1", conversationId: "c1", role: "assistant", content: "2 devices", status: "completed", createdAt: REFRESHED_AT, dataTables: [{ resource: "managedDevices" }] } as unknown as IntuneChatMessage;
+  const afterDevices = (question: string) => checksRequests({ question, generatedAt: REFRESHED_AT, context: deviceContext, previousQuestion: deviceContext.question, earlierShowedRows: true, lastAnswer: deviceAnswer });
+
+  // An explicit run request on a resource without checks runs nothing and never falls back to the earlier result (B6-5).
+  for (const question of ["Run checks on users", "Run checks on the user amy", "Run checks on the apps", "Run checks on groups", "Run checks on the compliance policies"]) {
+    it(`"${question}" runs no check, also after a device list`, () => {
+      assert.deepEqual(checksRequests({ question, generatedAt: REFRESHED_AT, earlierShowedRows: false }), []);
+      assert.deepEqual(afterDevices(question), []);
+    });
+  }
+
+  it("after a device list, a question about another resource still goes to the model, and an implicit one takes the devices", () => {
+    assert.equal(afterDevices("Anything unusual in the groups?"), undefined);
+    assert.equal(afterDevices("What stands out in the compliance policies?"), undefined);
+    assert.deepEqual(afterDevices("Run checks"), [{ resource: "managedDevices", source: { kind: "cache" } }]);
+    // "These" that does not modify the requested subject leaves the named subject in charge (Astra B6-5 round 2).
+    assert.deepEqual(afterDevices("Run checks on users assigned to these devices"), []);
+    assert.deepEqual(afterDevices("Run checks on those users"), [{ resource: "managedDevices", source: { kind: "pinned", context: deviceContext, ids: ["a", "b"] } }]);
+  });
+
+  it("a user or guest word directly before sign-ins or devices only modifies them (Fable B6-5 round 2)", () => {
+    const run = (question: string) => checksRequests({ question, generatedAt: REFRESHED_AT, earlierShowedRows: false });
+    assert.deepEqual(run("Run checks on user sign-ins"), [{ resource: "signIns", source: { kind: "cache" } }]);
+    assert.deepEqual(run("Anything unusual in user sign-ins?"), [{ resource: "signIns", source: { kind: "cache" } }]);
+    assert.deepEqual(run("Anything suspicious in guest sign-ins?"), [{ resource: "signIns", source: { kind: "cache" } }]);
+    assert.deepEqual(run("Run checks on users' devices"), [{ resource: "managedDevices", source: { kind: "cache" } }]);
+    assert.deepEqual(run("Run checks on user devices"), [{ resource: "managedDevices", source: { kind: "cache" } }]);
+    // Users as the head of the subject, with the devices in a clause after it.
+    assert.deepEqual(afterDevices("Run checks on users assigned to these devices"), []);
+  });
+
+  it("\"run checks on these users\" after a sign-in list runs on the pinned sign-ins", () => {
+    const context = { version: 2 as const, tenantId: tenant.id, question: "Which sign-ins failed?", resource: "signIns" as const, filters: [], label: "sign-ins", total: 2, ids: ["s1", "s2"], computedAt: REFRESHED_AT };
+    assert.deepEqual(checksRequests({ question: "Run checks on these users", generatedAt: REFRESHED_AT, context, previousQuestion: context.question, earlierShowedRows: true }), [{ resource: "signIns", source: { kind: "pinned", context, ids: ["s1", "s2"] } }]);
+    // A later clause naming devices does not change the subject "these users" points at (Astra B6-5 round 4).
+    assert.deepEqual(checksRequests({ question: "Run checks on these users assigned to devices", generatedAt: REFRESHED_AT, context, previousQuestion: context.question, earlierShowedRows: true }), [{ resource: "signIns", source: { kind: "pinned", context, ids: ["s1", "s2"] } }]);
+    // With no earlier result that has checks, "these" has nothing to point at.
+    assert.deepEqual(checksRequests({ question: "Run checks on these users", generatedAt: REFRESHED_AT, earlierShowedRows: false }), []);
+  });
+
+  it("answers a request with no resource that has checks in code, running nothing", async () => {
+    await withApp({ seed: seedDevices }, async ({ cache }) => {
+      const answer = answerWithChecks({ store: cache, tenantId: tenant.id, conversationId: "none", access: {}, requests: [] });
+      assert.equal(answer.content, CHECKS_UNSUPPORTED_RESOURCE);
+      assert.deepEqual([answer.tables, answer.trace, answer.results], [[], [], []]);
+    });
+  });
 
   it("needs a resource that has checks, named or from the current result", () => {
     assert.equal(checksRequests({ question: "What stands out?", generatedAt: REFRESHED_AT, earlierShowedRows: false }), undefined);
@@ -390,6 +439,18 @@ describe("Checks in Chat", () => {
         "14 non-compliant devices on Windows 10.0.19045 (threshold: 1)",
         "1 non-compliant device on Windows 10.0.22631 (threshold: 1)",
       ]);
+    });
+  });
+
+  it("'run checks on users' after a device list runs no device check and asks no model (B6-5)", async () => {
+    await withApp({ mode: "auto", seed: seedDevices }, async ({ store, prompts }) => {
+      const first = await store.sendIntuneChatMessage({ content: "Which Windows devices are not compliant?", refreshIfStale: false });
+      assert.equal(first.assistantMessage.status, "completed", first.assistantMessage.content);
+      const second = (await store.sendIntuneChatMessage({ content: "Run checks on users", conversationId: first.conversation.id, refreshIfStale: false })).assistantMessage;
+      assert.equal(prompts.length, 0);
+      assert.equal(second.status, "completed");
+      assert.equal(second.content, CHECKS_UNSUPPORTED_RESOURCE);
+      assert.equal(second.dataTables?.some((entry) => entry.filters.startsWith("Checks: ")) ?? false, false);
     });
   });
 
