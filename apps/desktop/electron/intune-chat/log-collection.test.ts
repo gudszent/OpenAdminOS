@@ -499,6 +499,30 @@ describe("live sign-in collection, one query paged through nextLink", () => {
     });
   });
 
+  it("a page out of order past the room left is refused before any of it is covered (Astra)", async () => {
+    await withStore(async (store) => {
+      const scope = { tenantId: "tenant-1", conversationId: "chat_1", messageId: "msg_1" };
+      const at = (hour: number) => `2026-12-06T${String(hour).padStart(2, "0")}:00:00Z`;
+      // Room for two rows; the omitted third entry (11:00) is newer than the second (10:00).
+      const page = [12, 10, 11].map((hour) => ({ ...signIns(1, 1)[0]!, id: `order-${hour}`, createdDateTime: at(hour) }));
+      const graph = fakeGraph([]);
+      graph.request = async (request) => {
+        graph.requests.push(request);
+        return { value: page };
+      };
+      const result = await collectSignIns({
+        graph, asked: thirtyDays, knownRetentionDays: 30, now: () => NOW, rowLimit: 2,
+        write: (written, record) => { store.appendChatAnswerRows({ ...scope, resource: "signIns", rows: written, record, collectedAt: iso(NOW) }); },
+      });
+      assert.equal(result.record.stopReason, "error");
+      assert.equal(result.rowCount, 0);
+      assert.equal(result.stopDetail, "Microsoft Graph returned the sign-ins out of order, so collection stopped after the last page in order. Ask again to retry.");
+      assert.match(result.errorDetail!, /is newer than the preceding entry/);
+      const kept = store.getChatAnswerCollection(scope);
+      assert.ok(!kept?.coveredInterval || Date.parse(kept.coveredInterval.start) > Date.parse(at(11)), "11:00 is not covered");
+    });
+  });
+
   it("a nextLink off graph.microsoft.com/beta is refused before it is requested", async () => {
     for (const nextLinkBase of ["https://evil.example/beta", "https://graph.microsoft.com/v1.0"]) {
       await withStore(async (store, collect) => {

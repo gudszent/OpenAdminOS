@@ -243,10 +243,19 @@ export async function collectSignIns(input: CollectSignInsInput): Promise<Collec
         if (!Number.isFinite(created)) continue;
         pageOldest = Math.min(pageOldest ?? created, created);
       }
-      // Coverage is contiguous only while pages are newest first: a later page's entry newer than one already committed
-      // leaves the coverage where the committed pages put it, and the collection stops, not exact. Ties are expected.
-      const disorder = oldestMs === undefined ? undefined : taken.find((row) => Date.parse(String((row as { createdDateTime?: unknown } | null)?.createdDateTime ?? "")) > oldestMs!);
-      if (disorder) throw new PageOrderError(`Page ${String((disorder as { createdDateTime?: unknown }).createdDateTime)} is newer than the committed oldest entry ${new Date(oldestMs!).toISOString()}.`);
+      // Coverage is contiguous only while pages are newest first: an entry newer than one before it, on this page or
+      // already committed, leaves the coverage where the committed pages put it, and the collection stops, not exact.
+      // The whole eligible page is checked before it is cut to the room left, so an omitted entry is never covered.
+      // Ties are expected.
+      let newest = oldestMs;
+      for (const row of inside) {
+        const created = Date.parse(String((row as { createdDateTime?: unknown } | null)?.createdDateTime ?? ""));
+        if (!Number.isFinite(created)) continue;
+        if (newest !== undefined && created > newest) {
+          throw new PageOrderError(`Page ${String((row as { createdDateTime?: unknown }).createdDateTime)} is newer than the ${newest === oldestMs ? "committed oldest" : "preceding"} entry ${new Date(newest).toISOString()}.`);
+        }
+        newest = created;
+      }
       const over = inside.length > taken.length;
       const done = !page.nextLink && !over;
       // Newest first, so what was read reaches back to its oldest entry; the last page covers the floor. A read cut
