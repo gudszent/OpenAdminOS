@@ -11,7 +11,8 @@ import type { WebSearch } from "./web-search.js";
 import { voiceConversationContext, voiceInventoryAnswer, voiceAppPlatformCountAnswer, voiceDeviceSummaryAnswer, voiceResourcesForQuestion, compactVoiceAnswerPack, assertVoicePromptBudget, VOICE_ANSWER_INSTRUCTIONS, VOICE_PROMPT_BYTE_LIMIT } from "./voice-context.js";
 import { randomUUID } from "node:crypto";
 import { NOVA_PROFILE_BLOCK_END, novaProfilePromptBlock, novaReasoningProfileByteLimit, type NovaProfilePromptInput } from "../nova-profile.js";
-import { fenceTenantData, isReasoningWithoutAnswerError, reasoningWithoutAnswerInChain, withTenantDataOutputFilter } from "@openadminos/runtime";
+import { fenceTenantData, isReasoningWithoutAnswerError, reasoningWithoutAnswerInChain, resolveContextWindow, withTenantDataOutputFilter } from "@openadminos/runtime";
+import { resultRowTokenLimit } from "./result-size.js";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -142,16 +143,23 @@ import { IntelligenceSqliteStore, type HostedProviderConsentAuditRecord } from "
 import { failedRoadmapCheck, LOCAL_FALLBACK_NOTICES, ROADMAP_NOT_CONSULTED, runAgenticChat, type AgenticFailureReason, type RunAgenticChatInput } from "./agentic-loop.js";
 import {
   chatResultContextFor,
+  chatResultRevision,
   computedAnswerText,
   computedTraceEntry,
   computeStructuredResult,
   followUpPlanningText,
+  followUpReference,
+  listingContext,
+  pinnedRowChanges,
   planStructuredQuery,
   readChatResultContext,
+  type ChatListing,
   type ChatResultContext,
   type ComputedResult,
+  type FollowUpReference,
   type StructuredQuery,
 } from "./structured-question.js";
+import { pinnedChangeLine, reReadLine } from "./count-answer.js";
 import {
   GRAPH_CACHE_RESOURCES,
   asksAboutMicrosoftRoadmap,
@@ -170,7 +178,7 @@ import {
   selfTrainingCandidateFromPrompt,
   type PlannedChatContext,
 } from "./planner.js";
-import { executeIntuneChatTool, isTenantTool, mcpPrivateTermsForTenant, type IntuneChatToolContext, type McpChatContext, type SplashtopChatContext, type SophosChatContext } from "./tools.js";
+import { executeIntuneChatTool, isTenantTool, mcpPrivateTermsForTenant, withPinnedRows, type IntuneChatToolContext, type McpChatContext, type SplashtopChatContext, type SophosChatContext } from "./tools.js";
 import {
   CitationRegistry,
   MICROSOFT_GRAPH,
@@ -2291,6 +2299,13 @@ export class IntuneChatService {
     // once a model wrote an answer here, the conversation memory may hold one, so the model answers.
     const structured = followUp && !planned.hasWriteIntent && !input.workspaceContext && !modelAnsweredBefore(history) ? planStructuredQuery({ question: content, generatedAt: now, ...(followUp.result ? { previous: followUp.result } : {}), store, tenantId: tenant.id, timestampLocale: this.host.timestampLocale }) : undefined;
     if (structured) planned.resources = [structured.resource];
+    // A follow-up no shape answered that points at the earlier rows ("which of these have encryption off?") is answered
+    // by the loop on those rows; without kept rows the current data is re-read, and the answer says so.
+    const reference = followUp && !structured && !planned.hasWriteIntent ? followUpReference({ question: content, generatedAt: now, ...(followUp.result ? { previous: followUp.result } : {}), ...(followUp.previousQuestion ? { previousQuestion: followUp.previousQuestion } : {}) }) : undefined;
+    const pin = reference?.kind === "pin" ? reference : undefined;
+    if (pin && !planned.resources.includes(pin.context.resource)) planned.resources = [...planned.resources, pin.context.resource];
+    // Whether the answer read the pinned rows: through a tool (withPinnedRows) or in the answer pack.
+    const pinUse = { tools: false, pack: false };
     const restriction = restrictPlannedResourcesForTenant(planned, tenant, noTenant);
     const userMessage: IntuneChatMessage = {
       id: `msg_${randomUUID()}`,
@@ -2372,10 +2387,11 @@ export class IntuneChatService {
     if (!lazyRefresh && !roadmapQuestion) await refreshPlanned();
 
     const answerGeneratedAt = new Date().toISOString();
-    const readPack = () => ({
+    const rowTokenLimit = await this.computedRowTokenLimit(provider, providerId, selectedModel, structured);
+    const readPack = () => pinnedPack(store, tenant.id, pin, chatBudget.limitPerResource, () => { pinUse.pack = true; }, {
       cacheStatus: store.getGraphCacheStatus(tenant.id, [...GRAPH_CACHE_RESOURCES]),
       // Only for a tenant or mixed question whose resource this tenant grants: a docs answer never carries cached device facts.
-      computed: this.computeStructured(store, tenant.id, !roadmapQuestion && structured && planned.resources.includes(structured.resource) && answerPlan?.sources.kind !== "docs" ? structured : undefined, answerGeneratedAt),
+      computed: this.computeStructured(store, tenant.id, !roadmapQuestion && structured && planned.resources.includes(structured.resource) && answerPlan?.sources.kind !== "docs" ? structured : undefined, answerGeneratedAt, rowTokenLimit),
       rows: readPlannedChatRows(store, {
         tenantId: tenant.id,
         question: content,
@@ -2429,6 +2445,8 @@ export class IntuneChatService {
     let responseModel = selectedModel;
     let toolTrace: IntuneChatMessage["toolTrace"];
     const tableNotices = new Set<string>();
+    // The cache reads whose rows the loop showed; the next "these" narrows them.
+    const listings: ChatListing[] = [];
     let usedCacheList = false;
     const dataTables: NonNullable<IntuneChatMessage["dataTables"]> = [];
     const attachTable = (table: (typeof dataTables)[number]) => addCacheTable(dataTables, table);
@@ -2446,7 +2464,8 @@ export class IntuneChatService {
     };
     // Attached workspace context is read by the model; no direct answer from the cache stands in for it.
     // Neither does one after a model answer, whose memory may hold a standing instruction code cannot apply.
-    const directDeviceAnswer = !roadmapQuestion && !noTenant && !planned.hasWriteIntent && !accessBlockedMessage && answerPlan.sources.kind !== "docs" && !input.workspaceContext && !modelAnsweredBefore(history)
+    // A follow-up on pinned rows ("why are these devices noncompliant?") is answered on them, never by a direct answer over every device.
+    const directDeviceAnswer = !roadmapQuestion && !noTenant && !planned.hasWriteIntent && !accessBlockedMessage && answerPlan.sources.kind !== "docs" && !input.workspaceContext && !modelAnsweredBefore(history) && !pin
       ? codeAnswer() ?? await voiceDeviceEvidenceAnswer(content, cacheStatus, this.buildChatToolContext(tenant), answerGeneratedAt, () => {}, entry => { (toolTrace ??= []).push(entry); }, this.host.timestampLocale) ??
         voiceAppPlatformCountAnswer(
           content, cacheStatus,
@@ -2570,7 +2589,7 @@ export class IntuneChatService {
               providerIsLocal: provider?.isLocal === true,
               ...(selectedModel ? { model: selectedModel } : {}),
               llm,
-              tools: { ...this.buildChatToolContext(tenant), ...mcp, tenantObservations, attachTable, noteCacheList: () => { usedCacheList = true; }, noteTableOmission: (note) => tableNotices.add(note) },
+              tools: pinnedTools({ ...this.buildChatToolContext(tenant), ...mcp, tenantObservations, attachTable, noteCacheList: () => { usedCacheList = true; }, noteTableOmission: (note) => tableNotices.add(note), noteListing: (listing) => { listings.push(listing); }, forgetListing: (resource) => { forgetListings(listings, resource); } }, pin, () => { pinUse.tools = true; }),
               plannedResources: planned.resources,
               smallTalk: isSmallTalk(content),
               agentSuggestions,
@@ -2595,7 +2614,7 @@ export class IntuneChatService {
               documentationSources = agentic.documentationSources ?? [];
             } else if (provider.isLocal || roadmapQuestion) {
               computed = provider.isLocal && !roadmapQuestion && !accessBlock.deferred && answerPlan?.sources.kind !== "docs" && structured && planned.resources.includes(structured.resource)
-                ? this.computeStructured(store, tenant.id, structured, answerGeneratedAt) : undefined;
+                ? this.computeStructured(store, tenant.id, structured, answerGeneratedAt, rowTokenLimit) : undefined;
               if (computed) {
                 assistantContent = answerFromComputedCache(computed, steps, toolTrace);
                 computedShown = true;
@@ -2653,6 +2672,8 @@ export class IntuneChatService {
     const refreshedResources = refreshedResourceSet(refreshResult);
     const answered = assistantStatus === "completed" && !namedAgent && !planned.hasWriteIntent && !accessBlockedMessage && !answerPlan?.roadmapUnavailable;
     const tenantDataRead = readTenantData(answerPlan.sources.kind, refreshResult, toolTrace);
+    const followUpLine = answered && answerPlan.sources.kind !== "docs" ? referenceLine(store, tenant.id, reference, { usedDeterministic, computedShown, toolTrace, pinRead: pinUse.tools || (usedDeterministic && pinUse.pack) }) : undefined;
+    if (followUpLine && !redactionBlocked) assistantContent = `${followUpLine}\n\n${assistantContent}`;
     provenance.add("tenant-data", tenantDataRead);
     const { followUps, tenantFollowUps } = answered
       ? this.answerFollowUps({ content, sources: answerPlan.sources, tieInResources: answerPlan.tieInResources, tenantId: tenant.id, cacheStatus, modelFollowUps, readTenantData: tenantDataRead, privatePrompt: provenance.isPrivate })
@@ -2711,7 +2732,7 @@ export class IntuneChatService {
     }
     store.touchConversation(conversation.id, this.answeredChatTitle(conversation.id, newConversationTitle, modelTitle), assistantMessage.createdAt);
     // The next question can narrow this answer's computed result; any other answer clears it.
-    if (followUp) store.setChatResultContext(conversation.id, answered && computedShown ? chatResultContextFor(computed, { tenantId: tenant.id, question: content, computedAt: assistantMessage.createdAt }) : undefined, assistantMessage.createdAt);
+    if (followUp) store.setChatResultContext(conversation.id, answered ? nextResultContext(store, { tenantId: tenant.id, question: content, computedAt: assistantMessage.createdAt, computed: computedShown ? computed : undefined, listings: usedDeterministic ? [] : listings, pin }) : undefined, assistantMessage.createdAt);
 
     if (!noTenant) {
       await this.maybeCreateSelfTrainingSuggestionFromChat({
@@ -2907,6 +2928,13 @@ export class IntuneChatService {
     const structured = followUp && !planned.hasWriteIntent && !input.workspaceContext && !modelAnsweredBefore(history) ? planStructuredQuery({ question: content, generatedAt: now, ...(followUp.result ? { previous: followUp.result } : {}), store, tenantId: tenant.id, timestampLocale: this.host.timestampLocale }) : undefined;
     // Code answers this question exactly from one resource; nothing else is planned or refreshed for it.
     if (structured) planned.resources = [structured.resource];
+    // A follow-up no shape answered that points at the earlier rows ("which of these have encryption off?") is answered
+    // by the loop on those rows; without kept rows the current data is re-read, and the answer says so.
+    const reference = followUp && !structured && !planned.hasWriteIntent ? followUpReference({ question: content, generatedAt: now, ...(followUp.result ? { previous: followUp.result } : {}), ...(followUp.previousQuestion ? { previousQuestion: followUp.previousQuestion } : {}) }) : undefined;
+    const pin = reference?.kind === "pin" ? reference : undefined;
+    if (pin && !planned.resources.includes(pin.context.resource)) planned.resources = [...planned.resources, pin.context.resource];
+    // Whether the answer read the pinned rows: through a tool (withPinnedRows) or in the answer pack.
+    const pinUse = { tools: false, pack: false };
     const restriction = restrictPlannedResourcesForTenant(planned, tenant, noTenant);
     const userMessage: IntuneChatMessage = {
       id: `msg_${randomUUID()}`,
@@ -3176,10 +3204,11 @@ export class IntuneChatService {
     }
 
     const answerGeneratedAt = new Date().toISOString();
-    const readPack = () => ({
+    const rowTokenLimit = await this.computedRowTokenLimit(provider, providerId, selectedModel, structured);
+    const readPack = () => pinnedPack(store, tenant.id, pin, chatBudget.limitPerResource, () => { pinUse.pack = true; }, {
       cacheStatus: store.getGraphCacheStatus(tenant.id, [...GRAPH_CACHE_RESOURCES]),
       // Only for a tenant or mixed question whose resource this tenant grants: a docs answer never carries cached device facts.
-      computed: this.computeStructured(store, tenant.id, !roadmapQuestion && structured && planned.resources.includes(structured.resource) && answerPlan?.sources.kind !== "docs" ? structured : undefined, answerGeneratedAt),
+      computed: this.computeStructured(store, tenant.id, !roadmapQuestion && structured && planned.resources.includes(structured.resource) && answerPlan?.sources.kind !== "docs" ? structured : undefined, answerGeneratedAt, rowTokenLimit),
       rows: readPlannedChatRows(store, {
         tenantId: tenant.id,
         question: voiceContext?.planningQuestion ?? content,
@@ -3243,6 +3272,8 @@ export class IntuneChatService {
     let responseModel = selectedModel;
     let toolTrace: IntuneChatMessage["toolTrace"];
     const tableNotices = new Set<string>();
+    // The cache reads whose rows the loop showed; the next "these" narrows them.
+    const listings: ChatListing[] = [];
     let usedCacheList = false;
     const dataTables: NonNullable<IntuneChatMessage["dataTables"]> = [];
     const attachTable = (table: (typeof dataTables)[number]) => addCacheTable(dataTables, table);
@@ -3283,7 +3314,8 @@ export class IntuneChatService {
     };
     // Attached workspace context is read by the model; no direct answer from the cache stands in for it.
     // Neither does one after a model answer, whose memory may hold a standing instruction code cannot apply.
-    const directVoiceAnswer = roadmapQuestion || noTenant || accessBlockedMessage || answerPlan?.sources.kind === "docs" || (!options.voice && input.workspaceContext) || modelAnsweredBefore(history)
+    // A follow-up on pinned rows is answered on them, never by a direct answer over every device.
+    const directVoiceAnswer = roadmapQuestion || noTenant || accessBlockedMessage || answerPlan?.sources.kind === "docs" || (!options.voice && input.workspaceContext) || modelAnsweredBefore(history) || pin
       ? undefined
       : codeAnswer() ?? await voiceDeviceEvidenceAnswer(
           content, cacheStatus, this.buildChatToolContext(tenant, options.signal), answerGeneratedAt,
@@ -3481,7 +3513,7 @@ export class IntuneChatService {
               providerIsLocal: provider?.isLocal === true,
               ...(selectedModel ? { model: selectedModel } : {}),
               llm,
-              tools: { ...this.buildChatToolContext(tenant, options.signal), webSearch: options.webSearch, ...mcp, tenantObservations, attachTable, noteCacheList: () => { usedCacheList = true; }, noteTableOmission: (note) => tableNotices.add(note) },
+              tools: pinnedTools({ ...this.buildChatToolContext(tenant, options.signal), webSearch: options.webSearch, ...mcp, tenantObservations, attachTable, noteCacheList: () => { usedCacheList = true; }, noteTableOmission: (note) => tableNotices.add(note), noteListing: (listing) => { listings.push(listing); }, forgetListing: (resource) => { forgetListings(listings, resource); } }, pin, () => { pinUse.tools = true; }),
               ...(options.voice ? { voice: true, promptByteLimit: voiceByteLimit, observationCharBudget: 6000, ...(voiceProfile ? { voiceProfile } : {}) } : {}),
               plannedResources: planned.resources,
               smallTalk: isSmallTalk(content),
@@ -3603,7 +3635,7 @@ export class IntuneChatService {
                 if (!options.voice && !options.scope) modelFit = loopFailureIssue(agentic, provider, fitModel) ?? (agentic.reason !== "context-limit" && agentic.reason !== "provider-unavailable" && agenticModelHasFailedRepeatedly(providerId, fitModel) ? repeatedFailureIssue(provider, fitModel) : undefined);
                 if ((!options.voice && provider.isLocal) || roadmapQuestion) {
                   computed = provider.isLocal && !roadmapQuestion && !accessBlock.deferred && answerPlan?.sources.kind !== "docs" && structured && planned.resources.includes(structured.resource)
-                    ? this.computeStructured(store, tenant.id, structured, answerGeneratedAt) : undefined;
+                    ? this.computeStructured(store, tenant.id, structured, answerGeneratedAt, rowTokenLimit) : undefined;
                   if (computed) {
                     assistantContent = answerFromComputedCache(computed, steps, toolTrace);
                     computedShown = true;
@@ -3718,6 +3750,11 @@ export class IntuneChatService {
     const refreshedResources = refreshedResourceSet(refreshResult);
     const answered = assistantStatus === "completed" && !namedAgent && !planned.hasWriteIntent && !accessBlockedMessage && !answerPlan?.roadmapUnavailable;
     const tenantDataRead = readTenantData(answerPlan?.sources.kind ?? "tenant", refreshResult, toolTrace);
+    const followUpLine = answered && answerPlan && answerPlan.sources.kind !== "docs" ? referenceLine(store, tenant.id, reference, { usedDeterministic, computedShown, toolTrace, pinRead: pinUse.tools || (usedDeterministic && pinUse.pack) }) : undefined;
+    if (followUpLine && !redactionBlocked) {
+      assistantContent = `${followUpLine}\n\n${assistantContent}`;
+      emitDelta(assistantContent, "");
+    }
     provenance.add("tenant-data", tenantDataRead);
     const { followUps, tenantFollowUps } = answerPlan && answered
       ? this.answerFollowUps({ content, sources: answerPlan.sources, tieInResources: answerPlan.tieInResources, tenantId: tenant.id, cacheStatus, modelFollowUps, readTenantData: tenantDataRead, privatePrompt: provenance.isPrivate })
@@ -3795,7 +3832,7 @@ export class IntuneChatService {
     }
     store.touchConversation(conversation.id, this.answeredChatTitle(conversation.id, newConversationTitle, modelTitle), assistantMessage.createdAt);
     // The next question can narrow this answer's computed result; any other answer clears it.
-    if (followUp) store.setChatResultContext(conversation.id, answered && computedShown ? chatResultContextFor(computed, { tenantId: tenant.id, question: content, computedAt: assistantMessage.createdAt }) : undefined, assistantMessage.createdAt);
+    if (followUp) store.setChatResultContext(conversation.id, answered ? nextResultContext(store, { tenantId: tenant.id, question: content, computedAt: assistantMessage.createdAt, computed: computedShown ? computed : undefined, listings: usedDeterministic ? [] : listings, pin }) : undefined, assistantMessage.createdAt);
 
     if (!noTenant) {
       await this.maybeCreateSelfTrainingSuggestionFromChat({
@@ -3851,9 +3888,24 @@ export class IntuneChatService {
   }
 
   /** Exact counts for a structured question, from the cache as it is now. */
-  private computeStructured(store: IntelligenceSqliteStore, tenantId: string, query: StructuredQuery | undefined, generatedAt: string): ComputedResult | undefined {
+  private computeStructured(store: IntelligenceSqliteStore, tenantId: string, query: StructuredQuery | undefined, generatedAt: string, rowTokenLimit?: number): ComputedResult | undefined {
     if (!query) return undefined;
-    return computeStructuredResult({ store, tenantId, query, cacheStatus: store.getGraphCacheStatus(tenantId, [...GRAPH_CACHE_RESOURCES]), generatedAt, timestampLocale: this.host.timestampLocale });
+    return computeStructuredResult({ store, tenantId, query, cacheStatus: store.getGraphCacheStatus(tenantId, [...GRAPH_CACHE_RESOURCES]), generatedAt, timestampLocale: this.host.timestampLocale, ...(rowTokenLimit !== undefined ? { rowTokenLimit } : {}) });
+  }
+
+  /**
+   * The row token budget of the active local model for a computed list
+   * (result-size.ts rule c): a list over it is shown as a table only. Read
+   * only for a question code computes; hosted providers have none yet.
+   */
+  private async computedRowTokenLimit(provider: { isLocal?: boolean } | undefined, providerId: ProviderId, model: string | undefined, structured: StructuredQuery | undefined): Promise<number | undefined> {
+    if (!structured || structured.kind !== "count" || provider?.isLocal !== true) return undefined;
+    // The lookup sends no tenant data: it asks the provider for the model's context window.
+    const llm = await this.host.buildLlm(providerId, model).catch(() => undefined);
+    if (!llm) return undefined;
+    const name = model ?? llm.defaultModel;
+    const contextWindow = await resolveContextWindow(llm, name);
+    return resultRowTokenLimit({ providerIsLocal: true, ...(name ? { model: name } : {}), ...(contextWindow ? { contextWindow } : {}) });
   }
 
   /**
@@ -4676,6 +4728,94 @@ function noTenantUpgrade(
   loadTenantData: NonNullable<RunAgenticChatInput["ensureTenantData"]>,
 ): Pick<RunAgenticChatInput, "onUpgrade" | "ensureTenantData"> {
   return { onUpgrade: () => { kind.upgrade(); }, ensureTenantData: loadTenantData };
+}
+
+/** The tool context of a follow-up answered on an earlier list: every cache read of its resource sees only those rows. */
+function pinnedTools(ctx: IntuneChatToolContext, pin: Extract<FollowUpReference, { kind: "pin" }> | undefined, onApplied: () => void): IntuneChatToolContext {
+  return pin ? withPinnedRows(ctx, { resource: pin.context.resource, ids: pin.ids }, onApplied) : ctx;
+}
+
+/**
+ * The code-written line a follow-up answer leads with: that the planner
+ * re-read the current data (no rows were kept, and tenant data was read), or
+ * how the cache changed since the pinned list (only when the pinned rows were
+ * read, by a tool or in the answer pack).
+ */
+function referenceLine(
+  store: IntelligenceSqliteStore,
+  tenantId: string,
+  reference: FollowUpReference | undefined,
+  answer: { usedDeterministic: boolean; computedShown: boolean; toolTrace: IntuneChatMessage["toolTrace"]; pinRead: boolean },
+): string | undefined {
+  if (!reference) return undefined;
+  if (reference.kind === "re-read") {
+    const readData = answer.usedDeterministic || answer.computedShown || (answer.toolTrace ?? []).some((entry) => isTenantTool(entry.tool));
+    return readData ? reReadLine(reference.reason) : undefined;
+  }
+  // Only an answer that read the pinned rows says how that list changed; an unrelated question gets no line.
+  if (!answer.pinRead) return undefined;
+  const changes = pinnedRowChanges(store, tenantId, reference);
+  return changes ? pinnedChangeLine({ resource: reference.context.resource, ...changes }) : undefined;
+}
+
+/**
+ * The answer pack of a follow-up on pinned rows: the pinned resource's block
+ * is the earlier list. Its rows are those rows (up to the pack's limit), its
+ * row count is how many of them are still cached, and its breakdowns are
+ * counted in SQL over every pinned row, so a pack answer reads the list the
+ * admin saw, never the whole set.
+ */
+function pinnedPack<T extends {
+  rows: Record<GraphCacheResourceKind, unknown[]>;
+  packAggregates: Partial<Record<GraphCacheResourceKind, { total: number; breakdowns: Record<string, Record<string, number>> }>>;
+  cacheStatus: GraphCacheResourceStatus[];
+  packCacheStatus: GraphCacheResourceStatus[];
+}>(
+  store: IntelligenceSqliteStore,
+  tenantId: string,
+  pin: Extract<FollowUpReference, { kind: "pin" }> | undefined,
+  limit: number,
+  onPinned: () => void,
+  pack: T,
+): T {
+  const resource = pin?.context.resource;
+  if (!pin || !resource || !Object.prototype.hasOwnProperty.call(pack.rows, resource)) return pack;
+  onPinned();
+  const fields = Object.keys(pack.packAggregates[resource]?.breakdowns ?? {});
+  const counted = store.countGraphCache({ tenantId, resource, ids: pin.ids, groupBy: fields, listLimit: Math.min(limit, pin.ids.length) });
+  const earlierList = (statuses: GraphCacheResourceStatus[]) => statuses.map((status) => {
+    if (status.resource !== resource) return status;
+    // The block counts the earlier list, not the tenant's total. A capped log window stays capped: the list was read
+    // from it, so its coverage still says the window is not complete.
+    const { tenantTotal: _tenantTotal, pageLimitReached, ...rest } = status;
+    const log = isGraphCacheLogResource(resource);
+    // A log block keeps the cache's row count apart, so its coverage describes the window, not the list (planner.ts logWindowCoverage).
+    return { ...rest, ...(pageLimitReached && log ? { pageLimitReached } : {}), ...(log ? { pinnedFromRows: status.rows } : {}), label: `${status.label}, the earlier list`, rows: counted.total };
+  });
+  return {
+    ...pack,
+    rows: { ...pack.rows, [resource]: counted.rows ?? [] },
+    packAggregates: { ...pack.packAggregates, [resource]: { total: counted.total, breakdowns: counted.groups } },
+    cacheStatus: earlierList(pack.cacheStatus),
+    packCacheStatus: earlierList(pack.packCacheStatus),
+  };
+}
+
+/** Drops a resource's query_cache pages: their rows were withheld and no table was attached. */
+function forgetListings(listings: ChatListing[], resource: GraphCacheResourceKind): void {
+  for (let index = listings.length - 1; index >= 0; index -= 1) {
+    const listing = listings[index]!;
+    if (listing.resource === resource && listing.order.kind === "query") listings.splice(index, 1);
+  }
+}
+
+/** The rows the next question can narrow: the computed result shown, or the list the loop showed; none otherwise. */
+function nextResultContext(
+  store: IntelligenceSqliteStore,
+  input: { tenantId: string; question: string; computedAt: string; computed: ComputedResult | undefined; listings: readonly ChatListing[]; pin: Extract<FollowUpReference, { kind: "pin" }> | undefined },
+): ChatResultContext | undefined {
+  if (input.computed) return chatResultContextFor(input.computed, { tenantId: input.tenantId, question: input.question, computedAt: input.computedAt, revision: chatResultRevision(store, input.tenantId, input.computed.resource) });
+  return listingContext({ store, tenantId: input.tenantId, question: input.question, computedAt: input.computedAt, listings: input.listings, ...(input.pin ? { pinned: { resource: input.pin.context.resource, ids: input.pin.ids } } : {}) });
 }
 
 /** Whether an answer read tenant data: a tenant or mixed kind, a Graph refresh, or a tenant tool call. */

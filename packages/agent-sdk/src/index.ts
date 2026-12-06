@@ -1965,6 +1965,8 @@ export interface GraphCacheResourceStatus {
    * limit, and is what a "how many" question must be answered from.
    */
   tenantTotal?: number;
+  /** Set when `rows` counts an earlier answer's pinned list: the rows the cache held, for the log window's coverage. */
+  pinnedFromRows?: number;
 }
 
 export interface GraphCacheStatus {

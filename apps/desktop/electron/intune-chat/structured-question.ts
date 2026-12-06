@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 
-import type { ChatDataTable, GraphCacheResourceStatus, IntuneChatToolTraceEntry } from "@openadminos/agent-sdk";
+import type { ChatDataTable, GraphCacheResourceKind, GraphCacheResourceStatus, IntuneChatToolTraceEntry } from "@openadminos/agent-sdk";
 
 import { formatCacheRefreshTime, formatChatDateTime, formatDeviceSyncDate, type ChatDateTimeLocale } from "../../src/shared/chat-date-time.js";
 import { CHAT_TABLE_ROW_CAP, chatCacheTable, cacheListLimitNotice, describeCacheFilters } from "./cache-table.js";
+import { estimateRowTokens } from "./result-size.js";
 import type { GraphCacheQueryPredicate, IntelligenceSqliteStore } from "./sqlite-store.js";
 
 /**
@@ -58,18 +59,29 @@ export interface DeviceDetailQuery {
 
 export type StructuredQuery = StructuredDeviceQuery | DeviceDetailQuery;
 
-/** The structured result of the last tenant answer, stored per conversation for follow-ups. */
+/**
+ * The rows the last tenant answer showed, stored per conversation for
+ * follow-ups. Version 2 holds any cached resource, its ids in display order
+ * and the cache revision at answer time; a stored version 1 (managed devices,
+ * no revision) still reads.
+ */
 export interface ChatResultContext {
-  version: 1;
+  version: 1 | 2;
   tenantId: string;
   question: string;
-  resource: StructuredDeviceResource;
+  resource: GraphCacheResourceKind;
   /** The filters of the set the answer listed (the focus when there was one). */
   filters: GraphCacheQueryPredicate[];
   label: string;
   total: number;
-  /** The rows the answer matched, when at most CONTEXT_ID_LIMIT: a follow-up narrows these, not a re-read of the cache. */
+  /** The rows the answer matched, in display order, when at most CONTEXT_ID_LIMIT: a follow-up narrows these, not a re-read of the cache. */
   ids?: string[];
+  /** The set was read within an earlier answer's rows, so its filters alone do not rebuild it. */
+  withinEarlier?: true;
+  /** The answer showed part of the matching rows (query_cache pages): the ids are those, not every match. */
+  partOfMatch?: true;
+  /** The cache the answer read: a follow-up says how it changed since. */
+  revision?: ChatResultRevision;
   /** The question's shape (its set, subset, split and list), so "what about macOS?" asks it again with macOS. */
   shape?: { filters: GraphCacheQueryPredicate[]; focus?: { label: string; filters: GraphCacheQueryPredicate[] }; breakdown: string[]; list: boolean; breakdownOnSubset?: boolean; subsetReplacesSet?: boolean; windowQuestion?: string };
   computedAt: string;
@@ -77,6 +89,12 @@ export interface ChatResultContext {
 
 /** How many matched row ids a follow-up context keeps; a larger set is narrowed by its filters. */
 export const CONTEXT_ID_LIMIT = 500;
+
+/** A resource's cache as an answer read it: its snapshot and refresh time. */
+export interface ChatResultRevision {
+  snapshotId?: string;
+  refreshedAt?: string;
+}
 
 export interface ComputedListedRow {
   id: string;
@@ -99,13 +117,15 @@ export interface ComputedResult {
   rows?: ComputedListedRow[];
   rowsComplete?: boolean;
   dataTable?: ChatDataTable;
+  /** A large list: its rows are in dataTable only, never in the facts or the model's block. */
+  rowsWithheld?: true;
   /** Plain sentences, computed in code: the answer a local model's turn shows, and the facts a hosted model states. */
   facts: string[];
   /** What the question asks that the cached data does not hold. */
   notInData?: string[];
   snapshot?: { refreshedAt?: string; rows: number; partial: boolean; tenantTotal?: number; lastError?: string };
   /** The context a follow-up narrows. */
-  context: Omit<ChatResultContext, "tenantId" | "computedAt">;
+  context: Omit<ChatResultContext, "tenantId" | "computedAt" | "resource"> & { resource: StructuredDeviceResource };
 }
 
 /** How many listed rows the facts and the pack carry by name. */
@@ -303,8 +323,10 @@ export function structuredQueryForQuestion(input: {
 }): StructuredDeviceQuery | undefined {
   const text = shapeText(input.question);
   if (!text) return undefined;
-  if (input.previous) {
+  // The sentence shapes are device shapes: a stored list of another resource is narrowed by the loop (pinnedFollowUp).
+  if (input.previous && isDeviceContext(input.previous)) {
     const followUp = followUpQuery(text, input.previous, input.generatedAt, input.timestampLocale);
+    if (followUp === "over-cap") return undefined;
     if (followUp !== "none") return followUp;
   }
   return countQuery(text, input.generatedAt) ?? listQuery(text, input.generatedAt);
@@ -371,8 +393,15 @@ function listQuery(text: string, generatedAt: string): StructuredDeviceQuery | u
   return { kind: "count", resource: "managedDevices", scopeLabel: partsLabel(scope), filters, breakdown: [], list: true };
 }
 
-/** A follow-up query, undefined for a follow-up the shapes cannot answer, or "none" when the text is no follow-up. */
-function followUpQuery(text: string, previous: ChatResultContext, generatedAt: string, timestampLocale?: ChatDateTimeLocale): StructuredDeviceQuery | undefined | "none" {
+function isDeviceContext(context: ChatResultContext): context is ChatResultContext & { resource: StructuredDeviceResource } {
+  return context.resource === "managedDevices";
+}
+
+/**
+ * A follow-up query, undefined for a follow-up the shapes cannot answer, "over-cap" for one that needs the
+ * previous rows when more than CONTEXT_ID_LIMIT were kept as none, or "none" when the text is no follow-up.
+ */
+function followUpQuery(text: string, previous: ChatResultContext & { resource: StructuredDeviceResource }, generatedAt: string, timestampLocale?: ChatDateTimeLocale): StructuredDeviceQuery | undefined | "none" | "over-cap" {
   let added: Part[];
   let switching = false;
   const breakdown: string[] = [];
@@ -443,8 +472,9 @@ function followUpQuery(text: string, previous: ChatResultContext, generatedAt: s
   // previous rows, so it is read on them by id with their current values.
   if (!ofThose && previous.filters.some((filter) => filter.field === part.predicate.field && JSON.stringify(filter) !== JSON.stringify(part.predicate))) return undefined;
   // "of those" needs the previous rows: an answer of more than CONTEXT_ID_LIMIT rows kept none, so the cache
-  // could only be read afresh, which may count devices added since. Such a follow-up goes to the planner.
-  if (!previous.ids) return undefined;
+  // could only be read afresh, which may count devices added since. Such a follow-up goes to the planner, and
+  // the answer says it re-read the current data.
+  if (!previous.ids) return "over-cap";
   return {
     kind: "count",
     resource: previous.resource,
@@ -583,6 +613,8 @@ export function computeStructuredResult(input: {
   cacheStatus: readonly GraphCacheResourceStatus[];
   generatedAt: string;
   timestampLocale?: ChatDateTimeLocale;
+  /** The active local model's row token budget (result-size.ts rule c); a list over it is large. */
+  rowTokenLimit?: number;
 }): ComputedResult | undefined {
   const { store, tenantId, query } = input;
   const status = input.cacheStatus.find((entry) => entry.resource === query.resource);
@@ -622,7 +654,14 @@ export function computeStructuredResult(input: {
   const listedTotal = query.focus && focusCount ? focusCount.total : counted.total;
   const countedFilters = [...baseFilters, ...(query.focus?.filters ?? [])];
   const tableFilters = describeCacheFilters(countedFilters);
-  const dataTable = (listSet || query.focus) && listedTotal > COMPUTED_LIST_LIMIT && listedTotal <= CHAT_TABLE_ROW_CAP
+  // A large list is shown as a table and never named in the text, which conversation memory sends to the model in
+  // later turns (SPEC "Large results"): more rows than the text lists, or rows of a partial cache (an incomplete
+  // result). A small list over a complete cache is named in the text as before.
+  const rows = (counted.rows ?? []).flatMap((row) => listedRow(row) ?? []);
+  const focusRows = (focusCount?.rows ?? []).flatMap((row) => listedRow(row) ?? []);
+  const rowsWithheld = Boolean(listSet || query.focus) && listedTotal > 0 && (listedTotal > COMPUTED_LIST_LIMIT || snapshot?.partial === true
+    || (input.rowTokenLimit !== undefined && estimateRowTokens(query.focus ? focusRows : rows, listedTotal) > input.rowTokenLimit));
+  const dataTable = rowsWithheld && listedTotal <= CHAT_TABLE_ROW_CAP
     ? chatCacheTable(query.resource, query.ids ? `${tableFilters} within the previous result` : tableFilters, status.refreshedAt, store.countGraphCache({
         tenantId, resource: query.resource, filters: countedFilters, ...ids, listLimit: listedTotal,
       }).rows ?? [], snapshot?.partial)
@@ -631,8 +670,6 @@ export function computeStructuredResult(input: {
   const contextIds = listedTotal <= CONTEXT_ID_LIMIT
     ? (store.countGraphCache({ tenantId, resource: query.resource, filters: query.focus ? [...baseFilters, ...query.focus.filters] : baseFilters, ...ids, listLimit: CONTEXT_ID_LIMIT }).rows ?? []).flatMap((row) => listedRow(row)?.id ?? [])
     : undefined;
-  const rows = (counted.rows ?? []).flatMap((row) => listedRow(row) ?? []);
-  const focusRows = (focusCount?.rows ?? []).flatMap((row) => listedRow(row) ?? []);
 
   const syncWindow = listedFilters.some((filter) => filter.field === "lastSyncDateTime");
   const formatRow = (row: ComputedListedRow) => rowLine(row, input.timestampLocale, syncWindow ? input.generatedAt : undefined);
@@ -667,12 +704,12 @@ export function computeStructuredResult(input: {
     // An OS split asked for in a follow-up is shown even with one OS; otherwise only when the subset spans several.
     const showOs = os && (Object.keys(focusCount.groups.operatingSystem ?? {}).length > 1 || (query.followUp !== undefined && query.breakdown.includes("operatingSystem")));
     const parts = [...(showOs ? [os] : []), ...focusBreakdown];
-    facts.push(`${subject}: ${focusCount.total}${parts.length ? ` (${parts.join("; ")})` : ""}${focusRows.length && !dataTable ? ":" : "."}`);
-    if (!dataTable) facts.push(...focusRows.map(formatRow));
-    if (!dataTable && focusCount.total > focusRows.length) facts.push(cacheListLimitNotice(focusCount.total));
+    facts.push(`${subject}: ${focusCount.total}${parts.length ? ` (${parts.join("; ")})` : ""}${focusRows.length && !rowsWithheld ? ":" : "."}`);
+    if (!rowsWithheld) facts.push(...focusRows.map(formatRow));
+    else if (!dataTable) facts.push(cacheListLimitNotice(focusCount.total));
   } else if (listSet) {
-    if (!dataTable) facts.push(...rows.map(formatRow));
-    if (!dataTable && counted.total > rows.length) facts.push(cacheListLimitNotice(counted.total));
+    if (!rowsWithheld) facts.push(...rows.map(formatRow));
+    else if (!dataTable) facts.push(cacheListLimitNotice(counted.total));
   }
   // A sync window counts devices with a reported sync time; those without one are said, not silently left out.
   // The set the window applied to is what was counted: the previous rows by id for a follow-up, the filters otherwise.
@@ -700,15 +737,17 @@ export function computeStructuredResult(input: {
     ...(listSet ? { rows, rowsComplete: rows.length === counted.total } : {}),
     facts,
     ...(dataTable ? { dataTable } : {}),
+    ...(rowsWithheld ? { rowsWithheld: true as const } : {}),
     ...(snapshot ? { snapshot } : {}),
     context: {
-      version: 1,
+      version: 2,
       question: "",
       resource: query.resource,
       filters: dedupe(listedFilters),
       label: listedLabel,
       total: listedTotal,
       ...(contextIds ? { ids: contextIds } : {}),
+      ...(query.ids ? { withinEarlier: true as const } : {}),
       shape: { filters: query.filters, ...(query.focus ? { focus: query.focus } : {}), breakdown: query.breakdown, list: query.list, ...(query.followUp && query.focus && query.breakdown.length > 0 ? { breakdownOnSubset: true } : {}), ...(query.historical || (query.focus && query.filters.some((filter) => query.focus!.filters.some((focus) => focus.field === filter.field))) ? { subsetReplacesSet: true } : {}), ...(query.windowQuestion ? { windowQuestion: query.windowQuestion } : {}) },
     },
   };
@@ -788,7 +827,7 @@ function computeDeviceDetail(
     facts,
     ...(notInData.length ? { notInData } : {}),
     ...(snapshot ? { snapshot } : {}),
-    context: { version: 1, question: "", resource: "managedDevices", filters: [{ field: "id", op: "eq", value: query.deviceId }], label: row.name, total: 1 },
+    context: { version: 2, question: "", resource: "managedDevices", filters: [{ field: "id", op: "eq", value: query.deviceId }], label: row.name, total: 1 },
   };
 }
 
@@ -827,8 +866,8 @@ export function computedResultForModel(result: ComputedResult): Record<string, u
     scope: result.scopeLabel,
     total: result.total,
     ...(Object.keys(result.groups).length ? { breakdowns: result.groups } : {}),
-    ...(result.focus ? { focus: result.dataTable ? { ...result.focus, rows: [] } : result.focus } : {}),
-    ...(result.rows && !result.dataTable ? { rows: result.rows } : {}),
+    ...(result.focus ? { focus: result.rowsWithheld ? { ...result.focus, rows: [] } : result.focus } : {}),
+    ...(result.rows && !result.rowsWithheld ? { rows: result.rows } : {}),
     ...(result.notInData ? { notInData: result.notInData } : {}),
     facts: result.facts,
   };
@@ -883,19 +922,155 @@ export function planStructuredQuery(input: {
     ?? structuredQueryForQuestion({ question: input.question, generatedAt: input.generatedAt, previous: input.previous, timestampLocale: input.timestampLocale });
 }
 
-/** The stored follow-up context of a conversation, when it belongs to this tenant. */
+/** The stored follow-up context of a conversation, when it belongs to this tenant; version 1 reads as version 2 without a revision. */
 export function readChatResultContext(store: IntelligenceSqliteStore, conversationId: string, tenantId: string): ChatResultContext | undefined {
   const value = store.getChatResultContext(conversationId) as Partial<ChatResultContext> | undefined;
-  if (!value || value.version !== 1 || value.tenantId !== tenantId || typeof value.question !== "string" || typeof value.label !== "string" || !Array.isArray(value.filters)) return undefined;
-  if (value.resource !== "managedDevices") return undefined;
+  if (!value || (value.version !== 1 && value.version !== 2) || value.tenantId !== tenantId || typeof value.question !== "string" || typeof value.label !== "string" || !Array.isArray(value.filters)) return undefined;
+  // Written by this app only; a resource it no longer caches reads no rows.
+  if (typeof value.resource !== "string" || typeof value.total !== "number") return undefined;
+  if (value.ids !== undefined && (!Array.isArray(value.ids) || value.ids.some((id) => typeof id !== "string"))) return undefined;
+  // Version 1 was managed devices only and kept no revision.
+  if (value.version === 1) {
+    if (value.resource !== "managedDevices") return undefined;
+    const { revision: _revision, ...rest } = value as ChatResultContext;
+    return { ...rest, version: 2 };
+  }
   return value as ChatResultContext;
 }
 
+/** The cache revision of a resource now, for a stored context and for the follow-up that reads it. */
+export function chatResultRevision(store: IntelligenceSqliteStore, tenantId: string, resource: GraphCacheResourceKind): ChatResultRevision {
+  return store.graphCacheRevision(tenantId, resource) ?? {};
+}
+
 /** The context the next question narrows: this answer's computed result, or none. */
-export function chatResultContextFor(result: ComputedResult | undefined, input: { tenantId: string; question: string; computedAt: string }): ChatResultContext | undefined {
+export function chatResultContextFor(result: ComputedResult | undefined, input: { tenantId: string; question: string; computedAt: string; revision?: ChatResultRevision }): ChatResultContext | undefined {
   // A device lookup is about one device; a follow-up such as "only Windows" never narrows it.
   if (!result || result.kind === "device-detail") return undefined;
-  return { ...result.context, question: input.question, tenantId: input.tenantId, computedAt: input.computedAt };
+  return { ...result.context, question: input.question, tenantId: input.tenantId, computedAt: input.computedAt, ...(input.revision ? { revision: input.revision } : {}) };
+}
+
+/**
+ * A cache read whose rows a loop answer showed. A count_cached list is one
+ * only when the answer showed every matching row (inline or as an attached
+ * table); a query_cache read showed its page, in its sort order.
+ */
+export type ChatListing =
+  | { resource: GraphCacheResourceKind; filters: GraphCacheQueryPredicate[]; order: { kind: "count" } }
+  | { resource: GraphCacheResourceKind; filters: GraphCacheQueryPredicate[]; order: { kind: "query"; sort?: { field: string; direction?: "asc" | "desc" } }; window: { offset: number; rows: number } };
+
+/**
+ * The context a loop answer leaves for the next question: the rows it
+ * showed, in display order. A whole list or table pins every matching row;
+ * query_cache pages pin the pages read. None when it showed lists of
+ * different sets, or one set in different orders, since a later "these"
+ * could mean either. Under a pin, the set is read within the pinned rows.
+ */
+export function listingContext(input: {
+  store: IntelligenceSqliteStore;
+  tenantId: string;
+  question: string;
+  computedAt: string;
+  listings: readonly ChatListing[];
+  pinned?: { resource: GraphCacheResourceKind; ids: string[] };
+}): ChatResultContext | undefined {
+  const last = input.listings.at(-1);
+  if (!last) return undefined;
+  const setKey = (listing: ChatListing) => `${listing.resource}\u0000${JSON.stringify(listing.filters)}`;
+  if (input.listings.some((listing) => setKey(listing) !== setKey(last))) return undefined;
+  const { store, tenantId } = input;
+  const resource = last.resource;
+  const within = input.pinned?.resource === resource ? input.pinned.ids : undefined;
+  const read = { tenantId, resource, filters: last.filters, ...(within ? { ids: within } : {}) };
+  let ids: string[] | undefined;
+  let total: number;
+  let partOfMatch = false;
+  const whole = input.listings.find((listing) => listing.order.kind === "count");
+  if (whole) {
+    // The admin saw every matching row, in the table's order.
+    const found = store.graphCacheIds({ ...read, order: { kind: "count" }, limit: CONTEXT_ID_LIMIT + 1 });
+    total = found.length > CONTEXT_ID_LIMIT ? store.countGraphCache(read).total : found.length;
+    if (found.length <= CONTEXT_ID_LIMIT) ids = found;
+  } else {
+    const pages = input.listings as ReadonlyArray<Extract<ChatListing, { window: unknown }>>;
+    const sortKey = (listing: (typeof pages)[number]) => JSON.stringify(listing.order.sort ?? null);
+    if (pages.some((listing) => sortKey(listing) !== sortKey(pages.at(-1)!))) return undefined;
+    // The positions the pages showed, in display order.
+    const shown = [...new Set(pages.flatMap((listing) => Array.from({ length: listing.window.rows }, (_, index) => listing.window.offset + index)))].sort((a, b) => a - b);
+    total = shown.length;
+    if (shown.length <= CONTEXT_ID_LIMIT) {
+      const ordered = store.graphCacheIds({ ...read, order: pages.at(-1)!.order, limit: (shown.at(-1) ?? -1) + 1 });
+      ids = shown.flatMap((position) => ordered[position] ?? []);
+      total = ids.length;
+    }
+    partOfMatch = total < store.countGraphCache(read).total;
+  }
+  return {
+    version: 2,
+    tenantId,
+    question: input.question,
+    resource,
+    filters: last.filters,
+    label: describeCacheFilters(last.filters) || resource,
+    total,
+    ...(ids ? { ids } : {}),
+    ...(within ? { withinEarlier: true as const } : {}),
+    ...(partOfMatch ? { partOfMatch: true as const } : {}),
+    revision: chatResultRevision(store, tenantId, resource),
+    computedAt: input.computedAt,
+  };
+}
+
+/** Words that point back at the earlier answer's rows: "these", "those", "of them", "the first five". */
+// "of these" or "of those" always points back, also when a qualifier follows ("which of those in Sales are
+// disabled?"). Without "of", "those in Sales" or "these with BitLocker off" qualifies a new set.
+const REFERS_BACK = /\bof (?:these|those)\b|\b(?:these|those)\b(?! (?:in|with|without|that|who|whose|which|where|from|on|at|under|over|of)\b)|\bof them\b|^(?:(?:and|so|then|now|ok|okay|which|are|is|do|does|did|how many|show|list|sort|filter|group|count)\s+){0,3}them\b|\bthe first (?<first>\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty)\b/;
+const NUMBER_WORDS: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, fifteen: 15, twenty: 20 };
+
+/** What a follow-up that refers to the earlier rows gets when no sentence shape answered it. */
+export type FollowUpReference =
+  /** The loop answers it on these rows, applied by the host to every cache call on the resource. */
+  | { kind: "pin"; context: ChatResultContext; ids: string[] }
+  /** No rows were kept, so the planner re-reads the current data, and the answer says so. */
+  | { kind: "re-read"; reason: "over-cap" | "not-kept" };
+
+/**
+ * How a follow-up no sentence shape answered refers to the earlier answer:
+ * "which of these have encryption off?" is answered on the pinned rows; a
+ * narrowing of a list over CONTEXT_ID_LIMIT, or "these" after an answer that
+ * kept no list, re-reads the current data. Undefined for any other question.
+ */
+export function followUpReference(input: { question: string; previous?: ChatResultContext; previousQuestion?: string; generatedAt: string }): FollowUpReference | undefined {
+  const text = shapeText(input.question);
+  const previous = input.previous;
+  const reReadReason = (context: ChatResultContext | undefined) => (context && context.total > CONTEXT_ID_LIMIT ? "over-cap" as const : "not-kept" as const);
+  // A device narrowing shape ("which of those are Windows") over a list that kept no ids.
+  if (previous && isDeviceContext(previous) && followUpQuery(text, previous, input.generatedAt) === "over-cap") return { kind: "re-read", reason: reReadReason(previous) };
+  const match = REFERS_BACK.exec(text);
+  if (!match || !input.previousQuestion) return undefined;
+  if (!previous?.ids) return { kind: "re-read", reason: reReadReason(previous) };
+  const first = match.groups?.first;
+  const count = first ? (NUMBER_WORDS[first] ?? Number(first)) : undefined;
+  return { kind: "pin", context: previous, ids: count !== undefined && count > 0 ? previous.ids.slice(0, count) : previous.ids };
+}
+
+/**
+ * How the cache changed since the pinned answer, or undefined when it did
+ * not (same revision) or the stored context has no revision to compare.
+ */
+export function pinnedRowChanges(store: IntelligenceSqliteStore, tenantId: string, pin: { context: ChatResultContext; ids: string[] }): { added: number; gone: number; pinned: number } | undefined {
+  const then = pin.context.revision;
+  if (!then) return undefined;
+  const now = chatResultRevision(store, tenantId, pin.context.resource);
+  if (then.snapshotId === now.snapshotId && then.refreshedAt === now.refreshedAt) return undefined;
+  const resource = pin.context.resource;
+  const present = store.countGraphCache({ tenantId, resource, ids: pin.ids }).total;
+  // Rows that match the earlier filters now but were not in the list; a list read within an earlier answer has no such set.
+  const added = pin.context.withinEarlier || pin.context.partOfMatch || pin.ids.length < (pin.context.ids?.length ?? 0)
+    ? 0
+    : store.countGraphCache({ tenantId, resource, filters: pin.context.filters }).total
+      - store.countGraphCache({ tenantId, resource, filters: pin.context.filters, ids: pin.context.ids ?? pin.ids }).total;
+  return { added: Math.max(0, added), gone: Math.max(0, pin.ids.length - present), pinned: pin.ids.length };
 }
 
 const FOLLOW_UP_WORDS = /\b(those|these|them|that|it|the same|only|just|instead|also|what about|how about)\b/;

@@ -2639,34 +2639,19 @@ export class IntelligenceSqliteStore {
     resource: GraphCacheResourceKind;
     filters?: GraphCacheQueryPredicate[];
     sort?: { field: string; direction?: "asc" | "desc" };
+    /** Restricts the read to these rows, as in countGraphCache. */
+    ids?: string[];
     limit?: number;
     offset?: number;
   }): GraphCacheQueryResult {
     const offset = input.offset ?? 0;
     const limit = Math.max(1, Math.min(50, Math.floor(input.limit ?? 25)));
-    const where: string[] = ["tenant_id = ?", "resource = ?"];
-    const args: Array<string | number> = [input.tenantId, input.resource];
-
-    for (const predicate of input.filters ?? []) {
-      const built = buildGraphCachePredicateSql(predicate);
-      where.push(built.sql);
-      args.push(...built.args);
-    }
-
-    const sortDirection = input.sort?.direction === "asc" ? "ASC" : "DESC";
-    // A timestamp field sorts by its instant ("12:00:00Z" is earlier than "12:00:00.500Z" and later as text);
-    // rows without a readable time (no value, or text that is no time) come last in either direction.
-    const sortSql = input.sort?.field ? graphCacheFieldSql(input.sort.field) : undefined;
-    const sortsTime = Boolean(input.sort?.field) && Boolean(this.graphCacheSchema(input.tenantId, input.resource)?.fields
-      .some((field) => field.path === input.sort!.field && field.types.includes("datetime")));
-    const sortField = sortSql
-      ? (sortsTime ? `julianday(${sortSql}) IS NULL, julianday(${sortSql}) ${sortDirection}, ${sortSql}` : sortSql)
-      : "COALESCE(last_seen_at, refreshed_at)";
+    const { where, args } = graphCacheWhere(input);
     const sql = `
       SELECT raw_json, refreshed_at, COUNT(*) OVER () AS total_count
       FROM graph_resources
       WHERE ${where.join(" AND ")}
-      ORDER BY ${sortField} ${sortDirection}, graph_id ASC
+      ORDER BY ${this.queryGraphCacheOrder(input.tenantId, input.resource, input.sort)}
       LIMIT ? OFFSET ?`;
     const rows = this.db
       .prepare(sql)
@@ -2704,18 +2689,55 @@ export class IntelligenceSqliteStore {
     ids?: string[];
     listLimit?: number;
   }): { total: number; groups: Record<string, Record<string, number>>; missing?: Record<string, number>; rows?: unknown[] } {
-    const where: string[] = ["tenant_id = ?", "resource = ?"];
-    const args: Array<string | number> = [input.tenantId, input.resource];
-    for (const predicate of input.filters ?? []) {
-      const built = buildGraphCachePredicateSql(predicate);
-      where.push(built.sql);
-      args.push(...built.args);
-    }
-    if (input.ids) {
-      where.push("graph_id IN (SELECT value FROM json_each(?))");
-      args.push(JSON.stringify(input.ids));
-    }
-    return this.countRowsWhere("graph_resources", where, args, input.groupBy, input.listLimit, "lower(COALESCE(display_name, graph_id)) ASC, graph_id ASC");
+    const { where, args } = graphCacheWhere(input);
+    return this.countRowsWhere("graph_resources", where, args, input.groupBy, input.listLimit, COUNT_LIST_ORDER);
+  }
+
+  /** The ORDER BY of a query_cache read: its sort, or the most recently seen first. */
+  private queryGraphCacheOrder(tenantId: string, resource: GraphCacheResourceKind, sort: { field: string; direction?: "asc" | "desc" } | undefined): string {
+    const sortDirection = sort?.direction === "asc" ? "ASC" : "DESC";
+    // A timestamp field sorts by its instant ("12:00:00Z" is earlier than "12:00:00.500Z" and later as text);
+    // rows without a readable time (no value, or text that is no time) come last in either direction.
+    const sortSql = sort?.field ? graphCacheFieldSql(sort.field) : undefined;
+    const sortsTime = Boolean(sort?.field) && Boolean(this.graphCacheSchema(tenantId, resource)?.fields
+      .some((field) => field.path === sort!.field && field.types.includes("datetime")));
+    const sortField = sortSql
+      ? (sortsTime ? `julianday(${sortSql}) IS NULL, julianday(${sortSql}) ${sortDirection}, ${sortSql}` : sortSql)
+      : "COALESCE(last_seen_at, refreshed_at)";
+    return `${sortField} ${sortDirection}, graph_id ASC`;
+  }
+
+  /**
+   * The graph ids of the rows a read matches, in the order it showed them: a
+   * countGraphCache list ("count") or a queryGraphCache read with its sort
+   * ("query"). At most `limit`; a follow-up pins these.
+   */
+  graphCacheIds(input: {
+    tenantId: string;
+    resource: GraphCacheResourceKind;
+    filters?: GraphCacheQueryPredicate[];
+    ids?: string[];
+    order: { kind: "count" } | { kind: "query"; sort?: { field: string; direction?: "asc" | "desc" } };
+    limit: number;
+  }): string[] {
+    const { where, args } = graphCacheWhere(input);
+    const order = input.order.kind === "count" ? COUNT_LIST_ORDER : this.queryGraphCacheOrder(input.tenantId, input.resource, input.order.sort);
+    const rows = this.db
+      .prepare(`SELECT graph_id FROM graph_resources WHERE ${where.join(" AND ")} ORDER BY ${order} LIMIT ?`)
+      .all(...args, Math.max(0, Math.floor(input.limit))) as unknown as Array<{ graph_id: string }>;
+    return rows.map((row) => row.graph_id);
+  }
+
+  /**
+   * The snapshot a resource's cached rows came from and its refresh time,
+   * undefined when no row is cached. Every refresh replaces the rows under a
+   * new snapshot id, so a follow-up can tell whether the cache changed.
+   */
+  graphCacheRevision(tenantId: string, resource: GraphCacheResourceKind): { snapshotId: string; refreshedAt?: string } | undefined {
+    const row = this.db
+      .prepare(`SELECT snapshot_id, refreshed_at FROM graph_resources WHERE tenant_id = ? AND resource = ? LIMIT 1`)
+      .get(tenantId, resource) as { snapshot_id: string; refreshed_at: string | null } | undefined;
+    return row ? { snapshotId: row.snapshot_id, ...(row.refreshed_at ? { refreshedAt: row.refreshed_at } : {}) } : undefined;
   }
 
 
@@ -5263,6 +5285,25 @@ function isInvestigationToolName(value: unknown): value is IntuneChatInvestigati
 
 function isChatInvestigationMode(value: unknown): value is ChatInvestigationMode {
   return value === "auto" || value === "always-agentic" || value === "always-deterministic";
+}
+
+/** The display order of a countGraphCache list: by name, then graph id. */
+const COUNT_LIST_ORDER = "lower(COALESCE(display_name, graph_id)) ASC, graph_id ASC";
+
+/** The WHERE of a cache read: the tenant's resource, its filters and, when given, only these graph ids. */
+function graphCacheWhere(input: { tenantId: string; resource: GraphCacheResourceKind; filters?: GraphCacheQueryPredicate[]; ids?: string[] }): { where: string[]; args: Array<string | number> } {
+  const where: string[] = ["tenant_id = ?", "resource = ?"];
+  const args: Array<string | number> = [input.tenantId, input.resource];
+  for (const predicate of input.filters ?? []) {
+    const built = buildGraphCachePredicateSql(predicate);
+    where.push(built.sql);
+    args.push(...built.args);
+  }
+  if (input.ids) {
+    where.push("graph_id IN (SELECT value FROM json_each(?))");
+    args.push(JSON.stringify(input.ids));
+  }
+  return { where, args };
 }
 
 function buildGraphCachePredicateSql(predicate: GraphCacheQueryPredicate): {

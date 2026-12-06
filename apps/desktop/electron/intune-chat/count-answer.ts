@@ -45,10 +45,17 @@ export function countAnswer(input: CountAnswerInput): string | undefined {
   if (conditions === undefined) return undefined;
   // A zero for a person's name in a principal name field is a miss, not an answer: the name could not be resolved.
   if (total === 0 && isRecord(params.where) && Object.entries(params.where).some(([field, value]) => /userPrincipalName$/i.test(field) && typeof value === "string" && !value.includes("@"))) return undefined;
+  // A follow-up on an earlier answer's list is counted within that list (tools.ts withPinnedRows).
+  const pinned = typeof result.pinnedRows === "number" ? result.pinnedRows : undefined;
   const cached = isRecord(result.snapshot) && typeof result.snapshot.rows === "number" ? result.snapshot.rows : undefined;
   const label = input.label;
   const lines: string[] = [];
-  if (total === 0) {
+  if (pinned !== undefined) {
+    const of = `of the ${pinned.toLocaleString("en-US")} ${label} in the earlier list`;
+    lines.push(total === 0
+      ? `None ${of} match ${conditions || "this query"}.`
+      : conditions ? `${total.toLocaleString("en-US")} ${of} match ${conditions}.` : `${total.toLocaleString("en-US")} ${of} are still cached.`);
+  } else if (total === 0) {
     lines.push(`No ${label} match ${conditions || "this query"}.${cached !== undefined ? ` The cache holds ${cached.toLocaleString("en-US")} rows.` : ""}`);
   } else if (!conditions) {
     lines.push(`${total.toLocaleString("en-US")} ${label} are cached.`);
@@ -148,4 +155,37 @@ function describeWhere(where: unknown): string | undefined {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * The line a follow-up answer leads with when the planner re-read the
+ * current data instead of the earlier list (SPEC "Follow-ups on pinned ids").
+ */
+export function reReadLine(reason: "over-cap" | "not-kept"): string {
+  // TODO(ugur): the not-kept copy is the plan's proposal (tasks/chat-large-results-checks-plan.md, open question 3).
+  return reason === "over-cap"
+    ? "The earlier list had more than 500 rows, so this re-read the current data."
+    : "The earlier list was not kept, so this re-read the current data.";
+}
+
+const PIN_NOUNS: Partial<Record<string, [string, string]>> = {
+  managedDevices: ["device", "devices"], entraDevices: ["device", "devices"], windowsAutopilotDevices: ["device", "devices"],
+  users: ["user", "users"], groups: ["group", "groups"], signIns: ["sign-in", "sign-ins"], mobileApps: ["app", "apps"],
+};
+
+/**
+ * The line a follow-up answered on an earlier list leads with when the cache
+ * changed since: "1 device was added since that list; it is not included."
+ * Undefined when nothing the answer depends on changed.
+ */
+export function pinnedChangeLine(input: { resource: string; added: number; gone: number; pinned: number }): string | undefined {
+  const [one, many] = PIN_NOUNS[input.resource] ?? ["row", "rows"];
+  const parts: string[] = [];
+  if (input.added > 0) {
+    parts.push(`${input.added.toLocaleString("en-US")} ${input.added === 1 ? `${one} was` : `${many} were`} added since that list; ${input.added === 1 ? "it is" : "they are"} not included.`);
+  }
+  if (input.gone > 0) {
+    parts.push(`${input.gone.toLocaleString("en-US")} of the ${input.pinned.toLocaleString("en-US")} ${input.gone === 1 ? "is" : "are"} no longer in the cache.`);
+  }
+  return parts.length ? parts.join(" ") : undefined;
 }

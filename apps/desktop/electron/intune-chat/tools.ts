@@ -43,6 +43,7 @@ import {
   type GraphCacheQueryPredicate,
   type IntelligenceSqliteStore,
 } from "./sqlite-store.js";
+import type { ChatListing } from "./structured-question.js";
 
 class InvalidCacheQueryError extends Error {}
 
@@ -695,6 +696,12 @@ export interface SophosChatContext {
 
 export interface IntuneChatToolContext {
   noteCacheList?: () => void;
+  /** Rows the answer may show: a whole count_cached list or table, or a query_cache page. A later "these" pins them. */
+  noteListing?: (listing: ChatListing) => void;
+  /** The rows of this resource were withheld and no table was attached: the answer showed none of them. */
+  forgetListing?: (resource: GraphCacheResourceKind) => void;
+  /** Set by withPinnedRows: every cache read of this resource is limited to the rows of an earlier answer. */
+  pinnedRows?: { resource: GraphCacheResourceKind; rows: number };
   noteTableOmission?: (note: string) => void;
   attachTable?: (table: import("@openadminos/agent-sdk").ChatDataTable) => boolean | void;
   sophos?: SophosChatContext;
@@ -1488,11 +1495,13 @@ function queryCache(ctx: IntuneChatToolContext, params: unknown): unknown {
     }
   }
 
+  if (result.returnedRows > 0) ctx.noteListing?.({ resource, filters: filters ?? [], order: { kind: "query", ...(sort ? { sort } : {}) }, window: { offset, rows: result.returnedRows } });
   return {
     resource,
     // Kept at the front, outside the snapshot: compaction drops trailing
     // and nested fields first.
     ...(snapshot ? logWindowCoverage(snapshot) : {}),
+    ...pinnedRowsNote(ctx, resource),
     scope: resultScope(resource, result.totalCount, snapshot?.rows, filters),
     snapshot,
     totalCount: result.totalCount,
@@ -1830,9 +1839,12 @@ function countCached(ctx: IntuneChatToolContext, params: unknown): unknown {
     ? ctx.store.countGraphCache({ tenantId: ctx.tenantId, resource, filters: (filters ?? []).filter(filter => filter.field !== pinned), groupBy: [pinned] }).groups
     : undefined;
   if (note && !attached) ctx.noteTableOmission?.(cacheListLimitNotice(counted.total));
+  // Only a list the answer shows whole, inline or as its attached table, is pinned whole.
+  if (list && (counted.total <= COUNT_CACHED_LIST_CAP || attached)) ctx.noteListing?.({ resource, filters: filters ?? [], order: { kind: "count" } });
   return {
     resource,
     ...(snapshot ? logWindowCoverage(snapshot) : {}),
+    ...pinnedRowsNote(ctx, resource),
     scope: resultScope(resource, counted.total, snapshot.rows, filters),
     snapshot,
     // The number to state: every cached row matching the filters, counted in code.
@@ -1857,6 +1869,41 @@ function countCached(ctx: IntuneChatToolContext, params: unknown): unknown {
     note: note ?? [valueHint?.text, missingValuesNote(missingValues), "Counts cover every cached row of this resource. State these numbers; do not count rows yourself. If they answer the admin's question, return the final answer now."].filter(Boolean).join(" "),
     ...(listed ? { returnedRows: listed.length, rows: listed } : { returnedRows: 0 }),
   };
+}
+
+/** Says in a cache result that the host limited it to an earlier answer's rows; the ids themselves stay with the host. */
+function pinnedRowsNote(ctx: IntuneChatToolContext, resource: GraphCacheResourceKind): Record<string, unknown> {
+  if (ctx.pinnedRows?.resource !== resource) return {};
+  return {
+    pinnedRows: ctx.pinnedRows.rows,
+    pinnedRowsNote: `The question refers to the earlier answer's list, so the host limited this read to its ${ctx.pinnedRows.rows} ${ctx.pinnedRows.rows === 1 ? "row" : "rows"}. Counts are within that list.`,
+  };
+}
+
+/**
+ * A tool context whose cache reads of one resource only see the rows an
+ * earlier answer showed: "which of these have encryption off?" is answered
+ * on those rows, not on what a refresh added since. The host applies the ids
+ * to every count, list and page of the resource; the model never sees them.
+ */
+export function withPinnedRows(ctx: IntuneChatToolContext, pin: { resource: GraphCacheResourceKind; ids: readonly string[] }, onApplied?: () => void): IntuneChatToolContext {
+  const base = ctx.store;
+  const allowed = new Set(pin.ids);
+  const within = (ids: string[] | undefined): string[] => (ids ? ids.filter((id) => allowed.has(id)) : [...pin.ids]);
+  // Records that a read of the pinned resource ran, so the answer may say how that list changed.
+  const applies = (input: { tenantId: string; resource: GraphCacheResourceKind }) => {
+    const hit = input.tenantId === ctx.tenantId && input.resource === pin.resource;
+    if (hit) onApplied?.();
+    return hit;
+  };
+  const store = Object.create(base) as IntelligenceSqliteStore;
+  store.countGraphCache = (input) => base.countGraphCache(applies(input) ? { ...input, ids: within(input.ids) } : input);
+  store.queryGraphCache = (input) => base.queryGraphCache(applies(input) ? { ...input, ids: within(input.ids) } : input);
+  // Only the total is read from it here: the rows of the resource the read could match.
+  store.aggregateGraphResource = (tenantId, resource) => applies({ tenantId, resource })
+    ? { total: base.countGraphCache({ tenantId, resource, ids: [...pin.ids] }).total, breakdowns: {} }
+    : base.aggregateGraphResource(tenantId, resource);
+  return { ...ctx, store, pinnedRows: { resource: pin.resource, rows: pin.ids.length } };
 }
 
 /** A cache read that lists rows, as the large-result rule (result-size.ts) reads it. */
@@ -1934,7 +1981,13 @@ export function cacheListResult(ctx: IntuneChatToolContext, tool: string, params
         const table = chatCacheTable(resource, describeCacheFilters(filters), refreshedAt, all, !complete);
         attached = Boolean(table && ctx.attachTable(table) !== false);
       }
-      if (!attached) ctx.noteTableOmission?.(cacheListLimitNotice(total));
+      // Withheld from the model and with no table, the page this read returned was never shown: nothing to pin.
+      if (!attached) {
+        ctx.noteTableOmission?.(cacheListLimitNotice(total));
+        ctx.forgetListing?.(resource);
+      }
+      // The admin sees every matching row in the table, so a later "these" means all of them.
+      else ctx.noteListing?.({ resource, filters: filters ?? [], order: { kind: "count" } });
       return attached;
     },
   };

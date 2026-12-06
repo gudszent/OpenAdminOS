@@ -1051,9 +1051,24 @@ export function logWindowCoverage(status: {
   resource: string;
   rows: number;
   pageLimitReached?: boolean;
+  /**
+   * Set when `rows` counts an earlier answer's pinned list: the rows the
+   * cache held when it was read, so the window is described as the cache's,
+   * not the list's.
+   */
+  pinnedFromRows?: number;
 }): { coverage?: string } {
   if (!isGraphCacheLogResource(status.resource)) return {};
   const days = GRAPH_CACHE_LOG_WINDOW_DAYS;
+  if (status.pinnedFromRows !== undefined) {
+    // TODO(ugur): new copy for a follow-up on a pinned log list (tasks/chat-large-results-checks-plan.md, A7).
+    const list = `The earlier list of ${status.rows.toLocaleString("en-US")} ${status.rows === 1 ? "entry" : "entries"}`;
+    return {
+      coverage: status.pageLimitReached
+        ? `${list}, taken from the newest ${status.pinnedFromRows.toLocaleString("en-US")} entries of the ${days} days before refreshedAt; older entries were not collected.`
+        : `${list}, taken from all entries of the ${days} days before refreshedAt; older logs were not collected.`,
+    };
+  }
   return {
     coverage: status.pageLimitReached
       ? `Newest ${status.rows.toLocaleString("en-US")} entries from the ${days} days before refreshedAt. Older entries in that window and all older logs were not collected, so counts are not totals for the ${days} days.`
