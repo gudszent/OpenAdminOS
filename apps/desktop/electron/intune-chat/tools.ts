@@ -45,7 +45,7 @@ import {
   type IntelligenceSqliteStore,
 } from "./sqlite-store.js";
 import { CONTEXT_ID_LIMIT, type ChatListing, type ChatResultLive } from "./structured-question.js";
-import { liveCountAnswer, liveCoverageText, liveDay, type LiveReadGap } from "./count-answer.js";
+import { distinctValueCounts, liveCountAnswer, liveCoverageText, liveDay, type LiveReadGap } from "./count-answer.js";
 import { LONGEST_SIGN_IN_RETENTION_DAYS, type LiveSignInCollection } from "./log-collection.js";
 import type { LargeResultMetadata } from "./result-size.js";
 
@@ -1988,6 +1988,10 @@ async function liveSignInRead(ctx: IntuneChatToolContext, tool: "query_cache" | 
   const spanFilters: GraphCacheQueryPredicate[] = window ? [{ field: "createdDateTime", op: "gte", value: window.start }, { field: "createdDateTime", op: "lte", value: window.end }] : [];
   const counted = window ? ctx.store.countChatAnswerRows({ tenantId: ctx.tenantId, conversationId: collection.conversationId, messageId: collection.messageId, filters: [...(filters ?? []), ...spanFilters] }) : { total: 0 };
   if (!counted) throw new Error("The sign-ins collected for this answer were removed before they could be counted. Ask the question again to collect them.");
+  // A grouped read counts rows (sign-ins), and its groups are the different values (users): both are stated, in their own units.
+  const distinctValues = window && groupBy.length
+    ? distinctValueCounts(ctx.store.countChatAnswerRows({ tenantId: ctx.tenantId, conversationId: collection.conversationId, messageId: collection.messageId, filters: [...(filters ?? []), ...spanFilters], groupBy }), groupBy)
+    : undefined;
   const worded = filters?.filter((filter) => filter.field !== "createdDateTime") ?? [];
   const conditions = worded.length ? describeCacheFilters(worded) : "";
   return {
@@ -1999,6 +2003,7 @@ async function liveSignInRead(ctx: IntuneChatToolContext, tool: "query_cache" | 
     exact,
     complete: exact,
     fieldNames: pathForResource("signIns").select ?? [],
+    ...(distinctValues ? { distinctValues } : {}),
     queryDescription: `${tool} on signIns collected live${conditions ? ` where ${conditions}` : ", no filter"}${window ? ` from ${window.start} ${openEnded ? "up to" : "to"} ${window.end}` : ""}`,
     note: "The host collected these sign-ins live and shows them in a table; the rows are not in this prompt. State totalCount and the coverage, and do not name or describe rows.",
   };
@@ -2017,14 +2022,14 @@ export interface LiveSignInAnswer {
 export function liveSignInResult(ctx: IntuneChatToolContext, tool: string, params: unknown, result: unknown): LiveSignInAnswer | undefined {
   if (tool !== "query_cache" && tool !== "count_cached") return undefined;
   if (!result || typeof result !== "object" || !("live" in result)) return undefined;
-  const read = result as { live: LiveSignInCollection & { list: boolean; groupBy: string[]; span: { start: string; end: string } | null; countFilters: GraphCacheQueryPredicate[]; cutoff: boolean; missing?: LiveReadGap }; totalCount: number; exact: boolean; coverage: string; fieldNames: string[]; queryDescription: string };
+  const read = result as { live: LiveSignInCollection & { list: boolean; groupBy: string[]; span: { start: string; end: string } | null; countFilters: GraphCacheQueryPredicate[]; cutoff: boolean; missing?: LiveReadGap }; totalCount: number; exact: boolean; coverage: string; fieldNames: string[]; queryDescription: string; distinctValues?: Record<string, number> };
   const collection = read.live;
   let filters: GraphCacheQueryPredicate[] | undefined;
   try { filters = listItemFilters(ctx, "signIns", filtersParam(params)); } catch { return undefined; }
   // The time window is said as the span ("from 6 Nov to 6 Dec"), not as raw timestamps.
   const worded = filters?.filter((filter) => filter.field !== "createdDateTime") ?? [];
   const conditions = worded.length ? describeCacheFilters(worded) : "";
-  const metadata: LargeResultMetadata = { rowCount: read.totalCount, complete: read.exact, coverage: read.coverage, fieldNames: read.fieldNames, queryDescription: read.queryDescription };
+  const metadata: LargeResultMetadata = { rowCount: read.totalCount, complete: read.exact, coverage: read.coverage, fieldNames: read.fieldNames, queryDescription: read.queryDescription, ...(read.distinctValues ? { distinctValues: read.distinctValues } : {}) };
   const source = { tenantId: ctx.tenantId, conversationId: collection.conversationId, messageId: collection.messageId, filters: collection.countFilters };
   const span = collection.span;
   const caption = `Interactive sign-ins${conditions ? ` where ${conditions}` : ""}${span ? `, ${liveDay(span.start)} to ${liveDay(span.end)}` : ""}`;
@@ -2064,7 +2069,7 @@ export function liveSignInResult(ctx: IntuneChatToolContext, tool: string, param
         const coverage = `The earlier list of ${total.toLocaleString("en-US")} ${total === 1 ? "sign-in" : "sign-ins"}, collected live for that answer. ${read.coverage}`;
         ctx.noteListing({ resource: "signIns", filters: collection.countFilters, order: { kind: "count" }, live: { ...answerRows, collectedAt: collection.collectedAt, coverage, exact: read.exact }, ids, total, revision: {} });
       }
-      return liveCountAnswer({ collection, conditions, total, span, exact: read.exact, cutoff: collection.cutoff, ...(collection.missing ? { missing: collection.missing } : {}), ...(tableLine ? { tableLine } : {}) });
+      return liveCountAnswer({ collection, conditions, total, span, exact: read.exact, cutoff: collection.cutoff, ...(collection.missing ? { missing: collection.missing } : {}), ...(tableLine ? { tableLine } : {}), ...(read.distinctValues ? { distinct: read.distinctValues } : {}) });
     },
   };
 }

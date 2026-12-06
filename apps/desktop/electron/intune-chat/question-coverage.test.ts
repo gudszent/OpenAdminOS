@@ -52,6 +52,16 @@ describe("whether a count covers the question", () => {
     for (const [question, resource, params] of covered) assert.deepEqual(cover(question, resource, params), { covered: true }, question);
   });
 
+  it("covers 'which users failed to sign in' only with the count grouped by user (e2e D1)", () => {
+    const question = "Which users failed to sign in in the last 14 days?";
+    const where = { "status.errorCode": { neq: 0 }, createdDateTime: { withinLastDays: 14 } };
+    assert.deepEqual(cover(question, "signIns", { where, groupBy: ["userPrincipalName"] }), { covered: true });
+    // The matching rows alone are sign-ins, not users.
+    assert.equal(cover(question, "signIns", { where }).covered, false);
+    // Not an idle period: users not signed in for 90 days are not sign-ins older than 90 days.
+    assert.equal(cover("Which users have not signed in for 90 days?", "signIns", { where: { createdDateTime: { olderThanDays: 90 } }, groupBy: ["userPrincipalName"] }).covered, false);
+  });
+
   it("reads the ranking from the wording, for the field the question ranks", () => {
     assert.deepEqual(cover("Which city saw the most failed sign-ins?", "signIns", { where: { "status.errorCode": { neq: 0 } }, groupBy: ["location.city"] }), { covered: true, rank: "most" });
     assert.deepEqual(cover("Which application had the most sign-ins?", "signIns", { groupBy: ["appDisplayName"] }), { covered: true, rank: "most" });

@@ -299,6 +299,8 @@ export function liveCountAnswer(input: {
   missing?: LiveReadGap;
   /** "The table lists them.", "The breakdown by status.errorCode is in the table.", or why no table was attached. */
   tableLine?: string;
+  /** A grouped read: how many different values each grouped field has among the counted rows. */
+  distinct?: Readonly<Record<string, number>>;
 }): string {
   const { collection, conditions, total, span, exact } = input;
   const failed = collection.record.stopReason === "licence" || collection.record.stopReason === "error";
@@ -319,8 +321,60 @@ export function liveCountAnswer(input: {
       ? `No interactive sign-ins${conditions ? ` match ${conditions}` : " were recorded"}${window}.`
       : conditions ? `None of the interactive sign-ins collected${window} match ${conditions}.` : `No interactive sign-ins were collected${window}.`
     : `${exact ? "" : "At least "}${count} ${noun}${conditions ? ` match ${conditions}` : ""}${window}.`;
-  const lines = [lead, liveCoverageText(collection, { exact, ...(input.missing ? { missing: input.missing } : {}) })];
+  const lines = [lead];
+  // The rows are events: "which users failed" is answered by the number of different users, said in its own unit.
+  if (total > 0) for (const [field, values] of Object.entries(input.distinct ?? {})) lines.push(distinctLine(field, values, exact));
+  lines.push(liveCoverageText(collection, { exact, ...(input.missing ? { missing: input.missing } : {}) }));
   if (input.tableLine) lines.push(input.tableLine);
   if (total > 0) lines.push("These rows were not sent to the model. To have them analysed, ask for that separately.");
   return lines.join("\n\n");
+}
+
+/** What a grouped field's different values are, for the fields a question names by a noun ("which users"). */
+const DISTINCT_NOUNS: Readonly<Record<string, [string, string]>> = {
+  userPrincipalName: ["user", "users"], userId: ["user", "users"], userDisplayName: ["user", "users"],
+  appDisplayName: ["app", "apps"], appId: ["app", "apps"], ipAddress: ["IP address", "IP addresses"],
+};
+
+/** "They come from 2 users." for a grouped read's different values; "at least" when the rows are not all collected. */
+function distinctLine(field: string, values: number, exact: boolean): string {
+  const nouns = DISTINCT_NOUNS[field];
+  // Rows whose field is empty for every one of them name no one: not "0 users".
+  if (values === 0) return nouns ? `No ${nouns[0]} is recorded for them.` : `None of them has a recorded ${fieldWords(field)}.`;
+  const count = `${exact ? "" : "at least "}${values.toLocaleString("en-US")}`;
+  return nouns
+    ? `They come from ${count} ${values === 1 ? nouns[0] : nouns[1]}.`
+    : `They have ${count} different ${values === 1 ? `${fieldWords(field)} value` : `${fieldWords(field)} values`}.`;
+}
+
+/**
+ * How many different values each grouped field has, from a grouped count's
+ * buckets: rows with no value and empty text are no value. The no-value
+ * bucket counts as a value only for the rows that hold that text.
+ */
+export function distinctValueCounts(counted: { groups: Record<string, Record<string, number>>; missing?: Record<string, number> } | undefined, fields: readonly string[]): Record<string, number> | undefined {
+  if (!counted || !fields.length) return undefined;
+  return Object.fromEntries(fields.map((field) => {
+    const none = counted.missing?.[field] ?? 0;
+    const values = Object.entries(counted.groups[field] ?? {})
+      .filter(([value, rows]) => value.trim() !== "" && (value === NO_VALUE_BUCKET ? rows - none : rows) > 0).length;
+    return [field, values];
+  }));
+}
+
+/** Fields by the word an admin uses for them; any other field is its last path segment in words. */
+const FIELD_WORDS: Readonly<Record<string, string>> = {
+  "status.errorCode": "error code", "location.city": "city", "location.state": "state", "location.countryOrRegion": "country or region",
+  appDisplayName: "app", resourceDisplayName: "resource", userPrincipalName: "user principal name", userDisplayName: "user name",
+  ipAddress: "IP address", clientAppUsed: "client app", conditionalAccessStatus: "Conditional Access result",
+  "deviceDetail.operatingSystem": "device OS", "deviceDetail.isManaged": "managed device", "deviceDetail.isCompliant": "compliant device",
+  createdDateTime: "time", activityDateTime: "time", lastSyncDateTime: "last sync", enrolledDateTime: "enrollment date",
+  operatingSystem: "OS", complianceState: "compliance state", isEncrypted: "encryption", managedDeviceOwnerType: "ownership",
+  approximateLastSignInDateTime: "last sign-in", "signInActivity.lastSuccessfulSignInDateTime": "last successful sign-in",
+  "signInActivity.lastSignInDateTime": "last sign-in", "grantControls.builtInControls": "grant control", displayName: "name",
+};
+
+/** A field as the copy names it ("by user principal name"): never its path. */
+export function fieldWords(field: string): string {
+  return FIELD_WORDS[field] ?? field.slice(field.lastIndexOf(".") + 1).replace(/^is(?=[A-Z])/, "").replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase();
 }

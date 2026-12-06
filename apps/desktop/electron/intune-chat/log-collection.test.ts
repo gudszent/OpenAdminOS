@@ -14,6 +14,8 @@ import { ReportPacer } from "./report-pacer.js";
 import { IntelligenceSqliteStore, type ChatAnswerCollectionRecord } from "./sqlite-store.js";
 import { readChatResultContext } from "./structured-question.js";
 import { executeIntuneChatTool, liveSignInResult, type IntuneChatToolContext } from "./tools.js";
+import { runAgenticChat } from "./agentic-loop.js";
+import { largeResultObservation } from "./result-size.js";
 import { liveCollectionProgressText, liveCollectionThrottleText } from "./chat-steps.js";
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -251,6 +253,9 @@ describe("live sign-in collection", () => {
       assert.match(liveCoverageText(collection, { exact: true }), /^Interactive sign-ins collected live from 6 Nov to 6 Dec\. This organization's Microsoft Entra ID P1 or P2 licence keeps sign-in logs for 30 days; covered 30 of the 45 days asked\./);
       // Nothing older exists, so the count is not "at least".
       assert.match(liveCountAnswer({ collection, conditions: "", total: 700, span: collection.record.coveredInterval, exact: true }), /^700 interactive sign-ins from 6 Nov to 6 Dec 12:00 UTC\./);
+      // A grouped read whose rows name no user says so, never "0 users"; another field is worded, not its path (review D1).
+      assert.match(liveCountAnswer({ collection, conditions: "", total: 700, span: collection.record.coveredInterval, exact: true, distinct: { userPrincipalName: 0 } }), /\n\nNo user is recorded for them\.\n\n/);
+      assert.match(liveCountAnswer({ collection, conditions: "", total: 700, span: collection.record.coveredInterval, exact: true, distinct: { clientAppUsed: 3 } }), /\n\nThey have 3 different client app values\.\n\n/);
       store.resetChatAnswerRows({ tenantId: "tenant-1", conversationId: "chat_1", messageId: "msg_1" });
     });
     await withStore(async (_store, collect) => {
@@ -354,14 +359,14 @@ describe("live sign-in collection, review round 2", () => {
 });
 
 describe("live sign-ins in the cache tools", () => {
-  async function withTools(run: (ctx: IntuneChatToolContext, asks: Array<{ start: string; end: string }>, tables: ChatDataTable[]) => Promise<void>, options: { questionDays?: number } = {}): Promise<void> {
+  async function withTools(run: (ctx: IntuneChatToolContext, asks: Array<{ start: string; end: string }>, tables: ChatDataTable[]) => Promise<void>, options: { questionDays?: number; live?: (now: number) => Array<Record<string, unknown>> } = {}): Promise<void> {
     const dir = await mkdtemp(join(tmpdir(), "openadminos-live-tools-"));
     const store = new IntelligenceSqliteStore(join(dir, "openadminos.db"));
     const now = Date.now();
     try {
       store.createConversation({ id: "chat_1", title: "Sign-ins", tenantId: "tenant-1", now: iso(now) });
       store.replaceGraphResources({ tenantId: "tenant-1", resource: "signIns", label: "Sign-ins", scopeSet: ["AuditLog.Read.All"], refreshedAt: iso(now), rows: signIns(70, 7, now) });
-      const live = signIns(300, 30, now);
+      const live = options.live?.(now) ?? signIns(300, 30, now);
       const asks: Array<{ start: string; end: string }> = [];
       const tables: ChatDataTable[] = [];
       let current: Promise<LiveSignInCollection> | undefined;
@@ -417,6 +422,69 @@ describe("live sign-ins in the cache tools", () => {
       assert.match(groupedAnswer, /The breakdown by userPrincipalName is in the table\./);
       assert.doesNotMatch(groupedAnswer, /@contoso/);
       assert.deepEqual(tables[1]!.columns, ["userPrincipalName", "Sign-ins"]);
+    });
+  });
+
+  it("'which users failed to sign in' is answered by code in users, not in failed sign-ins (e2e D1)", async () => {
+    // Two users with 9 failed sign-ins between them in the last 14 days; the other sign-ins succeeded.
+    const live = (now: number) => Array.from({ length: 40 }, (_, index) => ({
+      id: `d1-${index}`,
+      createdDateTime: new Date(now - (index + 1) * 8 * 60 * 60 * 1000).toISOString(),
+      userPrincipalName: index < 9 ? (index % 2 ? "d1-a@contoso.example" : "d1-b@contoso.example") : `d1-ok${index % 6}@contoso.example`,
+      isInteractive: true,
+      status: { errorCode: index < 9 ? 50126 : 0 },
+    }));
+    await withTools(async (ctx, _asks, tables) => {
+      const question = "Which users failed to sign in in the last 14 days?";
+      const call = { tool: "count_cached", params: { resource: "signIns", groupBy: ["userPrincipalName"], where: { "status.errorCode": { neq: 0 }, createdDateTime: { withinLastDays: 14 } } } };
+      let modelCalls = 0;
+      const llm = {
+        available: true, defaultModel: "qwen3.5:4b",
+        async complete() { modelCalls += 1; return { text: modelCalls === 1 ? JSON.stringify(call) : "9 users failed to sign in.", model: "qwen3.5:4b" }; },
+        async *stream() { yield { delta: "", accumulated: "", done: true, model: "qwen3.5:4b" }; },
+      };
+      const result = await runAgenticChat({
+        question, tenant: { id: "tenant-1", displayName: "Contoso", username: "admin@contoso.example", homeAccountId: "home-1", addedAt: iso(NOW) },
+        providerId: "ollama", providerIsLocal: true, model: "qwen3.5:4b", llm, tools: ctx, plannedResources: ["signIns"], agentSuggestions: [],
+        generatedAt: iso(Date.now()), maxTokens: 900,
+      });
+      assert.equal(result.ok, true);
+      assert.equal(modelCalls, 1, "code wrote the answer: no second model call");
+      const answer = result.ok ? result.answer : "";
+      assert.match(answer, /^9 interactive sign-ins match .+\n\nThey come from 2 users\./, answer);
+      assert.doesNotMatch(answer, /9 users|@contoso/);
+      assert.equal(tables.at(-1)?.rows.length, 2, "one breakdown row per user");
+    }, { questionDays: 14, live });
+  });
+
+  it("a read of 'which users failed' not grouped by user tells the model it counts sign-ins, not users, and sends its answer back once (review D1)", async () => {
+    await withTools(async (ctx) => {
+      const call = { tool: "count_cached", params: { resource: "signIns", where: { "status.errorCode": { neq: 0 }, createdDateTime: { withinLastDays: 14 } } } };
+      const prompts: string[] = [];
+      const llm = {
+        available: true, defaultModel: "qwen3.5:4b",
+        async complete(options: { prompt: string }) { prompts.push(options.prompt); return { text: prompts.length === 1 ? JSON.stringify(call) : "9 users failed to sign in.", model: "qwen3.5:4b" }; },
+        async *stream() { yield { delta: "", accumulated: "", done: true, model: "qwen3.5:4b" }; },
+      };
+      await runAgenticChat({
+        question: "Which users failed to sign in in the last 14 days?", tenant: { id: "tenant-1", displayName: "Contoso", username: "admin@contoso.example", homeAccountId: "home-1", addedAt: iso(NOW) },
+        providerId: "ollama", providerIsLocal: true, model: "qwen3.5:4b", llm, tools: ctx, plannedResources: ["signIns"], agentSuggestions: [],
+        generatedAt: iso(Date.now()), maxTokens: 900,
+      });
+      assert.match(prompts[1]!, /"questionCheck":"The question says \\"Which users failed to sign in\\" and this count is not grouped by userPrincipalName\./);
+      assert.ok(prompts.some((prompt) => prompt.includes("The last count does not answer the question.")), "the final answer was sent back once");
+    }, { questionDays: 14 });
+  });
+
+  it("a grouped read the model answers tells it how many users there are, apart from the row count (e2e D1)", async () => {
+    await withTools(async (ctx) => {
+      const params = { resource: "signIns", groupBy: ["userPrincipalName"], where: { "status.errorCode": { neq: 0 }, createdDateTime: { withinLastDays: 30 } } };
+      const execution = await executeIntuneChatTool(ctx, "count_cached", params);
+      const metadata = liveSignInResult(ctx, "count_cached", params, execution.result)!.metadata;
+      assert.equal(metadata.rowCount, 60);
+      // Every fifth of 300 sign-ins failed, by user0, user5, ... user45 of the 50: ten users.
+      assert.deepEqual(metadata.distinctValues, { userPrincipalName: 10 });
+      assert.match(JSON.stringify(largeResultObservation(metadata)), /"distinctValuesNote":"rowCount counts rows, one per event/);
     });
   });
 

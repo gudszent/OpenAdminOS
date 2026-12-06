@@ -1095,8 +1095,11 @@ export async function runAgenticChat(
       observed = largeResultObservation(live.metadata);
       // Rule (a) of the large-result rule: code answers only a call that covers the question. Stop is the exception:
       // the admin ended the collection, so the turn ends with what it covered and no further model call.
-      const where = cacheCallWhere((action.params ?? {}) as Record<string, unknown>);
-      const coverage = where ? callCoverage(input, input.adminQuestion ?? input.question, "signIns", { where }) : undefined;
+      const params = (action.params ?? {}) as Record<string, unknown>;
+      const where = cacheCallWhere(params);
+      // With the call's grouping: "which users failed" is covered by a count grouped by user, and only then does code
+      // word the users; without it the matching rows are sign-ins, never users.
+      const coverage = where ? callCoverage(input, input.adminQuestion ?? input.question, "signIns", { where, ...(action.tool === "count_cached" && params.groupBy !== undefined ? { groupBy: params.groupBy } : {}) }) : undefined;
       const covered = Boolean(coverage?.covered && !coverage.drop?.length && !coverage.sameAs?.length && !coverage.rank);
       writeChatDebugEntry({ kind: "large-result", iteration, reason: live.stopped ? "live collection stopped" : "live collection", covered, rowCount: live.metadata.rowCount });
       if (live.stopped || (covered && invalidQueries.size === 0 && [...required].every(id => attemptedServers.has(id)))) {
@@ -1104,6 +1107,13 @@ export async function runAgenticChat(
         return { ok: true, answer: live.answer(), toolTrace, iterations: iteration, ...(responseModel ? { model: responseModel } : {}), documentationSources: [], followUps: [] };
       }
       // The model answers: it reads the metadata, and no table of these rows is shown.
+      // What the host knows this read got wrong is said first, as for a cached count: a read of "which users failed"
+      // that is not grouped by user counts sign-ins, not users. A final answer on it is sent back once.
+      const missing = coverage && !coverage.covered && coverage.note
+        ? `${coverage.note} If the question asks for that, run the count again with the filter or grouping; this count does not answer it.`
+        : undefined;
+      if (missing) observed = { questionCheck: missing, ...(observed as Record<string, unknown>) };
+      questionCheck = missing;
       input.tools.forgetListing?.("signIns");
     }
     const listed = !live && !input.voice && !execution.trace.error ? cacheListResult(input.tools, action.tool, action.params, execution.result) : undefined;
@@ -1390,11 +1400,11 @@ const TERM_LINKS: ReadonlyArray<TermLink> = [
   { term: /(?<!client )\b(apps?|applications?)\b.*\b(sign[- ]?ins?|log[- ]?ins?|log[- ]?ons?)\b|\b(sign[- ]?ins?|log[- ]?ins?|log[- ]?ons?)\b.*(?<!client )\b(apps?|applications?)\b/i, filter: 'application signed in to: signIns field appDisplayName; resourceDisplayName is the API that app called', resource: "signIns", fields: [], group: "appDisplayName", words: /\b(?:apps?|applications?)\b/gi },
   // One user has many sign-in rows: the 4B read 8 raw rows (14k characters) and miscounted them per user. The note
   // alone changed nothing in the app, so the reply schema also requires a grouped count (see questionShape).
-  { term: /\b(which|what) (users?|accounts?|people)\b.*\b(sign(ed)?[- ]?ins?|log(ged)?[- ]?ins?|locked)\b|\bwho\b.*\b(sign(ed)?[- ]?in|logged[- ]?in|locked)/i, filter: 'users in sign-in logs: count_cached on signIns with groupBy ["userPrincipalName"] names each user once with an exact count', resource: "signIns", fields: [], group: "userPrincipalName", words: /\b(?:users?|accounts?|people)\b/gi, grouped: true },
+  { term: /\b(which|what|how many) (users?|accounts?|people)\b.*\b(sign(ed)?[- ]?ins?|log(ged)?[- ]?ins?|locked)\b|\bwho\b.*\b(sign(ed)?[- ]?in|logged[- ]?in|locked)/i, filter: 'users in sign-in logs: count_cached on signIns with groupBy ["userPrincipalName"] names each user once with an exact count', resource: "signIns", fields: [], group: "userPrincipalName", words: /\b(?:users?|accounts?|people)\b/gi, grouped: true },
   { term: /\b(microsoft 365|m365|office 365|unified) groups?\b/i, filter: 'Microsoft 365 group: groups where {"isMicrosoft365Group":true}', resource: "groups", fields: ["isMicrosoft365Group"], where: { isMicrosoft365Group: true } },
   { term: /\bsecurity groups?\b/i, filter: 'security group: groups where {"securityEnabled":true,"isMicrosoft365Group":false}', resource: "groups", fields: ["securityEnabled", "isMicrosoft365Group"], where: { securityEnabled: true, isMicrosoft365Group: false } },
   { term: /\bsecurity[- ]enabled\b/i, filter: 'security enabled: groups where {"securityEnabled":true}', resource: "groups", fields: ["securityEnabled"], where: { securityEnabled: true } },
-  { term: /\b(failed|unsuccessful|failing)\s+(sign[- ]?ins?|log[- ]?ins?|log[- ]?ons?)\b|\b(sign[- ]?ins?|log[- ]?ins?)\s+(that\s+)?(failed|were unsuccessful)\b|\bsign[- ]?in (errors?|failures?)\b|\bcould(n'?t| not) sign in\b/i, filter: 'failed sign-in: signIns where {"status.errorCode":{"neq":0}}; conditionalAccessStatus is only the policy outcome', resource: "signIns", fields: ["status.errorCode"], where: { "status.errorCode": { neq: 0 } } },
+  { term: /\b(failed|unsuccessful|failing)\s+(sign[- ]?ins?|log[- ]?ins?|log[- ]?ons?)\b|\b(sign[- ]?ins?|log[- ]?ins?)\s+(that\s+)?(failed|were unsuccessful)\b|\bsign[- ]?in (errors?|failures?)\b|\bcould(n'?t| not) sign in\b|\bfailed to (sign|log)[- ]?(in|on)\b/i, filter: 'failed sign-in: signIns where {"status.errorCode":{"neq":0}}; conditionalAccessStatus is only the policy outcome', resource: "signIns", fields: ["status.errorCode"], where: { "status.errorCode": { neq: 0 } } },
   // "How many sign-ins succeeded?" was counted with no filter on the real 4B, four runs out of four.
   { term: /\b(successful|succeeded)\s+(sign[- ]?ins?|log[- ]?ins?|log[- ]?ons?)\b|\b(sign[- ]?ins?|log[- ]?ins?|log[- ]?ons?)\s+(that\s+)?(succeeded|were successful|was successful)\b|\bsuccessfully (signed|logged) (in|on)\b/i, filter: 'successful sign-in: signIns where {"status.errorCode":0}', resource: "signIns", fields: ["status.errorCode"], where: { "status.errorCode": 0 } },
   { term: /\b(wrong|bad|invalid|incorrect) (password|credentials)\b/i, filter: 'wrong password: signIns where {"status.errorCode":50126}', resource: "signIns", fields: ["status.errorCode"], where: { "status.errorCode": 50126 } },
@@ -1590,7 +1600,9 @@ export function questionWindow(question: string, resource: GraphCacheResourceKin
   const days = Number(match?.slice(1).find(Boolean));
   if (!match || !Number.isFinite(days)) return undefined;
   const event = dateEvent(question);
-  const field = event ? DATE_FIELDS[resource]?.[event] : undefined;
+  // In the sign-in log, "signed in (or failed to) in the last 14 days" is the event's own time. Not an idle period:
+  // users not signed in for 90 days are not sign-ins older than 90 days.
+  const field = event ? DATE_FIELDS[resource]?.[event] ?? (resource === "signIns" && event === "signIn" && !idle ? DATE_FIELDS.signIns?.event : undefined) : undefined;
   return { kind: idle ? "idle" : "recent", days, start: match.index, end: match.index + match[0].length, fields: field ? [field] : [], words: event ? EVENT_WORDS[event] : [] };
 }
 

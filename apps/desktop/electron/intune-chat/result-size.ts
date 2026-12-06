@@ -91,6 +91,12 @@ export interface LargeResultMetadata {
   coverage?: string;
   fieldNames: string[];
   queryDescription: string;
+  /**
+   * A grouped read: how many different values each grouped field has among
+   * the counted rows. rowCount counts rows (sign-ins), never these values
+   * (users): "9 failed sign-ins" are not "9 users".
+   */
+  distinctValues?: Record<string, number>;
 }
 
 /** The tool result the model sees for a large result. */
@@ -98,6 +104,7 @@ export function largeResultObservation(metadata: LargeResultMetadata): Record<st
   return {
     ...metadata,
     note: "The host shows these rows to the admin in a table; they are not in this prompt. State rowCount and the coverage, and do not name or describe rows.",
+    ...(metadata.distinctValues ? { distinctValuesNote: "rowCount counts rows, one per event, not the different values of a grouped field. distinctValues gives how many different values each grouped field has: a count of users, apps or addresses is that number, never rowCount." } : {}),
   };
 }
 
