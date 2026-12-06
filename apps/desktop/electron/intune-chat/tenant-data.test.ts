@@ -65,12 +65,15 @@ test("Chat fences answer packs, workspace evidence and history and filters every
     const second = await f.store.streamIntuneChatMessage({ content: "Explain those users.", conversationId: first.conversation.id }, event => {
       if (event.type === "delta") events.push(JSON.stringify(event));
     });
-    assert.equal(second.assistantMessage.content, "Reviewed");
+    // The first answer's pack sent the users' sample rows to the model and kept no list, so "those users" re-read the
+    // current data and says so (SPEC "Follow-ups on pinned ids").
+    const reRead = "The earlier list was not kept, so this re-read the current data.\n\nReviewed";
+    assert.equal(second.assistantMessage.content, reRead);
     assert.match(f.prompts.at(-1)!.prompt, /source="chat:history"/);
     assert.ok(events.length > 0);
     assert.doesNotMatch(events.join(""), /tenant_data|nonce=/);
     const messages = await f.store.getIntuneChatMessages(first.conversation.id);
-    for (const message of messages.filter(message => message.role === "assistant")) assert.equal(message.content, "Reviewed");
+    assert.deepEqual(messages.filter(message => message.role === "assistant").map(message => message.content), ["Reviewed", reRead]);
     assert.doesNotMatch(f.prompts[0]!.prompt, /<\/tenant_data nonce="fake"/);
   } finally { await f.close(); }
 });

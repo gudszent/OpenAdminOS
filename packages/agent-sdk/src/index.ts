@@ -1600,6 +1600,13 @@ export interface IntuneChatMessage {
     /** Whether the provider that took the request was on this device when it was sent; the answer is labelled from this, not from later settings. */
     toOnDevice?: boolean;
   };
+  /**
+   * TODO(ugur): field name. What this answer did with cached rows: whether
+   * any were shown (to the model or in a table), so a later "these" knows
+   * there was a list, and the resources whose rows were kept from the model,
+   * which a later answer pack does not send either. No row values.
+   */
+  cacheRows?: { shown: boolean; withheld?: GraphCacheResourceKind[] };
 }
 
 /**

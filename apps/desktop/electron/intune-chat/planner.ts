@@ -1809,6 +1809,18 @@ export function buildAnswerPack(input: {
    * resource carries no sample rows: the model states these facts.
    */
   computed?: ComputedResult;
+  /**
+   * Resources whose data is large or incomplete for this answer (result-size.ts
+   * rules b and c): their blocks carry counts, coverage and field names, never
+   * a row value.
+   */
+  withheldResources?: readonly GraphCacheResourceKind[];
+  /**
+   * The exact match count of a covered small result whose rows are this
+   * resource's rows, and its conditions: the block states it, so the model
+   * does not count the sample.
+   */
+  matches?: Partial<Record<GraphCacheResourceKind, { total: number; conditions: string }>>;
   timestampLocale?: ChatDateTimeLocale;
   limits?: {
     maxRowsReadPerResource?: number;
@@ -1828,7 +1840,8 @@ export function buildAnswerPack(input: {
     .map((status) => {
       const selectedRows = input.rows[status.resource] ?? [];
       const coveredByComputed = input.computed?.resource === status.resource;
-      const sampleRows = coveredByComputed ? [] : selectedRows
+      const withheld = !coveredByComputed && input.withheldResources?.includes(status.resource) === true;
+      const sampleRows = coveredByComputed || withheld ? [] : selectedRows
         .slice(0, maxSampleRowsPerResource)
         .map(compactGraphObject);
       const aggregate = input.aggregates?.[status.resource];
@@ -1847,6 +1860,7 @@ export function buildAnswerPack(input: {
         // window, never all retained logs.
         ...logWindowCoverage(status),
         selectedRows: selectedRows.length,
+        ...(input.matches?.[status.resource] ? { matchingRows: input.matches[status.resource]!.total, matchConditions: input.matches[status.resource]!.conditions || "none: every cached row" } : {}),
         includedSampleRows: sampleRows.length,
         omittedCachedRows: Math.max(0, status.rows - selectedRows.length),
         refreshedAt: status.refreshedAt,
@@ -1854,6 +1868,10 @@ export function buildAnswerPack(input: {
         lastError: status.lastError,
         sampleRows,
         ...(coveredByComputed ? { sampleRowsNote: "No sample rows: computedResult holds the exact counts and the matching rows for this resource." } : {}),
+        ...(withheld ? {
+          fieldNames: [...new Set(selectedRows.flatMap((row) => (isRecord(row) ? Object.keys(row) : [])))],
+          sampleRowsNote: "No sample rows: these rows are incomplete or too many for this model, so they are not in this prompt. State the counts and the coverage, and do not name or describe rows.",
+        } : {}),
         // SQL aggregates count every cached row; the fallback below
         // counts selectedRows only. breakdownsCoverAllCachedRows says
         // which one this block carries.
@@ -1881,7 +1899,7 @@ export function buildAnswerPack(input: {
         question: input.question,
         generatedAt,
         rows: input.rows,
-        maxSampleRows: maxFindingSampleRows,
+        maxSampleRows: input.withheldResources?.includes("managedDevices") ? 0 : maxFindingSampleRows,
       }),
       compaction: {
         profile: input.limits?.profile ?? "default",
@@ -2212,7 +2230,7 @@ function sanitizeLearningText(value: string): string {
     .trim();
 }
 
-function compactGraphObject(value: unknown): Record<string, unknown> {
+export function compactGraphObject(value: unknown): Record<string, unknown> {
   if (!isRecord(value)) return { value };
   const keys = [
     "id",

@@ -258,7 +258,7 @@ describe("large results never reach a model request (sentinel)", () => {
     answer: RegExp;
   }
 
-  async function withApp(c: Case, run: (app: { store: AppStateStore; prompts: string[]; script: (replies: unknown[]) => void }) => Promise<void>) {
+  async function withApp(c: Case, run: (app: { store: AppStateStore; prompts: string[]; script: (replies: unknown[]) => void }) => Promise<void>, options: { mode?: "auto" | "always-deterministic"; contextWindow?: number } = {}) {
     const dir = await mkdtemp(join(tmpdir(), "openadminos-result-size-app-"));
     const statePath = join(dir, "state.json");
     await writeFile(statePath, JSON.stringify({
@@ -284,7 +284,7 @@ describe("large results never reach a model request (sentinel)", () => {
       llmFactory: () => ({
         available: true, defaultModel: c.provider.model,
         // A small window, so the local 4B's measured share of it is below these rows. Hosted adapters report none.
-        ...(c.provider.local ? { contextWindow: async () => 2_000 } : {}),
+        ...(c.provider.local ? { contextWindow: async () => options.contextWindow ?? 2_000 } : {}),
         async complete(options) {
           prompts.push(`${options.system ?? ""}\n${options.prompt}`);
           return { text: replies[Math.min(reply++, replies.length - 1)]!, model: c.provider.model };
@@ -298,7 +298,7 @@ describe("large results never reach a model request (sentinel)", () => {
       }),
     });
     try {
-      await store.setChatInvestigationMode("always-agentic");
+      await store.setChatInvestigationMode(options.mode ?? "always-agentic");
       const cache = (store as unknown as { requireIntelligenceStore(): IntelligenceSqliteStore }).requireIntelligenceStore();
       cache.replaceGraphResources({
         tenantId: tenant.id, resource: c.resource, label: c.resource, scopeSet: [...GRAPH_CACHE_RESOURCES.find((entry) => entry.resource === c.resource)!.scopes],
@@ -406,4 +406,225 @@ describe("large results never reach a model request (sentinel)", () => {
       });
     });
   }
+  /**
+   * The answer pack (A2c): a 1-6B local model in auto mode skips the tool
+   * loop, and a hosted provider set to always use the pack does too. The same
+   * rule applies: no row of a large or incomplete result reaches a model
+   * request in the answer turn or the follow-up.
+   */
+  const packCases: Array<{ name: string; c: Case; mode: "auto" | "always-deterministic"; answer: RegExp }> = [
+    { name: "local 4B, capped sign-in window (rule b)", c: { ...cases[1]!, provider: cases[0]!.provider }, mode: "auto", answer: /^30 cached .+ match status\.errorCode neq 0\.\n\nNewest 40 entries from the 7 days before the last refresh\./ },
+    { name: "local 4B, complete list over the row budget (rule c)", c: { ...cases[0]!, question: "Which users do we have?" }, mode: "auto", answer: /^35 Users are cached\./ },
+    { name: "mocked hosted provider, capped sign-in window (rule b)", c: cases[1]!, mode: "always-deterministic", answer: /^30 cached .+ match status\.errorCode neq 0\./ },
+  ];
+  for (const { name, c, mode, answer: expected } of packCases) {
+    it(`answer pack: ${name}`, async () => {
+      await withApp(c, async ({ store, prompts, script }) => {
+        const consent = c.provider.local ? {} : { hostedProviderConsent: { tenantId: tenant.id, providerId: c.provider.id, model: c.provider.model, acknowledgedAt: new Date().toISOString() } };
+        script(["Model answer."]);
+        const first = await store.sendIntuneChatMessage({ content: c.question, ...consent });
+        const answer = first.assistantMessage;
+        assert.equal(answer.status, "completed", answer.content);
+        assert.match(answer.content, expected);
+        assert.equal(answer.model, undefined, "code wrote the answer");
+        assert.doesNotMatch(answer.content, SENTINEL);
+        assert.match(JSON.stringify(answer.dataTables), SENTINEL);
+        const firstTurn = prompts.length;
+
+        script(["That answer counted the rows."]);
+        const second = await store.streamIntuneChatMessage({ content: "Summarize that answer", conversationId: first.conversation.id, ...consent }, () => {});
+        assert.equal(second.assistantMessage.status, "completed", second.assistantMessage.content);
+        assert.ok(prompts.length > firstTurn, "the follow-up made a model request");
+        assert.ok(prompts.slice(firstTurn).some((prompt) => prompt.includes("No sample rows: these rows are incomplete or too many")), "the follow-up's pack withheld the rows");
+        // Never silently: the follow-up says the rows were not given to the model (review round 2, S1).
+        assert.match(second.assistantMessage.content, /rows behind the earlier answer were not given to the model\./);
+        for (const prompt of prompts) assert.doesNotMatch(prompt, SENTINEL);
+        const stored = (await store.getIntuneChatMessages(first.conversation.id)).find((message) => message.id === answer.id)!;
+        assert.doesNotMatch(stored.content, SENTINEL);
+        assert.match(JSON.stringify(stored.dataTables), SENTINEL);
+      }, { mode });
+    });
+  }
+
+  it("answer pack: a question the pack's filter does not cover reads a large result as metadata only", async () => {
+    await withApp(cases[0]!, async ({ store, prompts, script }) => {
+      script(["Model answer."]);
+      const message = (await store.sendIntuneChatMessage({ content: "Which users are in the Legal department?" })).assistantMessage;
+      assert.equal(message.content, "Model answer.\n\nThe Users rows were not given to the model, as they are too many for it, so this answer rests on their counts only.");
+      assert.equal(message.dataTables, undefined);
+      assert.ok(prompts.some((prompt) => /"fieldNames":\s*\[[^\]]*"userPrincipalName"/.test(prompt)));
+      for (const prompt of prompts) assert.doesNotMatch(prompt, SENTINEL);
+    }, { mode: "auto" });
+  });
+
+  it("answer pack control: a small complete result reaches the model as today", async () => {
+    // Five users, all carrying sentinels, so every sampled row would show one.
+    await withApp({ ...cases[0]!, rows: users().slice(0, 5), question: "Which users do we have?" }, async ({ store, prompts, script }) => {
+      script(["Model answer."]);
+      const message = (await store.sendIntuneChatMessage({ content: "Which users do we have?" })).assistantMessage;
+      assert.equal(message.content, "Model answer.");
+      assert.equal(message.dataTables, undefined);
+      assert.ok(prompts.some((prompt) => SENTINEL.test(prompt)));
+    }, { mode: "auto", contextWindow: 10_000_000 });
+  });
+  const cacheOf = (store: AppStateStore) => (store as unknown as { requireIntelligenceStore(): IntelligenceSqliteStore }).requireIntelligenceStore();
+  const signInRows = cases[1]!.rows;
+  /** The capped sign-ins on the local 4B. */
+  const localSignIns: Case = { ...cases[1]!, provider: cases[0]!.provider };
+
+  it("answer pack: a covered small result is probed without side effects and keeps the pack path (review item 1)", async () => {
+    const sixty = Array.from({ length: 60 }, (_, i) => ({ id: `u-${i}`, displayName: `Person ${i}`, userPrincipalName: `person${i}@contoso.example`, accountEnabled: true }));
+    await withApp({ ...cases[0]!, rows: sixty }, async ({ store, prompts, script }) => {
+      script(["Model answer."]);
+      const message = (await store.sendIntuneChatMessage({ content: "Which users do we have?" })).assistantMessage;
+      assert.equal(message.content, "Model answer.");
+      assert.equal(message.dataTables, undefined, "no table");
+      assert.doesNotMatch(message.content, /cached rows match|table/i, "no notice");
+      assert.equal(prompts.length, 1);
+      assert.match(prompts[0]!, /Person \d/);
+    }, { mode: "auto", contextWindow: 65_536 });
+  });
+
+  it("answer pack: 12 device rows fit a 4B model's budget at a 65,536 window and stay in the pack (review item 2)", async () => {
+    await withApp(cases[0]!, async ({ store, prompts, script }) => {
+      cacheOf(store).replaceGraphResources({
+        tenantId: tenant.id, resource: "managedDevices", label: "managedDevices", scopeSet: [], refreshedAt: new Date().toISOString(),
+        rows: Array.from({ length: 12 }, (_, i) => ({ id: `md-${i}`, deviceName: `PACK-DEVICE-${i}`, operatingSystem: "Windows", osVersion: "10.0.22631.4602", complianceState: "noncompliant", lastSyncDateTime: new Date().toISOString(), userPrincipalName: `user${i}@contoso.example`, model: "Latitude 7440", manufacturer: "Dell", isEncrypted: true })),
+      });
+      script(["Model answer."]);
+      const message = (await store.sendIntuneChatMessage({ content: "Tell me about the devices" })).assistantMessage;
+      assert.equal(message.content, "Model answer.");
+      assert.ok(prompts.some((prompt) => /PACK-DEVICE-11/.test(prompt) && /PACK-DEVICE-0\b/.test(prompt)), "every device row reached the model");
+    }, { mode: "auto", contextWindow: 65_536 });
+  });
+
+  it("answer pack: an uncovered question on a capped log gets its rows within the budget, with a note that they are incomplete (owner decision)", async () => {
+    for (const contextWindow of [10_000_000, 2_000]) {
+      await withApp(localSignIns, async ({ store, prompts, script }) => {
+        script(["Model answer."]);
+        const message = (await store.sendIntuneChatMessage({ content: "Why did SENTINEL-A2-1's sign-in fail?" })).assistantMessage;
+        const toModel = prompts.join("\n").replace(/Why did SENTINEL-A2-1's sign-in fail\?/g, "");
+        if (contextWindow > 2_000) {
+          assert.match(toModel, SENTINEL, "rows within the budget reach the model");
+          assert.match(message.content, /^Model answer\.\n\nNewest 40 entries from the 7 days before the last refresh\./);
+        } else {
+          assert.doesNotMatch(toModel, SENTINEL, "over the budget, no row reaches the model");
+          assert.match(toModel, /No sample rows: these rows are incomplete or too many/);
+          assert.match(message.content, /^Model answer\.\n\nThe Sign-in logs rows were not given to the model, as they are too many for it/);
+        }
+        assert.equal(message.dataTables, undefined);
+      }, { mode: "auto", contextWindow });
+    }
+  });
+
+  it("answer pack: 'these' after a large code answer is answered by code when covered (owner decision)", async () => {
+    await withApp(localSignIns, async ({ store, prompts, script }) => {
+      script(["Model answer."]);
+      const first = (await store.sendIntuneChatMessage({ content: "Show the sign-ins" })).assistantMessage;
+      assert.match(first.content, /^40 Sign-in logs are cached\./);
+      // A sign-in a refresh added since is not in the earlier list.
+      cacheOf(store).replaceGraphResources({ tenantId: tenant.id, resource: "signIns", label: "signIns", scopeSet: [], refreshedAt: new Date().toISOString(), pageLimitReached: true,
+        rows: [...signInRows, { ...signInRows[0]!, id: "signin-new", createdDateTime: new Date().toISOString() }] });
+      const followUp = (await store.sendIntuneChatMessage({ content: "Which of these failed?", conversationId: first.conversationId })).assistantMessage;
+      assert.equal(prompts.length, 0, "no model call in either turn");
+      assert.match(followUp.content, /30 cached Sign-in logs of the earlier list match status\.errorCode neq 0\./);
+      assert.equal(followUp.dataTables?.[0]?.totalCount, 30);
+      assert.doesNotMatch(followUp.content, SENTINEL);
+    }, { mode: "auto" });
+  });
+
+  it("answer pack: 'these' not covered gets the pinned rows within the budget, else their counts with a line (owner decision)", async () => {
+    for (const contextWindow of [10_000_000, 2_000]) {
+      await withApp(localSignIns, async ({ store, prompts, script }) => {
+        script(["Model answer."]);
+        const first = (await store.sendIntuneChatMessage({ content: "Show the sign-ins" })).assistantMessage;
+        assert.match(first.content, /^40 Sign-in logs are cached\./);
+        const followUp = (await store.sendIntuneChatMessage({ content: "Which of these were for Contoso Portal?", conversationId: first.conversationId })).assistantMessage;
+        assert.equal(prompts.length, 1, "the model answered the follow-up");
+        if (contextWindow > 2_000) {
+          assert.match(prompts[0]!, SENTINEL, "the pinned rows reach the model within its budget");
+          assert.match(followUp.content, /Model answer\.\n\n.*the 7 days before the last refresh/);
+        } else {
+          assert.doesNotMatch(prompts[0]!, SENTINEL);
+          assert.match(followUp.content, /Model answer\.\n\nThe rows of the earlier list were not sent to the model, as they are too many for it/);
+        }
+      }, { mode: "auto", contextWindow });
+    }
+  });
+  it("answer pack: a later question that names the resource is the separate request, judged fresh (review round 2, S1)", async () => {
+    for (const contextWindow of [10_000_000, 2_000]) {
+      await withApp(localSignIns, async ({ store, prompts, script }) => {
+        script(["Model answer."]);
+        const first = (await store.sendIntuneChatMessage({ content: "Show the sign-ins" })).assistantMessage;
+        assert.match(first.content, /^40 Sign-in logs are cached\./);
+        assert.equal(prompts.length, 0);
+        const second = (await store.sendIntuneChatMessage({ content: "Analyse the sign-ins for anything unusual", conversationId: first.conversationId })).assistantMessage;
+        const third = (await store.sendIntuneChatMessage({ content: "Summarize that answer", conversationId: first.conversationId })).assistantMessage;
+        assert.equal(prompts.length, 2);
+        if (contextWindow > 2_000) {
+          // Within the budget: the rows reach the model, with the code-written note that the log window is capped.
+          assert.match(prompts[0]!, SENTINEL);
+          assert.match(second.content, /^Model answer\.\n\nNewest 40 entries from the 7 days before the last refresh\./);
+          // A fresh verdict carries no earlier mark forward.
+          assert.equal(second.cacheRows?.withheld, undefined);
+          assert.match(prompts[1]!, SENTINEL);
+        } else {
+          assert.doesNotMatch(prompts.join("\n"), SENTINEL);
+          assert.match(second.content, /^Model answer\.\n\nThe Sign-in logs rows were not given to the model, as they are too many for it/);
+          assert.match(third.content, /rows behind the earlier answer were not given to the model\./);
+        }
+      }, { mode: "auto", contextWindow });
+    }
+  });
+
+  it("answer pack: a count_cached table over 50 rows whose first rows the model saw is not withheld later (review round 2, N1)", async () => {
+    const sixty = Array.from({ length: 60 }, (_, i) => ({ id: `u-${i}`, displayName: i < 5 ? `SENTINEL-A2-${i}` : `Seller ${i}`, userPrincipalName: `seller${i}@contoso.example`, accountEnabled: true, department: "Sales" }));
+    await withApp({ ...cases[0]!, rows: sixty }, async ({ store, prompts, script }) => {
+      script([{ kind: "tenant", sources: [], tool: "count_cached", params: { resource: "users", where: { department: "Sales" }, list: true } }, { final: true, answer: "Sixty users." }]);
+      const first = (await store.sendIntuneChatMessage({ content: "Which users are in the Sales department?" })).assistantMessage;
+      assert.equal(first.content.split("\n\n")[0], "Sixty users.");
+      assert.equal(first.dataTables?.[0]?.totalCount, 60);
+      assert.deepEqual(first.cacheRows, { shown: true });
+      await store.setChatInvestigationMode("always-deterministic");
+      const turn = prompts.length;
+      script(["Model answer."]);
+      const second = (await store.sendIntuneChatMessage({ content: "Summarize that answer", conversationId: first.conversationId })).assistantMessage;
+      assert.equal(second.content, "Model answer.");
+      assert.match(prompts.slice(turn).join("\n"), /Seller \d/);
+    }, { contextWindow: 10_000_000 });
+  });
+
+  it("answer pack: a covered small result states its exact match count (review round 2, N3)", async () => {
+    await withApp({ ...localSignIns, capped: false }, async ({ store, prompts, script }) => {
+      script(["Model answer."]);
+      const message = (await store.sendIntuneChatMessage({ content: "Which sign-ins failed?" })).assistantMessage;
+      assert.equal(message.content, "Model answer.");
+      assert.match(prompts[0]!, /"matchingRows":\s*30,\s*"matchConditions":\s*"status\.errorCode neq 0"/);
+    }, { mode: "auto", contextWindow: 10_000_000 });
+  });
+  it("answer pack: a term that stands for the rows ('the guests') names the resource, so it is judged fresh (review round 3, S1b)", async () => {
+    const hundred = Array.from({ length: 100 }, (_, i) => ({ id: `u-${i}`, displayName: `Person ${i}`, userPrincipalName: `person${i}@contoso.example`, accountEnabled: true, userType: i % 4 === 0 ? "Guest" : "Member" }));
+    await withApp({ ...cases[0]!, rows: hundred }, async ({ store, prompts, script }) => {
+      script(["Model answer."]);
+      const first = (await store.sendIntuneChatMessage({ content: "Show the users" })).assistantMessage;
+      assert.match(first.content, /^100 Users are cached\./);
+      assert.equal(prompts.length, 0);
+      const second = (await store.sendIntuneChatMessage({ content: "Analyse the guests for anything unusual", conversationId: first.conversationId })).assistantMessage;
+      assert.equal(prompts.length, 1);
+      assert.match(prompts[0]!, /Person \d/, "judged fresh: rows within the budget reach the model");
+      assert.doesNotMatch(second.content, /question of their own/);
+    }, { mode: "auto", contextWindow: 20_000 });
+  });
+
+  it("answer pack: an unrelated question after a large answer gets no withheld line (review round 3)", async () => {
+    await withApp(localSignIns, async ({ store, prompts, script }) => {
+      script(["Model answer."]);
+      const first = (await store.sendIntuneChatMessage({ content: "Show the sign-ins" })).assistantMessage;
+      assert.match(first.content, /^40 Sign-in logs are cached\./);
+      const second = (await store.sendIntuneChatMessage({ content: "What is Conditional Access?", conversationId: first.conversationId })).assistantMessage;
+      assert.equal(second.status, "completed", second.content);
+      assert.doesNotMatch(second.content, /not given to the model/);
+      assert.doesNotMatch(prompts.join("\n"), SENTINEL);
+    }, { mode: "auto" });
+  });
 });

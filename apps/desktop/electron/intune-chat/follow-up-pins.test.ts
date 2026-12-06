@@ -45,6 +45,8 @@ interface Harness {
   calls: Call[];
   /** Scripts the loop: the tool call first, then the final answer once an observation came back. */
   loop(tool: string, params: Record<string, unknown>, answer: string): void;
+  /** Scripts the loop with several tool calls, one per observation, then the final answer. */
+  steps(calls: Array<{ tool: string; params: Record<string, unknown> }>, answer: string): void;
   seed(resource: "managedDevices" | "users", rows: unknown[]): void;
 }
 
@@ -107,6 +109,14 @@ async function withHarness(run: (harness: Harness) => Promise<void>, options: { 
         reply = ({ loop, prompt }) => (!loop ? "unused" : prompt.includes("Observation:")
           ? JSON.stringify({ final: true, answer: final })
           : JSON.stringify({ kind: "tenant", sources: [], tool, params }));
+      },
+      steps(script, final) {
+        calls.length = 0;
+        reply = ({ loop, prompt }) => {
+          if (!loop) return "unused";
+          const next = script[prompt.split("Observation:").length - 1];
+          return next ? JSON.stringify({ kind: "tenant", sources: [], tool: next.tool, params: next.params }) : JSON.stringify({ final: true, answer: final });
+        };
       },
     });
   } finally {
@@ -195,10 +205,14 @@ describe("follow-ups on pinned ids", () => {
     });
   });
 
-  it("says a 'these' follow-up re-read the data when the earlier answer kept no list", async () => {
-    await withHarness(async ({ store, cache, loop }) => {
-      loop("count_cached", { resource: "users" }, "10 users.");
-      const first = await send(store, "How many users are there?");
+  it("says a 'these' follow-up re-read the data when the earlier answer showed rows and kept no list", async () => {
+    await withHarness(async ({ store, cache, loop, steps }) => {
+      // Two different lists in one answer: a later "these" could mean either, so none is kept.
+      steps([
+        { tool: "count_cached", params: { resource: "users", where: { department: "Sales" }, list: true } },
+        { tool: "count_cached", params: { resource: "users", where: { department: "Finance" }, list: true } },
+      ], "Five in Sales, five in Finance.");
+      const first = await send(store, "Which users are in Sales, and which in Finance?");
       assert.equal(readChatResultContext(cache, first.conversation.id, tenant.id), undefined);
       loop("count_cached", { resource: "users", where: { accountEnabled: false }, list: true }, "Two are disabled.");
       const followUp = (await send(store, "Which of these are disabled?", first.conversation.id)).assistantMessage;
@@ -361,9 +375,12 @@ describe("follow-ups on pinned ids", () => {
   });
 
   it("says a long 'these' follow-up re-read the data", async () => {
-    await withHarness(async ({ store, loop }) => {
-      loop("count_cached", { resource: "users" }, "10 users.");
-      const first = await send(store, "How many users are there?");
+    await withHarness(async ({ store, loop, steps }) => {
+      steps([
+        { tool: "count_cached", params: { resource: "users", where: { department: "Sales" }, list: true } },
+        { tool: "count_cached", params: { resource: "users", where: { department: "Finance" }, list: true } },
+      ], "Five in Sales, five in Finance.");
+      const first = await send(store, "Which users are in Sales, and which in Finance?");
       loop("count_cached", { resource: "users", where: { accountEnabled: false }, list: true }, "Two are disabled.");
       const followUp = (await send(store, "Which of these accounts are disabled and have also not been used by anyone in the last ninety days?", first.conversation.id)).assistantMessage;
       assert.ok(followUp.content.startsWith(`${NOT_KEPT}\n\n`), followUp.content);
@@ -383,6 +400,16 @@ describe("follow-ups on pinned ids", () => {
     });
   });
 
+  it("adds no re-read line to 'those' after an answer that showed no rows (tenant-data regression)", async () => {
+    await withHarness(async ({ store, loop }) => {
+      loop("count_cached", { resource: "users" }, "10 users.");
+      const first = await send(store, "How many users are there?");
+      loop("count_cached", { resource: "users", where: { accountEnabled: false } }, "Two are disabled.");
+      const followUp = (await send(store, "Explain those users.", first.conversation.id)).assistantMessage;
+      assert.equal(followUp.content, "Two are disabled.");
+    });
+  });
+
   it("reads a follow-up's reference without a model", () => {
     const previous: ChatResultContext = { version: 2, tenantId: "t", question: "q", resource: "users", filters: [], label: "users", total: 3, ids: ["a", "b", "c"], computedAt: "2026-12-06T00:00:00.000Z" };
     const at = "2026-12-06T00:00:00.000Z";
@@ -399,5 +426,7 @@ describe("follow-ups on pinned ids", () => {
       "any of these without a primary user",
     ]) assert.equal(followUpReference({ question, previous, previousQuestion: "q", generatedAt: at })?.kind, "pin", question);
     assert.deepEqual(followUpReference({ question: "which of them are guests?", previous: { ...previous, ids: undefined, total: 900 }, previousQuestion: "q", generatedAt: at }), { kind: "re-read", reason: "over-cap" });
+    assert.equal(followUpReference({ question: "explain those users.", previousQuestion: "q", generatedAt: at }), undefined, "no rows were shown, so there was no list to keep");
+    assert.deepEqual(followUpReference({ question: "explain those users.", previousQuestion: "q", earlierShowedRows: true, generatedAt: at }), { kind: "re-read", reason: "not-kept" });
   });
 });

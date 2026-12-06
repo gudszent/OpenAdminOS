@@ -74,7 +74,7 @@ interface MessageRow {
 }
 
 /** Answer fields stored together: the question kind, steps, citation targets, follow-ups and prompt provenance. */
-type AnswerMeta = Pick<IntuneChatMessage, "questionKind" | "steps" | "documentationSources" | "followUps" | "tenantFollowUps" | "tenantContext" | "privatePrompt" | "notConnected" | "modelFit" | "switchedFrom" | "dataTables" | "redaction">;
+type AnswerMeta = Pick<IntuneChatMessage, "questionKind" | "steps" | "documentationSources" | "followUps" | "tenantFollowUps" | "tenantContext" | "privatePrompt" | "notConnected" | "modelFit" | "switchedFrom" | "dataTables" | "redaction" | "cacheRows">;
 
 interface ResourceStatusRow {
   resource: GraphCacheResourceKind;
@@ -4912,6 +4912,7 @@ function answerMetaJson(message: IntuneChatMessage): string | null {
     // The offer id is in memory only and single use; a stored answer keeps the reason, not the offer.
     ...(message.modelFit ? { modelFit: withoutLiveOffer(message.modelFit) } : {}),
     ...(message.switchedFrom ? { switchedFrom: message.switchedFrom } : {}),
+    ...(message.cacheRows ? { cacheRows: message.cacheRows } : {}),
   };
   return Object.keys(meta).length > 0 ? JSON.stringify(meta) : null;
 }

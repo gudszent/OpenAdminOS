@@ -163,6 +163,12 @@ const COMPARATORS_AFTER: ReadonlyArray<[RegExp, string]> = [
   [/^\s*(?:or fewer|or less|or below)\b/i, "lte"],
 ];
 
+/** Whether a question names a resource's rows by one of its nouns ("sign-ins", "users"); false for a resource with none. */
+export function questionNamesResource(question: string, resource: string): boolean {
+  const noun = RESOURCE_NOUNS[resource]?.noun;
+  return noun ? new RegExp(noun.source, noun.flags.replace("g", "")).test(question) : false;
+}
+
 export function questionCoverage(input: CoverageInput): Coverage {
   const { question, resource } = input;
   const decline = (reason: string, note?: string): Coverage => ({ covered: false, reason, ...(note ? { note } : {}) });

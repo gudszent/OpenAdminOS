@@ -1038,9 +1038,10 @@ export type FollowUpReference =
  * How a follow-up no sentence shape answered refers to the earlier answer:
  * "which of these have encryption off?" is answered on the pinned rows; a
  * narrowing of a list over CONTEXT_ID_LIMIT, or "these" after an answer that
- * kept no list, re-reads the current data. Undefined for any other question.
+ * showed rows and kept none, re-reads the current data. Undefined for any
+ * other question, and for "these" after an answer that showed no rows.
  */
-export function followUpReference(input: { question: string; previous?: ChatResultContext; previousQuestion?: string; generatedAt: string }): FollowUpReference | undefined {
+export function followUpReference(input: { question: string; previous?: ChatResultContext; previousQuestion?: string; earlierShowedRows?: boolean; generatedAt: string }): FollowUpReference | undefined {
   const text = shapeText(input.question);
   const previous = input.previous;
   const reReadReason = (context: ChatResultContext | undefined) => (context && context.total > CONTEXT_ID_LIMIT ? "over-cap" as const : "not-kept" as const);
@@ -1048,7 +1049,11 @@ export function followUpReference(input: { question: string; previous?: ChatResu
   if (previous && isDeviceContext(previous) && followUpQuery(text, previous, input.generatedAt) === "over-cap") return { kind: "re-read", reason: reReadReason(previous) };
   const match = REFERS_BACK.exec(text);
   if (!match || !input.previousQuestion) return undefined;
-  if (!previous?.ids) return { kind: "re-read", reason: reReadReason(previous) };
+  if (!previous?.ids) {
+    // "Explain those users" after an answer that showed no rows refers to its prose: there was no list to keep.
+    if (!previous && !input.earlierShowedRows) return undefined;
+    return { kind: "re-read", reason: reReadReason(previous) };
+  }
   const first = match.groups?.first;
   const count = first ? (NUMBER_WORDS[first] ?? Number(first)) : undefined;
   return { kind: "pin", context: previous, ids: count !== undefined && count > 0 ? previous.ids.slice(0, count) : previous.ids };

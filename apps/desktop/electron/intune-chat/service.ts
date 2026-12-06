@@ -12,7 +12,8 @@ import { voiceConversationContext, voiceInventoryAnswer, voiceAppPlatformCountAn
 import { randomUUID } from "node:crypto";
 import { NOVA_PROFILE_BLOCK_END, novaProfilePromptBlock, novaReasoningProfileByteLimit, type NovaProfilePromptInput } from "../nova-profile.js";
 import { fenceTenantData, isReasoningWithoutAnswerError, reasoningWithoutAnswerInChain, resolveContextWindow, withTenantDataOutputFilter } from "@openadminos/runtime";
-import { resultRowTokenLimit } from "./result-size.js";
+import { estimateRowTokens, largeResultAnswer, resultRowTokenLimit, resultSize } from "./result-size.js";
+import { questionCoverage, questionNamesResource } from "./question-coverage.js";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -140,7 +141,7 @@ import {
   updateJobTenantProgress,
 } from "../state-helpers.js";
 import { IntelligenceSqliteStore, type HostedProviderConsentAuditRecord } from "./sqlite-store.js";
-import { failedRoadmapCheck, LOCAL_FALLBACK_NOTICES, ROADMAP_NOT_CONSULTED, runAgenticChat, type AgenticFailureReason, type RunAgenticChatInput } from "./agentic-loop.js";
+import { failedRoadmapCheck, knownTerms, LOCAL_FALLBACK_NOTICES, questionWindow, ROADMAP_NOT_CONSULTED, runAgenticChat, type AgenticFailureReason, type RunAgenticChatInput } from "./agentic-loop.js";
 import {
   chatResultContextFor,
   chatResultRevision,
@@ -164,6 +165,8 @@ import {
   GRAPH_CACHE_RESOURCES,
   asksAboutMicrosoftRoadmap,
   buildAnswerPack,
+  compactGraphObject,
+  logWindowCoverage,
   chatTitleForPrompt,
   classifyChatQuestion,
   isExplicitDocsRequest,
@@ -178,7 +181,7 @@ import {
   selfTrainingCandidateFromPrompt,
   type PlannedChatContext,
 } from "./planner.js";
-import { executeIntuneChatTool, isTenantTool, mcpPrivateTermsForTenant, withPinnedRows, type IntuneChatToolContext, type McpChatContext, type SplashtopChatContext, type SophosChatContext } from "./tools.js";
+import { cacheListResult, executeIntuneChatTool, isTenantTool, mcpPrivateTermsForTenant, withPinnedRows, type IntuneChatToolContext, type McpChatContext, type SplashtopChatContext, type SophosChatContext } from "./tools.js";
 import {
   CitationRegistry,
   MICROSOFT_GRAPH,
@@ -2301,7 +2304,7 @@ export class IntuneChatService {
     if (structured) planned.resources = [structured.resource];
     // A follow-up no shape answered that points at the earlier rows ("which of these have encryption off?") is answered
     // by the loop on those rows; without kept rows the current data is re-read, and the answer says so.
-    const reference = followUp && !structured && !planned.hasWriteIntent ? followUpReference({ question: content, generatedAt: now, ...(followUp.result ? { previous: followUp.result } : {}), ...(followUp.previousQuestion ? { previousQuestion: followUp.previousQuestion } : {}) }) : undefined;
+    const reference = followUp && !structured && !planned.hasWriteIntent ? followUpReference({ question: content, generatedAt: now, ...(followUp.result ? { previous: followUp.result } : {}), ...(followUp.previousQuestion ? { previousQuestion: followUp.previousQuestion } : {}), earlierShowedRows: earlierAnswerShowedRows(history) }) : undefined;
     const pin = reference?.kind === "pin" ? reference : undefined;
     if (pin && !planned.resources.includes(pin.context.resource)) planned.resources = [...planned.resources, pin.context.resource];
     // Whether the answer read the pinned rows: through a tool (withPinnedRows) or in the answer pack.
@@ -2447,6 +2450,18 @@ export class IntuneChatService {
     const tableNotices = new Set<string>();
     // The cache reads whose rows the loop showed; the next "these" narrows them.
     const listings: ChatListing[] = [];
+    // Resources whose list rows were kept from the model with no table, and what the answer pack did with rows.
+    const forgotten = new Set<GraphCacheResourceKind>();
+    const forgetRows = (resource: GraphCacheResourceKind) => { forgotten.add(resource); forgetListings(listings, resource); };
+    const packRowUse: { sent: GraphCacheResourceKind[]; withheld: GraphCacheResourceKind[] } = { sent: [], withheld: [] };
+    // Tables whose rows the model did not see: those attached outside a tool's own run (the size rule's table, a large
+    // computed list). A count_cached table attached while the tool ran came with its first rows to the model.
+    const unseenTables = new Set<GraphCacheResourceKind>();
+    let toolRunning = false;
+    const loopAttachTable = (table: NonNullable<IntuneChatMessage["dataTables"]>[number]) => {
+      if (!toolRunning) unseenTables.add(table.resource);
+      return attachTable(table);
+    };
     let usedCacheList = false;
     const dataTables: NonNullable<IntuneChatMessage["dataTables"]> = [];
     const attachTable = (table: (typeof dataTables)[number]) => addCacheTable(dataTables, table);
@@ -2503,8 +2518,37 @@ export class IntuneChatService {
         : withMemory;
       provenance.add("memory", Boolean(conversationMemory));
       provenance.add("workspace", Boolean(workspaceContext));
+      const packSize = () => {
+        const probe = this.buildChatToolContext(tenant);
+        return packResultSize({
+          probe,
+          record: { ...probe, attachTable, noteCacheList: () => { usedCacheList = true; }, noteTableOmission: (note) => tableNotices.add(note), noteListing: (listing) => { listings.push(listing); }, forgetListing: forgetRows },
+          question: content, resources: roadmapQuestion ? [] : planned.resources, rows, cacheStatus,
+          ...(computed ? { computedResource: computed.resource } : {}),
+          ...(pin ? { pin } : {}),
+          earlierWithheld: earlierWithheldRows(history),
+          turnWithheld: new Set([...forgotten, ...unseenTables]),
+          refersBack: followUpPlanningText(content, followUp?.previousQuestion) !== content,
+          maxSampleRows: chatBudget.answerPackLimits.maxSampleRowsPerResource ?? 20,
+          codeAnswer: !noTenant && answerPlan.sources.kind !== "docs" && !input.workspaceContext,
+          rowTokenLimit: packRowTokenLimit(provider?.isLocal === true, llm, selectedModel),
+        });
+      };
       const buildDeterministicAnswer = async (notice?: string): Promise<{ content: string; model?: string }> => {
         await prepareDeterministic();
+        const sized = await packSize();
+        if (sized.code) {
+          // Code wrote the answer from the covered result, as the loop does: no model call, and the table carries the rows.
+          (toolTrace ??= []).push(sized.code.trace);
+          steps.finish(steps.start({ kind: "tool", title: "Counting cached data", origin: "device", originLabel: ON_DEVICE }), toolStepFinish(sized.code.trace));
+          if (pin?.context.resource === sized.code.resource) pinUse.tools = true;
+          packRowUse.withheld.push(sized.code.resource);
+          engineNotice = notice;
+          responseModel = undefined;
+          return { content: sized.code.answer };
+        }
+        packRowUse.sent.push(...sized.sent);
+        packRowUse.withheld.push(...sized.withheld);
         usedDeterministic = true;
         provenance.add("answer-pack");
         const answerPack = buildAnswerPack({
@@ -2512,12 +2556,14 @@ export class IntuneChatService {
           question: modelQuestion,
           tenant,
           cacheStatus,
-          rows,
+          rows: { ...rows, ...sized.rows },
           aggregates: packAggregates,
           hasWriteIntent: false,
           agentSuggestions,
           generatedAt: answerGeneratedAt,
           ...(computed ? { computed } : {}),
+          ...(sized.withheld.length ? { withheldResources: sized.withheld } : {}),
+          ...(Object.keys(sized.matches).length ? { matches: sized.matches } : {}),
           limits: chatBudget.answerPackLimits,
         });
         // A tenant question is answered from tenant data; the local docs index is not searched for it.
@@ -2545,7 +2591,7 @@ export class IntuneChatService {
         // The answer was written from the computed result, so a follow-up may narrow it.
         if (computed && content.trim()) computedShown = true;
         return {
-          content,
+          content: content.trim() && sized.notes.length ? [content, ...sized.notes].join("\n\n") : content,
           model,
         };
       };
@@ -2589,15 +2635,16 @@ export class IntuneChatService {
               providerIsLocal: provider?.isLocal === true,
               ...(selectedModel ? { model: selectedModel } : {}),
               llm,
-              tools: pinnedTools({ ...this.buildChatToolContext(tenant), ...mcp, tenantObservations, attachTable, noteCacheList: () => { usedCacheList = true; }, noteTableOmission: (note) => tableNotices.add(note), noteListing: (listing) => { listings.push(listing); }, forgetListing: (resource) => { forgetListings(listings, resource); } }, pin, () => { pinUse.tools = true; }),
+              tools: pinnedTools({ ...this.buildChatToolContext(tenant), ...mcp, tenantObservations, attachTable: loopAttachTable, noteCacheList: () => { usedCacheList = true; }, noteTableOmission: (note) => tableNotices.add(note), noteListing: (listing) => { listings.push(listing); }, forgetListing: forgetRows }, pin, () => { pinUse.tools = true; }),
               plannedResources: planned.resources,
               smallTalk: isSmallTalk(content),
               agentSuggestions,
               generatedAt: answerGeneratedAt,
               maxTokens: chatBudget.maxTokens,
-              onToolStart: (event) => toolSteps.start(event.tool, event.params),
+              onToolStart: (event) => { toolRunning = true; toolSteps.start(event.tool, event.params); },
               onToolSending: (event) => toolSteps.sending(event.tool, event.params),
               onToolFinish: (event) => {
+                toolRunning = false;
                 toolSteps.finish(event.traceEntry);
                 if (roadmapQuestion) (toolTrace ??= []).push(event.traceEntry);
               },
@@ -2680,6 +2727,7 @@ export class IntuneChatService {
       : { followUps: [], tenantFollowUps: [] };
     // Planned resources reach the answer as tenant rows or tool evidence; docs questions have none.
     const tenantContext = answered && planned.resources.length > 0;
+    if (computed?.dataTable) unseenTables.add(computed.dataTable.resource);
     if (computed?.dataTable && !attachTable(computed.dataTable)) {
       tableNotices.add(cacheListLimitNotice(computed.dataTable.totalCount));
     }
@@ -2719,6 +2767,7 @@ export class IntuneChatService {
       }),
       ...(toolTrace && toolTrace.length > 0 ? { toolTrace } : {}),
       ...(dataTables.length ? { dataTables } : {}),
+      ...(assistantStatus === "completed" ? { cacheRows: cacheRowUse({ pack: packRowUse, dataTables, unseenTables, toolTrace, forgotten }) } : {}),
       agentSuggestions,
       ...(assistantError ? { error: assistantError } : {}),
     };
@@ -2930,7 +2979,7 @@ export class IntuneChatService {
     if (structured) planned.resources = [structured.resource];
     // A follow-up no shape answered that points at the earlier rows ("which of these have encryption off?") is answered
     // by the loop on those rows; without kept rows the current data is re-read, and the answer says so.
-    const reference = followUp && !structured && !planned.hasWriteIntent ? followUpReference({ question: content, generatedAt: now, ...(followUp.result ? { previous: followUp.result } : {}), ...(followUp.previousQuestion ? { previousQuestion: followUp.previousQuestion } : {}) }) : undefined;
+    const reference = followUp && !structured && !planned.hasWriteIntent ? followUpReference({ question: content, generatedAt: now, ...(followUp.result ? { previous: followUp.result } : {}), ...(followUp.previousQuestion ? { previousQuestion: followUp.previousQuestion } : {}), earlierShowedRows: earlierAnswerShowedRows(history) }) : undefined;
     const pin = reference?.kind === "pin" ? reference : undefined;
     if (pin && !planned.resources.includes(pin.context.resource)) planned.resources = [...planned.resources, pin.context.resource];
     // Whether the answer read the pinned rows: through a tool (withPinnedRows) or in the answer pack.
@@ -3274,6 +3323,18 @@ export class IntuneChatService {
     const tableNotices = new Set<string>();
     // The cache reads whose rows the loop showed; the next "these" narrows them.
     const listings: ChatListing[] = [];
+    // Resources whose list rows were kept from the model with no table, and what the answer pack did with rows.
+    const forgotten = new Set<GraphCacheResourceKind>();
+    const forgetRows = (resource: GraphCacheResourceKind) => { forgotten.add(resource); forgetListings(listings, resource); };
+    const packRowUse: { sent: GraphCacheResourceKind[]; withheld: GraphCacheResourceKind[] } = { sent: [], withheld: [] };
+    // Tables whose rows the model did not see: those attached outside a tool's own run (the size rule's table, a large
+    // computed list). A count_cached table attached while the tool ran came with its first rows to the model.
+    const unseenTables = new Set<GraphCacheResourceKind>();
+    let toolRunning = false;
+    const loopAttachTable = (table: NonNullable<IntuneChatMessage["dataTables"]>[number]) => {
+      if (!toolRunning) unseenTables.add(table.resource);
+      return attachTable(table);
+    };
     let usedCacheList = false;
     const dataTables: NonNullable<IntuneChatMessage["dataTables"]> = [];
     const attachTable = (table: (typeof dataTables)[number]) => addCacheTable(dataTables, table);
@@ -3399,6 +3460,38 @@ export class IntuneChatService {
       provenance.add("workspace", Boolean(workspaceContext));
       const streamDeterministicAnswer = async (notice?: string) => {
         await prepareDeterministic();
+        // A spoken answer keeps its own compaction, as in the loop (no large-result rule for voice).
+        const probe = this.buildChatToolContext(tenant, options.signal);
+        const sized: PackSize = options.voice ? { withheld: [], sent: [], rows: {}, matches: {}, notes: [] } : await packResultSize({
+          probe,
+          record: { ...probe, attachTable, noteCacheList: () => { usedCacheList = true; }, noteTableOmission: (note) => tableNotices.add(note), noteListing: (listing) => { listings.push(listing); }, forgetListing: forgetRows },
+          question: content, resources: roadmapQuestion ? [] : planned.resources, rows, cacheStatus,
+          ...(computed ? { computedResource: computed.resource } : {}),
+          ...(pin ? { pin } : {}),
+          earlierWithheld: earlierWithheldRows(history),
+          turnWithheld: new Set([...forgotten, ...unseenTables]),
+          refersBack: followUpPlanningText(content, followUp?.previousQuestion) !== content,
+          maxSampleRows: chatBudget.answerPackLimits.maxSampleRowsPerResource ?? 20,
+          codeAnswer: !noTenant && answerPlan?.sources.kind !== "docs" && !input.workspaceContext,
+          rowTokenLimit: packRowTokenLimit(provider?.isLocal === true, llm, selectedModel),
+          ...(options.signal ? { signal: options.signal } : {}),
+        });
+        // A stop during the probe ends the answer before any model call.
+        if (isCancelled()) return;
+        if (sized.code) {
+          // Code wrote the answer from the covered result, as the loop does: no model call, and the table carries the rows.
+          (toolTrace ??= []).push(sized.code.trace);
+          steps.finish(steps.start({ kind: "tool", title: "Counting cached data", origin: "device", originLabel: ON_DEVICE }), toolStepFinish(sized.code.trace));
+          if (pin?.context.resource === sized.code.resource) pinUse.tools = true;
+          packRowUse.withheld.push(sized.code.resource);
+          assistantContent = sized.code.answer;
+          responseModel = undefined;
+          engineNotice = notice;
+          emitDelta(assistantContent);
+          return;
+        }
+        packRowUse.sent.push(...sized.sent);
+        packRowUse.withheld.push(...sized.withheld);
         usedDeterministic = true;
         provenance.add("answer-pack");
         let answerPack = buildAnswerPack({
@@ -3406,12 +3499,14 @@ export class IntuneChatService {
           question: modelQuestion,
           tenant,
           cacheStatus,
-          rows,
+          rows: { ...rows, ...sized.rows },
           aggregates: packAggregates,
           hasWriteIntent: false,
           agentSuggestions,
           generatedAt: answerGeneratedAt,
           ...(computed ? { computed } : {}),
+          ...(sized.withheld.length ? { withheldResources: sized.withheld } : {}),
+          ...(Object.keys(sized.matches).length ? { matches: sized.matches } : {}),
           limits: chatBudget.answerPackLimits,
         });
         const system = deterministicChatSystemPrompt(provider?.isLocal === true, Boolean(options.voice), voiceProfile);
@@ -3454,6 +3549,7 @@ export class IntuneChatService {
           attemptPrompt = repaired;
         }
         assistantContent = relabelUnverifiedLearn(assistantContent.trim(), false);
+        if (assistantContent && !isCancelled() && sized.notes.length) assistantContent = [assistantContent, ...sized.notes].join("\n\n");
         // The notice ("Answered from cached data instead") is said only once that answer exists.
         if (!isCancelled()) engineNotice = notice;
         // The answer was written from the computed result, so a follow-up may narrow it; a blank one shows nothing.
@@ -3513,7 +3609,7 @@ export class IntuneChatService {
               providerIsLocal: provider?.isLocal === true,
               ...(selectedModel ? { model: selectedModel } : {}),
               llm,
-              tools: pinnedTools({ ...this.buildChatToolContext(tenant, options.signal), webSearch: options.webSearch, ...mcp, tenantObservations, attachTable, noteCacheList: () => { usedCacheList = true; }, noteTableOmission: (note) => tableNotices.add(note), noteListing: (listing) => { listings.push(listing); }, forgetListing: (resource) => { forgetListings(listings, resource); } }, pin, () => { pinUse.tools = true; }),
+              tools: pinnedTools({ ...this.buildChatToolContext(tenant, options.signal), webSearch: options.webSearch, ...mcp, tenantObservations, attachTable: loopAttachTable, noteCacheList: () => { usedCacheList = true; }, noteTableOmission: (note) => tableNotices.add(note), noteListing: (listing) => { listings.push(listing); }, forgetListing: forgetRows }, pin, () => { pinUse.tools = true; }),
               ...(options.voice ? { voice: true, promptByteLimit: voiceByteLimit, observationCharBudget: 6000, ...(voiceProfile ? { voiceProfile } : {}) } : {}),
               plannedResources: planned.resources,
               smallTalk: isSmallTalk(content),
@@ -3525,6 +3621,7 @@ export class IntuneChatService {
               ...(options.voice ? {} : { onAnswerText: (text: string, learn: boolean) => emitLive(relabelUnverifiedLearn(text, learn)) }),
               onToolSending: (event) => toolSteps.sending(event.tool, event.params),
               onToolStart: (event) => {
+                toolRunning = true;
                 toolSteps.start(event.tool, event.params);
                 const stepId = `tool-${progressToolSteps.length + 1}-${event.tool}`;
                 progressToolSteps = [
@@ -3552,6 +3649,7 @@ export class IntuneChatService {
                 });
               },
               onToolFinish: (event) => {
+                toolRunning = false;
                 toolSteps.finish(event.traceEntry);
                 if (roadmapQuestion) (toolTrace ??= []).push(event.traceEntry);
                 progressToolSteps = progressToolSteps.map((step, index) =>
@@ -3761,6 +3859,7 @@ export class IntuneChatService {
       : { followUps: [], tenantFollowUps: [] };
     // Planned resources reach the answer as tenant rows or tool evidence; docs questions have none.
     const tenantContext = answered && planned.resources.length > 0;
+    if (computed?.dataTable) unseenTables.add(computed.dataTable.resource);
     if (computed?.dataTable && !attachTable(computed.dataTable)) {
       tableNotices.add(cacheListLimitNotice(computed.dataTable.totalCount));
     }
@@ -3819,6 +3918,7 @@ export class IntuneChatService {
       }),
       ...(toolTrace && toolTrace.length > 0 ? { toolTrace } : {}),
       ...(dataTables.length ? { dataTables } : {}),
+      ...(assistantStatus === "completed" ? { cacheRows: cacheRowUse({ pack: packRowUse, dataTables, unseenTables, toolTrace, forgotten }) } : {}),
       agentSuggestions,
       ...(assistantError ? { error: assistantError } : {}),
     };
@@ -4730,6 +4830,60 @@ function noTenantUpgrade(
   return { onUpgrade: () => { kind.upgrade(); }, ensureTenantData: loadTenantData };
 }
 
+/** The rows a list read showed, from its trace: a query_cache page, a count_cached list or a live graph_get read. */
+function listedTraceRows(entry: IntuneChatToolTraceEntry): number {
+  if (entry.error) return 0;
+  if (entry.tool === "graph_get") return entry.graphSource?.rows ?? 0;
+  const rows = (pattern: RegExp) => Number(pattern.exec(entry.resultSummary)?.[1]?.replace(/,/g, "") ?? 0);
+  if (entry.tool === "query_cache") return rows(/^([\d,]+) of [\d,]+ cached rows returned/);
+  if (entry.tool === "count_cached" && (entry.params as { list?: unknown } | undefined)?.list === true) return rows(/· ([\d,]+) listed/);
+  return 0;
+}
+
+/**
+ * What an answer did with cached rows, stored with it: whether rows were
+ * shown (to the model, in the answer pack or a tool result, or in a table)
+ * and which resources' rows were kept from the model. A list whose rows were
+ * withheld with no table, or that matched nothing, showed no rows.
+ */
+function cacheRowUse(input: {
+  pack: { sent: readonly GraphCacheResourceKind[]; withheld: readonly GraphCacheResourceKind[] };
+  dataTables: readonly NonNullable<IntuneChatMessage["dataTables"]>[number][];
+  /** The tables whose rows the model did not see. */
+  unseenTables: ReadonlySet<GraphCacheResourceKind>;
+  toolTrace: IntuneChatMessage["toolTrace"];
+  forgotten: ReadonlySet<GraphCacheResourceKind>;
+}): NonNullable<IntuneChatMessage["cacheRows"]> {
+  const resourceOf = (entry: IntuneChatToolTraceEntry) => (entry.params as { resource?: unknown } | undefined)?.resource;
+  const shown = input.pack.sent.length > 0 || input.dataTables.length > 0
+    || (input.toolTrace ?? []).some((entry) => listedTraceRows(entry) > 0 && !input.forgotten.has(resourceOf(entry) as GraphCacheResourceKind));
+  const withheld = [...new Set([...input.pack.withheld, ...input.forgotten, ...input.unseenTables])];
+  return { shown, ...(withheld.length ? { withheld } : {}) };
+}
+
+/** The last completed answer, which a follow-up refers to. */
+function lastAnswer(history: readonly IntuneChatMessage[]): IntuneChatMessage | undefined {
+  return [...history].reverse().find((message) => message.role === "assistant" && message.status === "completed");
+}
+
+/** Whether the last completed answer showed cache rows. An answer stored before cacheRows is read from its trace. */
+function earlierAnswerShowedRows(history: readonly IntuneChatMessage[]): boolean {
+  const answer = lastAnswer(history);
+  if (!answer) return false;
+  if (answer.cacheRows) return answer.cacheRows.shown;
+  return Boolean(answer.dataTables?.length) || (answer.toolTrace ?? []).some((entry) => listedTraceRows(entry) > 0);
+}
+
+/**
+ * The resources whose rows the last completed answer kept from the model. An
+ * answer stored before cacheRows counts every table it showed.
+ */
+function earlierWithheldRows(history: readonly IntuneChatMessage[]): ReadonlySet<GraphCacheResourceKind> {
+  const answer = lastAnswer(history);
+  if (answer?.cacheRows) return new Set(answer.cacheRows.withheld ?? []);
+  return new Set((answer?.dataTables ?? []).map((table) => table.resource));
+}
+
 /** The tool context of a follow-up answered on an earlier list: every cache read of its resource sees only those rows. */
 function pinnedTools(ctx: IntuneChatToolContext, pin: Extract<FollowUpReference, { kind: "pin" }> | undefined, onApplied: () => void): IntuneChatToolContext {
   return pin ? withPinnedRows(ctx, { resource: pin.context.resource, ids: pin.ids }, onApplied) : ctx;
@@ -4799,6 +4953,193 @@ function pinnedPack<T extends {
     cacheStatus: earlierList(pack.cacheStatus),
     packCacheStatus: earlierList(pack.packCacheStatus),
   };
+}
+
+/** What the answer pack does with each asked resource's rows (see packResultSize). */
+interface PackSize {
+  /** Resources whose block reaches the model with counts, coverage and field names only. */
+  withheld: GraphCacheResourceKind[];
+  /** Resources whose rows reach the model. */
+  sent: GraphCacheResourceKind[];
+  /** A covered small result's own rows, which replace the pack's text-matched selection. */
+  rows: Partial<Record<GraphCacheResourceKind, unknown[]>>;
+  /** A covered small result's exact match count and conditions, which the block states. */
+  matches: Partial<Record<GraphCacheResourceKind, { total: number; conditions: string }>>;
+  /** Code-written lines the model's answer ends with: that its rows were incomplete, or not sent. */
+  notes: string[];
+  /** The answer code wrote from a covered large result: no model call. */
+  code?: { answer: string; trace: IntuneChatToolTraceEntry; resource: GraphCacheResourceKind };
+}
+
+/** Words that point back to the earlier answer's rows ("of these", "them"), as followUpReference reads them. */
+const POINTS_BACK = /\b(?:of )?(?:these|those|them)\b/gi;
+/** A noun the coverage check reads for a pinned resource, when the follow-up names none ("which of these failed"). */
+const PINNED_NOUNS: Partial<Record<GraphCacheResourceKind, string>> = {
+  users: "users", groups: "groups", managedDevices: "devices", signIns: "sign-ins", directoryAudits: "audit log entries",
+  securityAlerts: "alerts", securityIncidents: "incidents", servicePrincipals: "service principals",
+};
+
+/** The where map the question's known terms and day window give for a resource, and whether it covers the question. */
+function packCoverage(ctx: IntuneChatToolContext, question: string, resource: GraphCacheResourceKind): { covered: boolean; where: Record<string, unknown> } {
+  const schema = ctx.store.graphCacheSchema(ctx.tenantId, resource);
+  const terms = knownTerms(question);
+  const window = questionWindow(question, resource);
+  const where: Record<string, unknown> = {};
+  for (const term of terms) if (term.resource === resource && term.where && !term.undecided) Object.assign(where, term.where);
+  if (window?.fields.length === 1) where[window.fields[0]!] = { [window.kind === "recent" ? "withinLastDays" : "olderThanDays"]: window.days };
+  if (!schema) return { covered: false, where };
+  const coverage = questionCoverage({ question, resource, where, groupBy: [], schema, terms, ...(window ? { window } : {}) });
+  return { covered: coverage.covered && !coverage.drop?.length && !coverage.sameAs?.length && !coverage.rank, where };
+}
+
+/** The sentence code adds when rows of an incomplete resource reached the model. */
+function incompleteNote(status: GraphCacheResourceStatus): string {
+  const log = logWindowCoverage(status).coverage;
+  return (log ?? "The last refresh stopped before every row was read, so the cache holds part of this resource and counts are not tenant-wide totals.")
+    .replace(/\brefreshedAt\b/g, "the last refresh");
+}
+
+/**
+ * The answer pack follows the large-result rule of the tool loop (SPEC
+ * "Large results", rules in result-size.ts). The pack has no call of the
+ * model's, so the call is the filter the question's known terms and day
+ * window give, probed with a plain tool context: nothing is attached or
+ * pinned unless the result is judged large.
+ *
+ * (a) A covered result that is incomplete (b) or over the model's row
+ *     budget (c) is written by code with its table, with no model call. A covered small result replaces the pack's
+ *     selection with its own rows, and the budget check below still runs.
+ * Not covered (owner decision, 2026-12-06): the pack's rows reach the model
+ * within the row budget, measured on the rows as the pack sends them; over
+ * it, the block carries counts, coverage and field names only. Rows of an
+ * incomplete resource that reach the model get a code-written line saying
+ * the data is incomplete.
+ * After an answer that kept a resource's rows from the model, a later turn
+ * ("Summarize that answer") does not send them either. A follow-up on that
+ * answer's pinned rows ("which of these ...") is answered by code when
+ * covered, and otherwise gets the pinned rows within the budget, or their
+ * counts with a line saying so.
+ */
+async function packResultSize(input: {
+  /** A plain context: the probe attaches, notes and pins nothing. */
+  probe: IntuneChatToolContext;
+  /** The answer's context: a large result's table and listing go through it. */
+  record: IntuneChatToolContext;
+  question: string;
+  resources: readonly GraphCacheResourceKind[];
+  rows: Record<GraphCacheResourceKind, unknown[]>;
+  cacheStatus: readonly GraphCacheResourceStatus[];
+  /** The computed result's resource: its block carries no sample rows already. */
+  computedResource?: GraphCacheResourceKind;
+  pin?: Extract<FollowUpReference, { kind: "pin" }>;
+  /** Resources whose rows the previous answer kept from the model. */
+  earlierWithheld: ReadonlySet<GraphCacheResourceKind>;
+  /** Resources whose rows this turn's tool loop already kept from the model, before it fell back to the pack. */
+  turnWithheld: ReadonlySet<GraphCacheResourceKind>;
+  /** The question points back to the earlier answer, so its plan took in the earlier question. */
+  refersBack: boolean;
+  maxSampleRows: number;
+  /** Whether code may write the answer: not for a docs or workspace question. */
+  codeAnswer: boolean;
+  rowTokenLimit: () => Promise<number | undefined>;
+  signal?: AbortSignal;
+}): Promise<PackSize> {
+  const result: PackSize = { withheld: [], sent: [], rows: {}, matches: {}, notes: [] };
+  for (const resource of input.resources) {
+    if (input.signal?.aborted) break;
+    if (resource === input.computedResource || !Object.prototype.hasOwnProperty.call(input.rows, resource)) continue;
+    const pin = input.pin?.context.resource === resource ? input.pin : undefined;
+    const afterLarge = input.earlierWithheld.has(resource);
+    // A follow-up on rows the admin saw in full keeps today's pinned pack.
+    if (pin && !afterLarge) continue;
+    const status = input.cacheStatus.find((entry) => entry.resource === resource);
+    let selected = input.rows[resource] ?? [];
+    let coveredSmall = false;
+    if (input.codeAnswer) {
+      // A follow-up's pointing words are not a condition: "which of these failed" asks "which sign-ins failed" of the pinned rows.
+      const questions = pin
+        ? [input.question.replace(POINTS_BACK, " "), ...(PINNED_NOUNS[resource] ? [input.question.replace(POINTS_BACK, ` ${PINNED_NOUNS[resource]} `)] : [])].map((text) => text.replace(/\s+/g, " ").trim())
+        : [input.question];
+      const match = questions.map((text) => packCoverage(input.probe, text, resource)).find((entry) => entry.covered);
+      if (match) {
+        const params = { resource, where: match.where, list: true };
+        const probe = pin ? withPinnedRows(input.probe, { resource, ids: pin.ids }) : input.probe;
+        const execution = await executeIntuneChatTool(probe, "count_cached", params);
+        if (input.signal?.aborted) break;
+        const record = pin ? withPinnedRows(input.record, { resource, ids: pin.ids }) : input.record;
+        const listed = execution.trace.error ? undefined : cacheListResult(record, "count_cached", params, execution.result);
+        // A zero or a corrected result needs the model's reading, as in the loop.
+        if (listed?.plainList && listed.total > 0 && !listed.corrections) {
+          const rowTokenLimit = listed.complete ? await input.rowTokenLimit() : undefined;
+          // Measured on the rows as the pack would send them, scaled to every matching row.
+          const rowTokens = estimateRowTokens(listed.rows.map(compactGraphObject), listed.total);
+          const size = resultSize({ covered: true, complete: listed.complete, rowTokens, ...(rowTokenLimit !== undefined ? { rowTokenLimit } : {}) });
+          // Pinned rows of a large answer are answered by code whenever the question is covered (owner decision, 2026-12-06).
+          const large = size.large || Boolean(pin);
+          if (large) {
+            const tableShown = listed.attachTable();
+            writeChatDebugEntry({ kind: "large-result", path: "answer-pack", reason: size.large ? size.reason : "pinned rows of a large answer", rowCount: listed.total, rowTokens, rowTokenLimit, tableShown });
+            const label = GRAPH_CACHE_RESOURCES.find((entry) => entry.resource === resource)?.label ?? resource;
+            const metadata = {
+              rowCount: listed.total,
+              complete: listed.complete,
+              ...(listed.coverage ? { coverage: listed.coverage } : {}),
+              fieldNames: listed.fieldNames,
+              queryDescription: `count_cached on ${resource}${listed.conditions ? ` where ${listed.conditions}` : ", no filter"}`,
+            };
+            return { ...result, code: { answer: largeResultAnswer({ label: pin ? `${label} of the earlier list` : label, conditions: listed.conditions, metadata }), trace: execution.trace, resource } };
+          }
+          selected = listed.rows;
+          result.rows[resource] = selected;
+          result.matches[resource] = { total: listed.total, conditions: listed.conditions };
+          coveredSmall = true;
+        }
+      }
+    }
+    if (!status || !selected.length) continue;
+    const label = GRAPH_CACHE_RESOURCES.find((entry) => entry.resource === resource)?.label ?? resource;
+    // Rows kept from the model stay kept for a question that does not name them itself ("Summarize that answer"), and
+    // within this turn. A question that names the resource is the separate request the large answer asked for: it is
+    // judged fresh below, and a fresh verdict carries no earlier mark forward.
+    // A question names the rows by a noun ("sign-ins") or by a term that stands for them ("guests", "managed identities").
+    const named = questionNamesResource(input.question, resource)
+      || knownTerms(input.question).some((term) => term.resource === resource && term.rows && !term.undecided);
+    const sameTurn = input.turnWithheld.has(resource);
+    if ((sameTurn || (afterLarge && !named)) && !pin && !coveredSmall) {
+      result.withheld.push(resource);
+      // Said only when the question is about these rows: this turn read them, or it points back to the earlier answer
+      // ("Summarize that answer"). An unrelated question ("What is Conditional Access?") gets no line.
+      // TODO(ugur): copy for rows kept from the model, in this answer and since the earlier answer.
+      if (sameTurn) result.notes.push(`The ${label} rows were not given to the model. To have them analysed, ask about them in a question of their own.`);
+      else if (input.refersBack) result.notes.push(`The ${label} rows behind the earlier answer were not given to the model. To have them analysed, ask about them in a question of their own.`);
+      continue;
+    }
+    const rowTokenLimit = await input.rowTokenLimit();
+    if (rowTokenLimit !== undefined && estimateRowTokens(selected.slice(0, input.maxSampleRows).map(compactGraphObject), Math.min(selected.length, input.maxSampleRows)) > rowTokenLimit) {
+      result.withheld.push(resource);
+      // TODO(ugur): copy for rows too many for the model, pinned or not.
+      result.notes.push(pin
+        ? "The rows of the earlier list were not sent to the model, as they are too many for it, so this answer rests on their counts only."
+        : `The ${label} rows were not given to the model, as they are too many for it, so this answer rests on their counts only.`);
+      continue;
+    }
+    result.sent.push(resource);
+    const complete = !status.pageLimitReached && !(status.tenantTotal !== undefined && status.rows < status.tenantTotal);
+    if (!complete) result.notes.push(incompleteNote(status));
+  }
+  return result;
+}
+
+/** The local model's row budget for the answer pack (rule c), read from the provider once and only when needed. */
+function packRowTokenLimit(providerIsLocal: boolean, llm: RunLlmApi, selectedModel: string | undefined): () => Promise<number | undefined> {
+  let limit: Promise<number | undefined> | undefined;
+  return () => (limit ??= (async () => {
+    if (!providerIsLocal) return undefined;
+    // The lookup sends no tenant data: it asks the provider for the model's context window.
+    const model = selectedModel ?? llm.defaultModel;
+    const contextWindow = await resolveContextWindow(llm, model);
+    return resultRowTokenLimit({ providerIsLocal: true, ...(model ? { model } : {}), ...(contextWindow ? { contextWindow } : {}) });
+  })());
 }
 
 /** Drops a resource's query_cache pages: their rows were withheld and no table was attached. */
