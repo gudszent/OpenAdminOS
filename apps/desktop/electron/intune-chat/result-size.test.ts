@@ -643,6 +643,28 @@ describe("large results never reach a model request (sentinel)", () => {
     }
   });
 
+  it("answer pack: a withheld resource's breakdown keeps only values the cache schema lists (Astra A2c round 2)", async () => {
+    // A client app per row is too many values for the schema to list, so each is a row value; two risk states are listed.
+    // One client app reads like the host's summary bucket; it is a row value too (Astra A2c round 3).
+    const rows = signInRows.map((row, i) => ({ ...row, clientAppUsed: i === 0 ? "(123 other values)" : `SENTINEL-A2-CLIENT-${i}`, riskState: i % 2 ? "atRisk" : "none" }));
+    await withApp({ ...localSignIns, rows }, async ({ store, prompts, script }) => {
+      script(["Model answer."]);
+      const message = (await store.sendIntuneChatMessage({ content: "Why did the sign-ins fail?" })).assistantMessage;
+      assert.match(message.content, /^Model answer\.\n\nThe Sign-in logs rows were not given to the model, as they are too many for it/);
+      assert.equal(prompts.length, 1);
+      const pack = prompts[0]!;
+      assert.match(pack, /No sample rows: these rows are incomplete or too many/);
+      assert.match(pack, /"fieldNames":\s*\[[^\]]*"clientAppUsed"/);
+      const context = JSON.parse(/<tenant_data source="chat:answer-pack"[^>]*>\n([\s\S]*?)\n<\/tenant_data/.exec(pack)![1]!) as { resources: Array<Record<string, unknown>> };
+      const block = context.resources.find((entry) => entry.resource === "signIns")! as { breakdowns: Record<string, Record<string, number>>; withheldBreakdownValues?: Record<string, number> };
+      assert.deepEqual(block.breakdowns.riskState, { atRisk: 20, none: 20 });
+      assert.equal(block.breakdowns.clientAppUsed, undefined);
+      assert.equal(block.withheldBreakdownValues?.clientAppUsed, 40);
+      assert.doesNotMatch(pack, SENTINEL);
+      assert.ok(!pack.includes("123 other values"), "the raw value reached the model");
+    }, { mode: "auto", contextWindow: 2_000 });
+  });
+
   it("answer pack: 'these' after a large code answer is answered by code when covered (owner decision)", async () => {
     await withApp(localSignIns, async ({ store, prompts, script }) => {
       script(["Model answer."]);
@@ -656,6 +678,64 @@ describe("large results never reach a model request (sentinel)", () => {
       assert.match(followUp.content, /30 cached Sign-in logs of the earlier list match status\.errorCode neq 0\./);
       assert.equal(followUp.dataTables?.[0]?.totalCount, 30);
       assert.doesNotMatch(followUp.content, SENTINEL);
+    }, { mode: "auto" });
+  });
+
+  it("answer pack: a covered zero is stated by code, with no pack rows (Astra A2c)", async () => {
+    // Every sign-in succeeded; the cache holds the whole window.
+    await withApp({ ...localSignIns, capped: false, rows: signInRows.map((row) => ({ ...row, status: { errorCode: 0 } })) }, async ({ store, prompts, script }) => {
+      script(["Model answer."]);
+      const message = (await store.sendIntuneChatMessage({ content: "Which sign-ins failed?" })).assistantMessage;
+      assert.match(message.content, /^No cached Sign-in logs match status\.errorCode neq 0\./);
+      assert.equal(prompts.length, 0, "no model call");
+      assert.equal(message.cacheRows?.withheld, undefined, "no row was kept from the model");
+    }, { mode: "auto", contextWindow: 10_000_000 });
+  });
+
+  it("answer pack: a covered zero says the rows the comparison left out for want of a value (Astra A2c round 2)", async () => {
+    // 12 devices: 8 synced yesterday, 4 with no lastSyncDateTime.
+    const devices = Array.from({ length: 12 }, (_, i) => ({ id: `md-${i}`, deviceName: `D${String(i + 1).padStart(2, "0")}`, operatingSystem: "Windows", complianceState: "compliant",
+      ...(i < 8 ? { lastSyncDateTime: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString() } : {}) }));
+    await withApp(cases[0]!, async ({ store, prompts, script }) => {
+      cacheOf(store).replaceGraphResources({ tenantId: tenant.id, resource: "managedDevices", label: "managedDevices", scopeSet: [], refreshedAt: new Date().toISOString(), rows: devices });
+      script(["Model answer."]);
+      const message = (await store.sendIntuneChatMessage({ content: "Which managed devices last synced more than 30 days ago?" })).assistantMessage;
+      assert.equal(prompts.length, 0, "code answered");
+      assert.match(message.content, /^No cached Intune managed devices match lastSyncDateTime lt .+\.\n\n4 more have no lastSyncDateTime value and are not counted: D09, D10, D11, D12\./);
+    }, { mode: "auto", contextWindow: 10_000_000 });
+  });
+
+  for (const mode of ["auto", "always-agentic"] as const) {
+    it(`${mode === "auto" ? "answer pack" : "tool loop"}: a large code answer says the rows the comparison left out, without names (Fable A2c round 3)`, async () => {
+      // 40 devices: 30 last synced 200 days ago, 6 an hour ago, 4 never.
+      const now = Date.now();
+      const devices = Array.from({ length: 40 }, (_, i) => ({ id: `d${i}`, deviceName: `PC-${i}`, operatingSystem: "Windows", complianceState: "compliant", userPrincipalName: `owner${i}@contoso.example`,
+        lastSyncDateTime: i < 30 ? new Date(now - 200 * 86_400_000).toISOString() : i < 36 ? new Date(now - 3_600_000).toISOString() : null }));
+      await withApp(cases[0]!, async ({ store, prompts, script }) => {
+        cacheOf(store).replaceGraphResources({ tenantId: tenant.id, resource: "managedDevices", label: "managedDevices", scopeSet: [], refreshedAt: new Date().toISOString(), rows: devices });
+        script([{ kind: "tenant", sources: [], tool: "count_cached", params: { resource: "managedDevices", where: { lastSyncDateTime: { olderThanDays: 90 } }, list: true } }, { final: true, answer: "Model answer." }]);
+        const message = (await store.sendIntuneChatMessage({ content: "Which devices have not synced for 90 days?" })).assistantMessage;
+        // The loop's answer names the model that wrote the tool call; the pack's code answer names none.
+        if (mode === "auto") assert.equal(message.model, undefined, "code wrote the answer");
+        assert.match(message.content, /^30 cached Intune managed devices match lastSyncDateTime lt .+\.\n\n4 more have no lastSyncDateTime value and are not counted\.\n\nThese rows were not sent to the model\./);
+        assert.doesNotMatch(message.content, /PC-3[6-9]/);
+        assert.equal(message.dataTables?.[0]?.totalCount, 30);
+        if (mode === "auto") assert.equal(prompts.length, 0);
+      }, { mode: mode === "auto" ? "auto" : undefined, contextWindow: 2_000 });
+    });
+  }
+
+  it("answer pack: a covered zero on the pinned rows of a large answer is stated by code (Astra A2c)", async () => {
+    // Every sign-in succeeded.
+    const rows = signInRows.map((row) => ({ ...row, status: { errorCode: 0 } }));
+    await withApp({ ...localSignIns, rows }, async ({ store, prompts, script }) => {
+      script(["Model answer."]);
+      const first = (await store.sendIntuneChatMessage({ content: "Show the sign-ins" })).assistantMessage;
+      assert.match(first.content, /^40 Sign-in logs are cached\./);
+      const followUp = (await store.sendIntuneChatMessage({ content: "Which of these failed?", conversationId: first.conversationId })).assistantMessage;
+      assert.equal(prompts.length, 0, "no model call in either turn");
+      assert.match(followUp.content, /^No cached Sign-in logs of the earlier list match status\.errorCode neq 0\.\n\nNewest 40 entries from the 7 days before the last refresh\./);
+      assert.equal(followUp.dataTables, undefined);
     }, { mode: "auto" });
   });
 

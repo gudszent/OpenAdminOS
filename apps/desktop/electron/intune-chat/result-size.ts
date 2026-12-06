@@ -107,16 +107,17 @@ export function largeResultObservation(metadata: LargeResultMetadata): Record<st
  * value, so conversation memory cannot carry one into a later turn. The table
  * itself travels in the message's table data.
  */
-export function largeResultAnswer(input: { label: string; conditions: string; metadata: LargeResultMetadata }): string {
+export function largeResultAnswer(input: { label: string; conditions: string; metadata: LargeResultMetadata; /** Code-written lines after the count, such as rows the comparison left out. */ more?: readonly string[] }): string {
   const { rowCount, coverage } = input.metadata;
   const count = rowCount.toLocaleString("en-US");
   const lines = [
     rowCount === 0
-      ? `No cached ${input.label} match ${input.conditions}.`
+      ? input.conditions ? `No cached ${input.label} match ${input.conditions}.` : `No ${input.label} are cached.`
       : input.conditions
         ? `${count} cached ${input.label} match ${input.conditions}.`
         : `${count} ${input.label} are cached.`,
   ];
+  lines.push(...(input.more ?? []));
   if (coverage) lines.push(coverage.replace(/\brefreshedAt\b/g, "the last refresh"));
   if (rowCount > 0) lines.push("These rows were not sent to the model. To have them analysed, ask for that separately.");
   return lines.join("\n\n");

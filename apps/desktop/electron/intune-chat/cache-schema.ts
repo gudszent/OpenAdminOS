@@ -130,7 +130,9 @@ export function forwardableGroups(
   const kept: Record<string, Record<string, number>> = {};
   const withheld: Record<string, number> = {};
   for (const [path, buckets] of Object.entries(groups)) {
-    const listed = isIdentifyingField(path) ? new Set<string>() : new Set((schema?.fields.find((field) => field.path === path)?.values ?? []).map((value) => keyOf(path, value)));
+    // SQL aggregates write a boolean as 1 or 0.
+    const listed = isIdentifyingField(path) ? new Set<string>() : new Set((schema?.fields.find((field) => field.path === path)?.values ?? [])
+      .flatMap((value) => [keyOf(path, value), ...(typeof value === "boolean" ? [value ? "1" : "0"] : [])]));
     const entries = Object.entries(buckets ?? {});
     const host = buckets?.[HOST_BUCKETS];
     const passed = entries.filter(([key]) => listed.has(key) || (!isIdentifyingField(path) && host?.has(key) === true));

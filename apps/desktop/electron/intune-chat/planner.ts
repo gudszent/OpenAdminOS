@@ -12,6 +12,7 @@ import type {
   TenantRecord,
 } from "@openadminos/agent-sdk";
 import type { GraphCacheResourceDefinition } from "./sqlite-store.js";
+import { forwardableGroups, type CacheSchema } from "./cache-schema.js";
 import { computedResultForModel, type ComputedResult } from "./structured-question.js";
 
 const SCOPES = {
@@ -1785,6 +1786,17 @@ export function asksAboutEntraDevices(lowerQuestion: string): boolean {
   return matchesAny(lowerQuestion, ["entra", "azure ad", "aad", "directory", "registered", "registration", "hybrid", "joined", "join type", "trust type", "unmanaged", "not managed", "device object", "stale", "retire", "retirement", "offboard", "inactive", "last sign-in", "sign-in", "signed in", "duplicate", "deleted", "device records"]);
 }
 
+/** A withheld block's breakdowns: SQL aggregates only, with the values the schema does not list counted, not named. */
+function withheldBreakdowns(schema: CacheSchema | undefined, aggregate: { breakdowns: Record<string, Record<string, number>> } | undefined): Record<string, unknown> {
+  if (!aggregate) return {};
+  const passed = forwardableGroups(schema, aggregate.breakdowns);
+  return {
+    breakdowns: passed.groups,
+    breakdownsCoverAllCachedRows: true,
+    ...(Object.keys(passed.withheld).length ? { withheldBreakdownValues: passed.withheld, withheldBreakdownValuesNote: "Values that are not in the cache schema are withheld; withheldBreakdownValues counts them per field." } : {}),
+  };
+}
+
 export function buildAnswerPack(input: {
   question: string;
   tenant: TenantRecord;
@@ -1815,6 +1827,8 @@ export function buildAnswerPack(input: {
    * a row value.
    */
   withheldResources?: readonly GraphCacheResourceKind[];
+  /** The stored cache schema of a resource: a withheld block's breakdown keeps only the values it lists. */
+  schemaFor?: (resource: GraphCacheResourceKind) => CacheSchema | undefined;
   /**
    * The exact match count of a covered small result whose rows are this
    * resource's rows, and its conditions: the block states it, so the model
@@ -1874,9 +1888,13 @@ export function buildAnswerPack(input: {
         } : {}),
         // SQL aggregates count every cached row; the fallback below
         // counts selectedRows only. breakdownsCoverAllCachedRows says
-        // which one this block carries.
-        breakdowns: aggregate?.breakdowns ?? buildBreakdowns(selectedRows),
-        breakdownsCoverAllCachedRows: aggregate !== undefined,
+        // which one this block carries. A withheld resource never counts its
+        // rows here, and its breakdown keeps only values the cache schema
+        // lists (forwardableGroups); the others are counted per field.
+        ...(withheld ? withheldBreakdowns(input.schemaFor?.(status.resource), aggregate) : {
+          breakdowns: aggregate?.breakdowns ?? buildBreakdowns(selectedRows),
+          breakdownsCoverAllCachedRows: aggregate !== undefined,
+        }),
       };
     });
 

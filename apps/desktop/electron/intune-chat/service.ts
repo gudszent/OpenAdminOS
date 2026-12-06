@@ -160,7 +160,7 @@ import {
   type FollowUpReference,
   type StructuredQuery,
 } from "./structured-question.js";
-import { liveCoverageText, pinnedChangeLine, reReadLine } from "./count-answer.js";
+import { liveCoverageText, missingValueLines, pinnedChangeLine, reReadLine } from "./count-answer.js";
 import {
   GRAPH_CACHE_RESOURCES,
   asksAboutMicrosoftRoadmap,
@@ -2460,7 +2460,8 @@ export class IntuneChatService {
     // Resources whose list rows were kept from the model with no table, and what the answer pack did with rows.
     const forgotten = new Set<GraphCacheResourceKind>();
     const forgetRows = (resource: GraphCacheResourceKind) => { forgotten.add(resource); forgetListings(listings, resource); };
-    const packRowUse: { sent: GraphCacheResourceKind[]; withheld: GraphCacheResourceKind[] } = { sent: [], withheld: [] };
+    // read: resources the pack's code answer read without showing a row (a covered zero).
+    const packRowUse: { sent: GraphCacheResourceKind[]; withheld: GraphCacheResourceKind[]; read: GraphCacheResourceKind[] } = { sent: [], withheld: [], read: [] };
     // Tables whose rows the model did not see: those attached outside a tool's own run (the size rule's table, a large
     // computed list). A count_cached table attached while the tool ran came with its first rows to the model.
     const unseenTables = new Set<GraphCacheResourceKind>();
@@ -2549,7 +2550,8 @@ export class IntuneChatService {
           (toolTrace ??= []).push(sized.code.trace);
           steps.finish(steps.start({ kind: "tool", title: "Counting cached data", origin: "device", originLabel: ON_DEVICE }), toolStepFinish(sized.code.trace));
           if (pin?.context.resource === sized.code.resource) pinUse.tools = true;
-          packRowUse.withheld.push(sized.code.resource);
+          // A covered zero showed no row, so none was kept from the model; it still read the resource.
+          (sized.code.empty ? packRowUse.read : packRowUse.withheld).push(sized.code.resource);
           engineNotice = notice;
           responseModel = undefined;
           return { content: sized.code.answer };
@@ -2569,7 +2571,7 @@ export class IntuneChatService {
           agentSuggestions,
           generatedAt: answerGeneratedAt,
           ...(computed ? { computed } : {}),
-          ...(sized.withheld.length ? { withheldResources: sized.withheld } : {}),
+          ...(sized.withheld.length ? { withheldResources: sized.withheld, schemaFor: (resource: GraphCacheResourceKind) => store.graphCacheSchema(tenant.id, resource) } : {}),
           ...(Object.keys(sized.matches).length ? { matches: sized.matches } : {}),
           limits: chatBudget.answerPackLimits,
         });
@@ -3340,7 +3342,8 @@ export class IntuneChatService {
     // Resources whose list rows were kept from the model with no table, and what the answer pack did with rows.
     const forgotten = new Set<GraphCacheResourceKind>();
     const forgetRows = (resource: GraphCacheResourceKind) => { forgotten.add(resource); forgetListings(listings, resource); };
-    const packRowUse: { sent: GraphCacheResourceKind[]; withheld: GraphCacheResourceKind[] } = { sent: [], withheld: [] };
+    // read: resources the pack's code answer read without showing a row (a covered zero).
+    const packRowUse: { sent: GraphCacheResourceKind[]; withheld: GraphCacheResourceKind[]; read: GraphCacheResourceKind[] } = { sent: [], withheld: [], read: [] };
     // Tables whose rows the model did not see: those attached outside a tool's own run (the size rule's table, a large
     // computed list). A count_cached table attached while the tool ran came with its first rows to the model.
     const unseenTables = new Set<GraphCacheResourceKind>();
@@ -3497,7 +3500,8 @@ export class IntuneChatService {
           (toolTrace ??= []).push(sized.code.trace);
           steps.finish(steps.start({ kind: "tool", title: "Counting cached data", origin: "device", originLabel: ON_DEVICE }), toolStepFinish(sized.code.trace));
           if (pin?.context.resource === sized.code.resource) pinUse.tools = true;
-          packRowUse.withheld.push(sized.code.resource);
+          // A covered zero showed no row, so none was kept from the model; it still read the resource.
+          (sized.code.empty ? packRowUse.read : packRowUse.withheld).push(sized.code.resource);
           assistantContent = sized.code.answer;
           responseModel = undefined;
           engineNotice = notice;
@@ -3519,7 +3523,7 @@ export class IntuneChatService {
           agentSuggestions,
           generatedAt: answerGeneratedAt,
           ...(computed ? { computed } : {}),
-          ...(sized.withheld.length ? { withheldResources: sized.withheld } : {}),
+          ...(sized.withheld.length ? { withheldResources: sized.withheld, schemaFor: (resource: GraphCacheResourceKind) => store.graphCacheSchema(tenant.id, resource) } : {}),
           ...(Object.keys(sized.matches).length ? { matches: sized.matches } : {}),
           limits: chatBudget.answerPackLimits,
         });
@@ -4988,8 +4992,8 @@ function reReadRows(trace: IntuneChatMessage["toolTrace"], resources: ReadonlySe
 }
 
 /** The resources code read for an answer: the one a shown computed result counts over, and those whose rows the answer pack read. */
-function codeReadResources(input: { computed: ComputedResult | undefined; pack: { sent: readonly GraphCacheResourceKind[]; withheld: readonly GraphCacheResourceKind[] } | undefined }): Set<GraphCacheResourceKind> {
-  return new Set([...(input.computed ? [input.computed.resource] : []), ...(input.pack?.sent ?? []), ...(input.pack?.withheld ?? [])]);
+function codeReadResources(input: { computed: ComputedResult | undefined; pack: { sent: readonly GraphCacheResourceKind[]; withheld: readonly GraphCacheResourceKind[]; read: readonly GraphCacheResourceKind[] } | undefined }): Set<GraphCacheResourceKind> {
+  return new Set([...(input.computed ? [input.computed.resource] : []), ...(input.pack?.sent ?? []), ...(input.pack?.withheld ?? []), ...(input.pack?.read ?? [])]);
 }
 
 /** Whether the last completed answer showed cache rows. An answer stored before cacheRows is read from its trace. */
@@ -5095,8 +5099,8 @@ interface PackSize {
   matches: Partial<Record<GraphCacheResourceKind, { total: number; conditions: string }>>;
   /** Code-written lines the model's answer ends with: that its rows were incomplete, or not sent. */
   notes: string[];
-  /** The answer code wrote from a covered large result: no model call. */
-  code?: { answer: string; trace: IntuneChatToolTraceEntry; resource: GraphCacheResourceKind };
+  /** The answer code wrote from a covered large result, or a covered zero (empty): no model call. */
+  code?: { answer: string; trace: IntuneChatToolTraceEntry; resource: GraphCacheResourceKind; empty?: true };
 }
 
 /** Words that point back to the earlier answer's rows ("of these", "them"), as followUpReference reads them. */
@@ -5202,7 +5206,18 @@ async function packResultSize(input: {
           return { ...result, code: { answer: live.answer(), trace: execution.trace, resource } };
         }
         const listed = execution.trace.error ? undefined : cacheListResult(record, "count_cached", params, execution.result);
-        // A zero or a corrected result needs the model's reading, as in the loop.
+        // A covered zero the tool found no other reading for is the answer: code states it, and the pack's own
+        // selection, rows that do not match the question, never reaches the model. Pinned rows of a large answer too.
+        if (listed?.plainList && listed.total === 0 && !listed.corrections) {
+          writeChatDebugEntry({ kind: "code-answer", path: "answer-pack", reason: pin ? "covered zero on pinned rows" : "covered zero" });
+          const label = GRAPH_CACHE_RESOURCES.find((entry) => entry.resource === resource)?.label ?? resource;
+          const metadata = { rowCount: 0, complete: listed.complete, ...(listed.coverage ? { coverage: listed.coverage } : {}), fieldNames: listed.fieldNames, queryDescription: `count_cached on ${resource}${listed.conditions ? ` where ${listed.conditions}` : ", no filter"}` };
+          // Rows the comparison left out for want of a value are said, as countAnswer says them; the names of a large
+          // answer's pinned rows are not written.
+          const more = missingValueLines(execution.result, { names: !pin });
+          return { ...result, code: { answer: largeResultAnswer({ label: pin ? `${label} of the earlier list` : label, conditions: listed.conditions, metadata, more }), trace: execution.trace, resource, empty: true } };
+        }
+        // A corrected result needs the model's reading, as in the loop.
         if (listed?.plainList && listed.total > 0 && !listed.corrections) {
           const rowTokenLimit = listed.complete ? await input.rowTokenLimit() : undefined;
           // Measured on the rows as the pack would send them, scaled to every matching row.
@@ -5221,7 +5236,8 @@ async function packResultSize(input: {
               fieldNames: listed.fieldNames,
               queryDescription: `count_cached on ${resource}${listed.conditions ? ` where ${listed.conditions}` : ", no filter"}`,
             };
-            return { ...result, code: { answer: largeResultAnswer({ label: pin ? `${label} of the earlier list` : label, conditions: listed.conditions, metadata }), trace: execution.trace, resource } };
+            // Rows the comparison left out for want of a value are said, without names: these rows stay with the table.
+            return { ...result, code: { answer: largeResultAnswer({ label: pin ? `${label} of the earlier list` : label, conditions: listed.conditions, metadata, more: missingValueLines(execution.result, { names: false }) }), trace: execution.trace, resource } };
           }
           selected = listed.rows;
           result.rows[resource] = selected;

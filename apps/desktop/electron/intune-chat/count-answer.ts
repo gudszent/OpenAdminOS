@@ -95,12 +95,7 @@ export function countAnswer(input: CountAnswerInput): string | undefined {
       if (without) lines.push(without);
     }
   }
-  const missing = Array.isArray(result.missingValues) ? result.missingValues.filter(isRecord) : [];
-  for (const entry of missing) {
-    if (typeof entry.field !== "string" || typeof entry.rows !== "number") continue;
-    const names = Array.isArray(entry.names) ? entry.names.filter((name): name is string => typeof name === "string") : [];
-    lines.push(`${entry.rows.toLocaleString("en-US")} more ${entry.rows === 1 ? "has" : "have"} no ${entry.field} value and ${entry.rows === 1 ? "is" : "are"} not counted${names.length ? `: ${names.slice(0, 20).join(", ")}` : ""}.`);
-  }
+  lines.push(...missingValueLines(result));
   // A grant control that is only one option in some of the counted policies (operator OR) is not required there.
   if (isRecord(result.grantAlternatives)) {
     const { rows, names } = result.grantAlternatives;
@@ -110,6 +105,20 @@ export function countAnswer(input: CountAnswerInput): string | undefined {
   }
   if (typeof result.coverage === "string" && result.coverage) lines.push(result.coverage.replace(/\brefreshedAt\b/g, "the last refresh"));
   return lines.join("\n\n");
+}
+
+/**
+ * One line per field whose rows with no value a comparison left out
+ * (count_cached missingValues): "4 more have no lastSyncDateTime value and
+ * are not counted: ...". Without names when they must not be written.
+ */
+export function missingValueLines(result: unknown, options: { names?: boolean } = {}): string[] {
+  const missing = isRecord(result) && Array.isArray(result.missingValues) ? result.missingValues.filter(isRecord) : [];
+  return missing.flatMap((entry) => {
+    if (typeof entry.field !== "string" || typeof entry.rows !== "number") return [];
+    const names = options.names !== false && Array.isArray(entry.names) ? entry.names.filter((name): name is string => typeof name === "string") : [];
+    return [`${entry.rows.toLocaleString("en-US")} more ${entry.rows === 1 ? "has" : "have"} no ${entry.field} value and ${entry.rows === 1 ? "is" : "are"} not counted${names.length ? `: ${names.slice(0, 20).join(", ")}` : ""}.`];
+  });
 }
 
 /** The bucket SQL gives rows with no value in a grouped field. */
