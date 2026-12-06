@@ -1064,6 +1064,27 @@ describe("live sign-ins in Chat (sentinel, Stop, one collection per answer)", ()
     });
   });
 
+  it("pins a live count of none with its window, so 'which of these' says none, not the cache's rows (Astra D7)", async () => {
+    await withChatApp(LOCAL, "always-agentic", async ({ store, cache, graph, prompts, script }) => {
+      const none = { resource: "signIns", where: { "status.errorCode": { eq: 99999 }, createdDateTime: { withinLastDays: 30 } } };
+      script([{ kind: "tenant", sources: [], tool: "count_cached", params: none }, { final: true, answer: "Model answer." }]);
+      const first = await store.sendIntuneChatMessage({ content: "How many sign-ins had error code 99999 in the last 30 days?" });
+      assert.equal(first.assistantMessage.status, "completed", first.assistantMessage.content);
+      const context = readChatResultContext(cache, first.conversation.id, tenant.id);
+      assert.equal(context?.live?.messageId, first.assistantMessage.id);
+      assert.deepEqual(context?.ids, []);
+      const liveReads = graph.requests.filter(isLive).length;
+      const before = prompts.length;
+      script([{ kind: "tenant", sources: [], tool: "count_cached", params: { resource: "signIns" } }, { final: true, answer: "None." }]);
+      const second = (await store.sendIntuneChatMessage({ content: "Which of these were in Teams?", conversationId: first.conversation.id })).assistantMessage;
+      assert.equal(second.status, "completed", second.content);
+      assert.equal(graph.requests.filter(isLive).length, liveReads, "the follow-up collected nothing");
+      const observed = prompts.slice(before).find((prompt) => prompt.includes("Observation:"));
+      assert.match(observed!, /"totalCount":\s*0\b/);
+      assert.match(observed!, /The earlier count of 0 sign-ins, collected live for that answer\. Interactive sign-ins collected live from/);
+    });
+  });
+
   it("'Summarize that answer' after a live answer tells the model the collected window, not the 7-day cache (e2e round 2, S3)", async () => {
     await withChatApp(LOCAL, "always-agentic", async ({ store, prompts, script }) => {
       script([{ kind: "tenant", sources: [], tool: "count_cached", params: failedThirtyDaysCount }, { final: true, answer: "Model answer." }]);

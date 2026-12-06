@@ -2064,9 +2064,10 @@ export function liveSignInResult(ctx: IntuneChatToolContext, tool: string, param
       }
       // The rows were never shown to the model. The rows the answer counted, listed or not, are pinned in its
       // temporary store, so a later "these" means them (e2e round 2, D7: a count-only answer pinned nothing, and
-      // "which of these" then read the 7-day cache).
+      // "which of these" then read the 7-day cache). A count of none is pinned too, with no rows and the collection's
+      // window, so "which of these" says none were in that window instead of re-reading the cache (Astra D7).
       ctx.forgetListing?.("signIns");
-      if (total > 0 && ctx.noteListing) {
+      if (ctx.noteListing) {
         const answerRows = { conversationId: collection.conversationId, messageId: collection.messageId };
         const ids = ctx.store.graphCacheIds({ tenantId: ctx.tenantId, resource: "signIns", filters: collection.countFilters, order: { kind: "count" }, limit: CONTEXT_ID_LIMIT + 1, answer: answerRows });
         const coverage = `The earlier ${listedTable ? "list" : "count"} of ${total.toLocaleString("en-US")} ${total === 1 ? "sign-in" : "sign-ins"}, collected live for that answer. ${read.coverage}`;
