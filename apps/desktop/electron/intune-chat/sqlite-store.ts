@@ -2336,9 +2336,8 @@ export class IntelligenceSqliteStore {
   getLocalDataSummary(input: {
     tenantId?: string;
     definitions?: GraphCacheResourceDefinition[];
-  } = {}): LocalDataSummary & { chatAnswerRowCount: number } {
-    // TODO(ugur): chatAnswerRowCount is not yet on the SDK's LocalDataSummary or shown in Settings.
-    const summary: LocalDataSummary & { chatAnswerRowCount: number } = {
+  } = {}): LocalDataSummary {
+    const summary: LocalDataSummary = {
       sqliteBytes: sqliteFileBytes(this.dbPath),
       chatConversationCount: this.countRows("chat_conversations"),
       chatMessageCount: this.countRows("chat_messages"),

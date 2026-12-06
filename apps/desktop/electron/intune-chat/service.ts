@@ -160,7 +160,7 @@ import {
   type FollowUpReference,
   type StructuredQuery,
 } from "./structured-question.js";
-import { pinnedChangeLine, reReadLine } from "./count-answer.js";
+import { liveCoverageText, pinnedChangeLine, reReadLine } from "./count-answer.js";
 import {
   GRAPH_CACHE_RESOURCES,
   asksAboutMicrosoftRoadmap,
@@ -181,7 +181,7 @@ import {
   selfTrainingCandidateFromPrompt,
   type PlannedChatContext,
 } from "./planner.js";
-import { cacheListResult, executeIntuneChatTool, isTenantTool, mcpPrivateTermsForTenant, withPinnedRows, type IntuneChatToolContext, type McpChatContext, type SplashtopChatContext, type SophosChatContext } from "./tools.js";
+import { cacheListResult, executeIntuneChatTool, isTenantTool, liveSignInResult, mcpPrivateTermsForTenant, withPinnedRows, type IntuneChatToolContext, type LiveSignInAsk, type LiveSignInCollector, type McpChatContext, type SplashtopChatContext, type SophosChatContext } from "./tools.js";
 import {
   CitationRegistry,
   MICROSOFT_GRAPH,
@@ -204,7 +204,10 @@ import {
   type ChatSourcePlan,
   ChatStepRecorder,
   type DocsIndexPassage,
+  liveCollectionProgressText,
+  liveCollectionThrottleText,
 } from "./chat-steps.js";
+import { collectSignIns, knownSignInRetentionDays, LiveCollectionStop, type LiveSignInCollection } from "./log-collection.js";
 import { TenantValueIndex } from "./tenant-values.js";
 import { ReportPacer } from "./report-pacer.js";
 import { chatModelFitFailure, guardModelFitLlm, loopFailureIssue, ModelFitOffers, ModelOverrideError, repeatedFailureIssue, resolveChatTurnProvider } from "./model-fit.js";
@@ -2224,7 +2227,7 @@ export class IntuneChatService {
     const noTenant = !persisted.activeTenantId;
     const tenant = noTenant ? NO_TENANT_SCOPE : this.host.resolveTenant(persisted);
     // A tenant send runs under the tenant's lease; Disconnect refuses and drains it. No tenant, no lease.
-    return this.leasedScope(noTenant ? undefined : tenant.id, undefined, async () => {
+    return this.leasedScope(noTenant ? undefined : tenant.id, undefined, async (leaseSignal) => {
     const providers = await this.host.listProviders();
     const endpointProvider = this.resolveActiveProvider(providers, persisted.activeProviderId);
     const selectedModel = resolveProviderDefaultModel(endpointProvider, persisted.activeModelByProviderId).model;
@@ -2320,6 +2323,10 @@ export class IntuneChatService {
     };
     store.insertMessage(userMessage);
     const steps = new ChatStepRecorder();
+    // Known before the answer is saved: a live sign-in collection keeps its rows under it.
+    const assistantId = `msg_${randomUUID()}`;
+    // No Stop here, but Disconnect (the lease) ends a collection at once.
+    const liveSignIns = noTenant ? undefined : this.liveSignInCollector({ tenant, conversationId: conversation.id, messageId: assistantId, question: content, steps, ...(leaseSignal ? { signal: leaseSignal } : {}) });
     const answerModel: AnswerModel = { ...(selectedModel ? { name: providerModelLabel(provider, selectedModel) } : {}), hosted: provider?.isLocal === false, providerName: provider.name };
     const toolsOffered = resolveAgenticCapability({
       mode: store.getChatInvestigationSettings().mode,
@@ -2519,7 +2526,7 @@ export class IntuneChatService {
       provenance.add("memory", Boolean(conversationMemory));
       provenance.add("workspace", Boolean(workspaceContext));
       const packSize = () => {
-        const probe = this.buildChatToolContext(tenant);
+        const probe = { ...this.buildChatToolContext(tenant), ...(liveSignIns ? { liveSignIns } : {}) };
         return packResultSize({
           probe,
           record: { ...probe, attachTable, noteCacheList: () => { usedCacheList = true; }, noteTableOmission: (note) => tableNotices.add(note), noteListing: (listing) => { listings.push(listing); }, forgetListing: forgetRows },
@@ -2635,7 +2642,7 @@ export class IntuneChatService {
               providerIsLocal: provider?.isLocal === true,
               ...(selectedModel ? { model: selectedModel } : {}),
               llm,
-              tools: pinnedTools({ ...this.buildChatToolContext(tenant), ...mcp, tenantObservations, attachTable: loopAttachTable, noteCacheList: () => { usedCacheList = true; }, noteTableOmission: (note) => tableNotices.add(note), noteListing: (listing) => { listings.push(listing); }, forgetListing: forgetRows }, pin, () => { pinUse.tools = true; }),
+              tools: pinnedTools({ ...this.buildChatToolContext(tenant), ...(liveSignIns ? { liveSignIns } : {}), ...mcp, tenantObservations, attachTable: loopAttachTable, noteCacheList: () => { usedCacheList = true; }, noteTableOmission: (note) => tableNotices.add(note), noteListing: (listing) => { listings.push(listing); }, forgetListing: forgetRows }, pin, () => { pinUse.tools = true; }),
               plannedResources: planned.resources,
               smallTalk: isSmallTalk(content),
               agentSuggestions,
@@ -2733,10 +2740,10 @@ export class IntuneChatService {
     }
     const assistantMessage: IntuneChatMessage = {
       ...(disclosure.calls.length || disclosure.truncated ? { redaction: disclosure } : {}),
-      id: `msg_${randomUUID()}`,
+      id: assistantId,
       conversationId: conversation.id,
       role: "assistant",
-      content: redactionBlocked ? assistantContent : cacheTableAnswer(assistantContent, dataTables.length, tableNotices, usedCacheList),
+      content: redactionBlocked ? assistantContent : cacheTableAnswer(assistantContent, dataTables.length, tableNotices, usedCacheList, dataTables.length > 0 && dataTables.every((table) => table.liveCoverage)),
       status: assistantStatus,
       createdAt: new Date().toISOString(),
       providerId,
@@ -2820,6 +2827,11 @@ export class IntuneChatService {
     const noTenant = !persisted.activeTenantId;
     const tenant = noTenant ? NO_TENANT_SCOPE : this.host.resolveTenant(persisted);
     // A tenant send runs under the tenant's lease; Disconnect stops and drains it. No tenant, no lease.
+    // The admin's Stop in Chat during a live sign-in collection ends the collection, and the answer shows what it
+    // covered. Only the renderer's Chat send has that Stop: a Nova follow-up's signal (its timeout) and voice end the turn.
+    const adminStop = Boolean(options.signal) && !options.voice && !options.scope && !options.scheduledConsent;
+    const liveStop = adminStop ? new LiveCollectionStop(options.signal) : undefined;
+    if (liveStop) options = { ...options, signal: liveStop.turnSignal };
     const userSignal = options.signal;
     return this.leasedScope(noTenant ? undefined : tenant.id, options.signal, async (leaseSignal) => {
     if (leaseSignal) options = { ...options, signal: leaseSignal };
@@ -3020,6 +3032,8 @@ export class IntuneChatService {
       cacheStatus: initialCacheStatus,
     });
     const steps = new ChatStepRecorder((list) => onEvent({ type: "steps", conversationId: conversation.id, assistantMessageId: assistantId, steps: list }));
+    // Voice keeps its own guards; live collection is a Chat answer's.
+    const liveSignIns = noTenant || options.voice ? undefined : this.liveSignInCollector({ tenant, conversationId: conversation.id, messageId: assistantId, question: content, steps, ...(options.signal ? { signal: options.signal } : {}), ...(liveStop ? { stop: liveStop } : {}) });
     const answerModel: AnswerModel = { ...(selectedModel ? { name: providerModelLabel(provider, selectedModel) } : {}), hosted: provider?.isLocal === false, providerName: provider.name };
     const toolsOffered = !options.voice && resolveAgenticCapability({
       mode: store.getChatInvestigationSettings().mode,
@@ -3461,7 +3475,7 @@ export class IntuneChatService {
       const streamDeterministicAnswer = async (notice?: string) => {
         await prepareDeterministic();
         // A spoken answer keeps its own compaction, as in the loop (no large-result rule for voice).
-        const probe = this.buildChatToolContext(tenant, options.signal);
+        const probe = { ...this.buildChatToolContext(tenant, options.signal), ...(liveSignIns ? { liveSignIns } : {}) };
         const sized: PackSize = options.voice ? { withheld: [], sent: [], rows: {}, matches: {}, notes: [] } : await packResultSize({
           probe,
           record: { ...probe, attachTable, noteCacheList: () => { usedCacheList = true; }, noteTableOmission: (note) => tableNotices.add(note), noteListing: (listing) => { listings.push(listing); }, forgetListing: forgetRows },
@@ -3609,7 +3623,7 @@ export class IntuneChatService {
               providerIsLocal: provider?.isLocal === true,
               ...(selectedModel ? { model: selectedModel } : {}),
               llm,
-              tools: pinnedTools({ ...this.buildChatToolContext(tenant, options.signal), webSearch: options.webSearch, ...mcp, tenantObservations, attachTable: loopAttachTable, noteCacheList: () => { usedCacheList = true; }, noteTableOmission: (note) => tableNotices.add(note), noteListing: (listing) => { listings.push(listing); }, forgetListing: forgetRows }, pin, () => { pinUse.tools = true; }),
+              tools: pinnedTools({ ...this.buildChatToolContext(tenant, options.signal), ...(liveSignIns ? { liveSignIns } : {}), webSearch: options.webSearch, ...mcp, tenantObservations, attachTable: loopAttachTable, noteCacheList: () => { usedCacheList = true; }, noteTableOmission: (note) => tableNotices.add(note), noteListing: (listing) => { listings.push(listing); }, forgetListing: forgetRows }, pin, () => { pinUse.tools = true; }),
               ...(options.voice ? { voice: true, promptByteLimit: voiceByteLimit, observationCharBudget: 6000, ...(voiceProfile ? { voiceProfile } : {}) } : {}),
               plannedResources: planned.resources,
               smallTalk: isSmallTalk(content),
@@ -3868,7 +3882,7 @@ export class IntuneChatService {
       id: assistantId,
       conversationId: conversation.id,
       role: "assistant",
-      content: redactionBlocked ? assistantContent : cacheTableAnswer(assistantContent, dataTables.length, tableNotices, usedCacheList),
+      content: redactionBlocked ? assistantContent : cacheTableAnswer(assistantContent, dataTables.length, tableNotices, usedCacheList, dataTables.length > 0 && dataTables.every((table) => table.liveCoverage)),
       status: assistantStatus,
       createdAt: new Date().toISOString(),
       providerId,
@@ -4276,6 +4290,66 @@ export class IntuneChatService {
     } finally {
       if (observations.size > 0) this.host.requireIntelligenceStore().addChatTenantValues(conversationId, observations.values());
     }
+  }
+
+  /**
+   * Live sign-in collection for one answer (SPEC "30-day sign-ins"): a read
+   * past the cached window collects the asked interval into the answer's
+   * temporary rows, with a progress step, the shared reporting-API pacer and
+   * Stop. One collection per answer; a later read within it reuses it.
+   */
+  private liveSignInCollector(input: { tenant: TenantRecord; conversationId: string; messageId: string; question: string; steps: ChatStepRecorder; signal?: AbortSignal; stop?: LiveCollectionStop }): LiveSignInCollector | undefined {
+    const { tenant } = input;
+    if (!tenant.id) return undefined;
+    const window = questionWindow(input.question, "signIns");
+    let current: Promise<LiveSignInCollection> | undefined;
+    const run = async (asked: LiveSignInAsk): Promise<LiveSignInCollection> => {
+      const store = this.host.requireIntelligenceStore();
+      const scope = { tenantId: tenant.id, conversationId: input.conversationId, messageId: input.messageId };
+      const step = input.steps.start({ kind: "tool", title: "Collecting sign-ins", detail: liveCollectionProgressText({ rows: 0 }), origin: "graph", originLabel: MICROSOFT_GRAPH });
+      let detail = liveCollectionProgressText({ rows: 0 });
+      const scopes = [...definitionForResource("signIns").scopes].sort();
+      const log = (level: RunLogLevel, message: string, metadata?: Record<string, unknown>) => console.info("[intune-chat][live-sign-ins]", level, message, metadata ?? "");
+      const collectedAt = new Date().toISOString();
+      try {
+        // Built on the first request, so a sign-in that has to be renewed fails inside the collection, in designed copy.
+        let built: Promise<RunGraphApi> | undefined;
+        const connect = () => (built ??= (async () => this.host.graphFactory ? this.host.graphFactory({ tenantId: tenant.id, scopes, log }) : (await this.host.buildGraph(tenant.id, scopes)).createGraph(log))());
+        const graph: RunGraphApi = {
+          listManagedDevices: async () => (await connect()).listManagedDevices(),
+          retireManagedDevice: async () => { throw new Error("A live sign-in collection makes no writes."); },
+          request: async (request) => (await connect()).request(request),
+        };
+        const pacing = this.reportPacer(tenant.id).pacing(({ retryAfterMs }) => input.steps.update(step, { detail: `${detail}. ${liveCollectionThrottleText(retryAfterMs)}` }));
+        const work = () => collectSignIns({
+          graph, pacing, asked,
+          knownRetentionDays: knownSignInRetentionDays(tenant.entraTier),
+          // Only a verified P1 or P2 tier: a Free or unknown one is never read as the cause of a refusal.
+          ...(tenant.entraTier === "p1" || tenant.entraTier === "p2" ? { entraTier: tenant.entraTier } : {}),
+          ...(input.signal ? { signal: input.signal } : {}),
+          ...(input.stop ? { stop: input.stop.stopSignal } : {}),
+          write: (rows, record) => { store.appendChatAnswerRows({ ...scope, resource: "signIns", rows, record, collectedAt }); },
+          discard: () => store.resetChatAnswerRows(scope),
+          onProgress: (progress) => { detail = liveCollectionProgressText(progress); input.steps.update(step, { detail }); },
+        });
+        const { errorDetail, ...result } = input.stop ? await input.stop.during(work) : await work();
+        const collection: LiveSignInCollection = { ...scope, collectedAt, ...result, ...(asked.openEnded ? { openEnded: true } : {}) };
+        const failed = result.record.stopReason === "licence" || result.record.stopReason === "error";
+        input.steps.finish(step, { status: failed ? "failed" : "completed", detail: liveCoverageText(collection, { exact: result.record.stopReason === null }) });
+        // Graph's or the system's own error text goes to the debug log only, never to the answer or the model.
+        writeChatDebugEntry({ kind: "live-collection", asked, rows: result.rowCount, stopReason: result.record.stopReason, covered: result.record.coveredInterval, ...(errorDetail ? { error: errorDetail } : {}) });
+        return collection;
+      } catch (error) {
+        input.steps.finish(step, { status: "failed" });
+        throw error;
+      }
+    };
+    return {
+      ...(window?.kind === "recent" ? { questionDays: window.days } : {}),
+      // One collection per answer, with one row budget and one deadline: a later read, wider or not, is answered from
+      // it (the read's own interval within what was collected), so no rows behind a shown table are replaced.
+      collect: (asked) => (current ??= run(asked)),
+    };
   }
 
   private buildChatToolContext(tenant: TenantRecord, signal?: AbortSignal): IntuneChatToolContext {
@@ -5067,6 +5141,12 @@ async function packResultSize(input: {
         const execution = await executeIntuneChatTool(probe, "count_cached", params);
         if (input.signal?.aborted) break;
         const record = pin ? withPinnedRows(input.record, { resource, ids: pin.ids }) : input.record;
+        // Sign-ins collected live past the cached window: code writes the answer and its tables, as in the loop.
+        const live = execution.trace.error ? undefined : liveSignInResult(record, "count_cached", params, execution.result);
+        if (live) {
+          writeChatDebugEntry({ kind: "large-result", path: "answer-pack", reason: "live collection", rowCount: live.metadata.rowCount });
+          return { ...result, code: { answer: live.answer(), trace: execution.trace, resource } };
+        }
         const listed = execution.trace.error ? undefined : cacheListResult(record, "count_cached", params, execution.result);
         // A zero or a corrected result needs the model's reading, as in the loop.
         if (listed?.plainList && listed.total > 0 && !listed.corrections) {

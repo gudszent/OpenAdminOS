@@ -189,3 +189,128 @@ export function pinnedChangeLine(input: { resource: string; added: number; gone:
   }
   return parts.length ? parts.join(" ") : undefined;
 }
+
+/** "18 Nov" for a collection boundary, in UTC. */
+export function liveDay(iso: string): string {
+  return new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
+}
+
+/** "6 Dec 12:00 UTC": the cutoff a read that runs until now was counted up to. */
+export function liveTime(iso: string): string {
+  return `${liveDay(iso)} ${new Date(iso).toISOString().slice(11, 16)} UTC`;
+}
+
+/** A live sign-in collection as the answer words it (log-collection.ts). */
+export interface LiveCollectionSummary {
+  record: {
+    askedInterval: { start: string; end: string };
+    coveredInterval: { start: string; end: string } | null;
+    knownRetentionDays: number | null;
+    stopReason: string | null;
+  };
+  rowCount: number;
+  oldestEntry?: string;
+  stopDetail?: string;
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * What a live collection covered, in one or two sentences, for the read
+ * the answer is about. `exact` says the read's own interval lies within
+ * what was collected, so no stop reason applies to it. Retention is stated
+ * only as a verified tier's (P1, P2) and only when the asked whole days
+ * exceed it; otherwise only what Graph returned is worded.
+ */
+export function liveCoverageText(collection: LiveCollectionSummary, read: { exact: boolean; missing?: LiveReadGap }): string {
+  const { record } = collection;
+  const coveredInterval = record.coveredInterval;
+  const covered = coveredInterval && Date.parse(coveredInterval.start) < Date.parse(coveredInterval.end)
+    ? `Interactive sign-ins collected live from ${liveDay(coveredInterval.start)} to ${liveDay(coveredInterval.end)}`
+    : "No interactive sign-ins were collected";
+  // Observed, never assumed: entries that end well inside the collected window.
+  const observed = coveredInterval && collection.oldestEntry && Date.parse(collection.oldestEntry) - Date.parse(coveredInterval.start) > DAY_MS
+    ? ` Graph returned no entries older than ${liveDay(collection.oldestEntry)}.`
+    : "";
+  const askedDays = Math.floor((Date.parse(record.askedInterval.end) - Date.parse(record.askedInterval.start)) / DAY_MS);
+  switch (record.stopReason) {
+    case "retention":
+      return record.knownRetentionDays !== null
+        ? `${covered}. This organization's Microsoft Entra ID P1 or P2 licence keeps sign-in logs for ${record.knownRetentionDays} days; covered ${record.knownRetentionDays} of the ${askedDays} days asked.${observed}`
+        : `${covered}. Microsoft Entra keeps sign-in logs for 30 days at most, so 30 of the ${askedDays} days asked were read.${observed}`;
+    case "licence":
+    case "error":
+      return `${covered}. ${collection.stopDetail ?? ""} Earlier entries were not collected.`.replace(/\s+/g, " ");
+    default:
+      break;
+  }
+  if (read.exact) return `${covered}.${observed}`;
+  // A reused collection that does not reach the read's newer end: only the one collection explains that gap.
+  if (read.missing === "newer" || read.missing === "both") return onceLine(covered, read.missing);
+  switch (record.stopReason) {
+    case "row-budget":
+      return `${covered}. Collection stopped at the 100,000-entry budget; earlier entries were not collected.`;
+    case "time-budget":
+      return `${covered}. Collection stopped at the 5-minute limit; earlier entries were not collected.`;
+    case "stopped":
+      return `${covered}. Collection was stopped; earlier entries were not collected.`;
+    default:
+      // The answer collected once, for a shorter period than this read asks about.
+      return onceLine(covered, read.missing ?? "earlier");
+  }
+}
+
+/** Which end of a read the answer's one collection does not reach. */
+export type LiveReadGap = "earlier" | "newer" | "both";
+
+function onceLine(covered: string, missing: LiveReadGap): string {
+  const which = missing === "both" ? "earlier and newer" : missing;
+  return `${covered}. Sign-ins are collected once per answer; ${which} entries were not collected for this one. Ask again to cover the longer period.`;
+}
+
+/**
+ * The answer to a count or list over live sign-ins, written by code for
+ * every provider (a live result is large whatever its size). It holds no
+ * row value: group values and rows are in the tables. `span` is the read's
+ * own interval within what was collected, the window the count is over; a
+ * count that is not exact is "at least" over that span, never the asked
+ * period's total.
+ */
+export function liveCountAnswer(input: {
+  collection: LiveCollectionSummary;
+  /** The filters in words, without the time window, "" for none. */
+  conditions: string;
+  total: number;
+  span: { start: string; end: string } | null;
+  exact: boolean;
+  /** The read runs until now: its span ends at a fixed cutoff, the collection's covered end, said as a time. */
+  cutoff?: boolean;
+  /** Which end of the read the collection does not reach, when it is not exact. */
+  missing?: LiveReadGap;
+  /** "The table lists them.", "The breakdown by status.errorCode is in the table.", or why no table was attached. */
+  tableLine?: string;
+}): string {
+  const { collection, conditions, total, span, exact } = input;
+  const failed = collection.record.stopReason === "licence" || collection.record.stopReason === "error";
+  // Refused or failed before any entry: the reason is the answer.
+  if (collection.rowCount === 0 && failed) {
+    return `The sign-ins for this question could not be collected.${collection.stopDetail ? ` ${collection.stopDetail}` : ""}`;
+  }
+  // Nothing of the read's own interval was collected (a Stop or the time limit first, or a read wholly before the
+  // collected part): the reason is said with it.
+  if (!span) return `The sign-ins for this question were not collected. ${liveCoverageText(collection, { exact: false })}`;
+  // A read that runs until now states the cutoff time; an explicit end within a day states its time too.
+  const midnight = span.end.slice(11, 23) === "00:00:00.000";
+  const window = input.cutoff ? ` from ${liveDay(span.start)} up to ${liveTime(span.end)}` : ` from ${liveDay(span.start)} to ${midnight ? liveDay(span.end) : liveTime(span.end)}`;
+  const count = total.toLocaleString("en-US");
+  const noun = total === 1 ? "interactive sign-in" : "interactive sign-ins";
+  const lead = total === 0
+    ? exact
+      ? `No interactive sign-ins${conditions ? ` match ${conditions}` : " were recorded"}${window}.`
+      : conditions ? `None of the interactive sign-ins collected${window} match ${conditions}.` : `No interactive sign-ins were collected${window}.`
+    : `${exact ? "" : "At least "}${count} ${noun}${conditions ? ` match ${conditions}` : ""}${window}.`;
+  const lines = [lead, liveCoverageText(collection, { exact, ...(input.missing ? { missing: input.missing } : {}) })];
+  if (input.tableLine) lines.push(input.tableLine);
+  if (total > 0) lines.push("These rows were not sent to the model. To have them analysed, ask for that separately.");
+  return lines.join("\n\n");
+}

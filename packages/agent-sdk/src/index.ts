@@ -1529,6 +1529,12 @@ export interface IntuneChatAgentSuggestion {
 
 export interface ChatDataTable {
   partial?: boolean;
+  /**
+   * Set when the rows were collected live from Microsoft Graph for this one
+   * answer instead of read from the cache: what the collection covered and,
+   * when it stopped early, why. The table then reads "collected", not "cached".
+   */
+  liveCoverage?: string;
   resource: GraphCacheResourceKind;
   filters: string;
   totalCount: number;
@@ -2810,6 +2816,8 @@ export interface LocalDataSummary {
   chatConversationCount: number;
   chatMessageCount: number;
   chatToolCallCount: number;
+  /** Sign-in rows collected live for Chat answers, kept 24 hours at most (SPEC "Large results, live sign-ins and follow-ups"). */
+  chatAnswerRowCount: number;
   graphRowCount: number;
   graphCacheStatusCount: number;
   learningEventCount: number;

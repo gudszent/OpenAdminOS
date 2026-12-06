@@ -2752,6 +2752,17 @@ it("expands an attached list and exports all rows as safe CSV", async () => {
   expect(lines[1]).toContain("'=1+1");
 });
 
+it("labels a table of live-collected sign-ins as collected and says what the collection covered", () => {
+  renderWithAppState(<ChatAnswerTable table={{
+    resource: "signIns", filters: "Interactive sign-ins where status.errorCode neq 0", totalCount: 1,
+    columns: ["id"], rows: [["signin-1"]], refreshedAt: "2026-12-06T10:00:00.000Z", partial: true,
+    liveCoverage: "Interactive sign-ins collected live from 12 Nov to 6 Dec. Collection was stopped; earlier entries were not collected.",
+  }} />);
+  expect(screen.getByRole("button", { name: /1 rows · signIns · collected / })).toBeVisible();
+  expect(screen.getByText(/Collection was stopped; earlier entries were not collected\./)).toBeVisible();
+  expect(screen.queryByText(/Partial cache/)).not.toBeInTheDocument();
+});
+
 it("exports 10,000 cached rows beyond the general text-file size limit", async () => {
   const saveTextFile = vi.fn().mockResolvedValue({ canceled: false });
   const rows = Array.from({ length: 10_000 }, (_, index) => [`app-${index}`, "x".repeat(220)]);

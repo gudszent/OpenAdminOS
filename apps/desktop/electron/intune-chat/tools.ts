@@ -6,6 +6,7 @@ import type { WebSearch, WebSearchResult } from "./web-search.js";
 import { randomUUID } from "node:crypto";
 
 import type {
+  ChatDataTable,
   DriftTimelineInput,
   DriftTimelineResult,
   GraphCacheRefreshResourceResult,
@@ -44,6 +45,9 @@ import {
   type IntelligenceSqliteStore,
 } from "./sqlite-store.js";
 import type { ChatListing } from "./structured-question.js";
+import { liveCountAnswer, liveCoverageText, liveDay, type LiveReadGap } from "./count-answer.js";
+import { LONGEST_SIGN_IN_RETENTION_DAYS, type LiveSignInCollection } from "./log-collection.js";
+import type { LargeResultMetadata } from "./result-size.js";
 
 class InvalidCacheQueryError extends Error {}
 
@@ -694,7 +698,20 @@ export interface SophosChatContext {
   read(tool: SophosReadTool, params: unknown, signal?: AbortSignal): Promise<unknown>;
 }
 
+/**
+ * Collects sign-ins live for this answer when a cache read asks for a
+ * window the cache does not hold (SPEC "Large results, live sign-ins and
+ * follow-ups"). Chat answers only; never set for voice or the gateway.
+ */
+export interface LiveSignInCollector {
+  /** The question's own day window ("in the last 30 days"), when it gives one. */
+  questionDays?: number;
+  /** Collects the asked interval into the answer's temporary store, or reuses this answer's collection when it holds it. */
+  collect(asked: LiveSignInAsk): Promise<LiveSignInCollection>;
+}
+
 export interface IntuneChatToolContext {
+  liveSignIns?: LiveSignInCollector;
   noteCacheList?: () => void;
   /** Rows the answer may show: a whole count_cached list or table, or a query_cache page. A later "these" pins them. */
   noteListing?: (listing: ChatListing) => void;
@@ -1140,11 +1157,16 @@ function executeToolUnchecked(
     case "list_cached_resources":
       return Promise.resolve(listCachedResources(ctx, params));
     case "query_cache":
-      ctx.noteCacheList?.();
-      return Promise.resolve(queryCache(ctx, params));
-    case "count_cached":
+    case "count_cached": {
+      const asked = liveSignInAsk(ctx, params);
+      if (asked) return liveSignInRead(ctx, tool, params, asked);
+      if (tool === "query_cache") {
+        ctx.noteCacheList?.();
+        return Promise.resolve(queryCache(ctx, params));
+      }
       if ((params as { list?: unknown } | null)?.list === true) ctx.noteCacheList?.();
       return Promise.resolve(countCached(ctx, params));
+    }
     case "find_graph_endpoint":
       return Promise.resolve(findGraphEndpoint(ctx, params));
     case "graph_get":
@@ -1868,6 +1890,173 @@ function countCached(ctx: IntuneChatToolContext, params: unknown): unknown {
     ...widerTextMatches(ctx, resource, filters, counted.total),
     note: note ?? [valueHint?.text, missingValuesNote(missingValues), "Counts cover every cached row of this resource. State these numbers; do not count rows yourself. If they answer the admin's question, return the final answer now."].filter(Boolean).join(" "),
     ...(listed ? { returnedRows: listed.length, rows: listed } : { returnedRows: 0 }),
+  };
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** What a sign-in read asks to collect; openEnded when it runs until now, with no upper bound of its own. */
+export interface LiveSignInAsk {
+  start: string;
+  end: string;
+  openEnded?: boolean;
+}
+
+/**
+ * A sign-in read's own createdDateTime bounds, as its filters parse: the
+ * latest lower and the earliest upper bound. The upper bound a day window
+ * ("withinLastDays") generates at parse time (RECENT_WINDOW_ENDS) is no
+ * bound of the read's own: without an explicit one, the read runs until
+ * now. An explicit bound written next to a day window is kept.
+ */
+function readWindow(filters: readonly GraphCacheQueryPredicate[] | undefined): { lower?: number; upper?: number } {
+  const bound = (ops: readonly string[]) => (filters ?? [])
+    .filter((filter) => filter.field === "createdDateTime" && ops.includes(filter.op) && typeof filter.value === "string" && !RECENT_WINDOW_ENDS.has(filter))
+    .map((filter) => Date.parse(filter.value as string))
+    .filter(Number.isFinite);
+  const lowers = bound(["gte", "gt"]);
+  const uppers = bound(["lte", "lt"]);
+  return { ...(lowers.length ? { lower: Math.max(...lowers) } : {}), ...(uppers.length ? { upper: Math.min(...uppers) } : {}) };
+}
+
+/**
+ * The interval a sign-in read collects when it reaches past the cached
+ * window: from its createdDateTime lower bound or the question's day
+ * window, whichever is earlier, to now (or to its upper bound when the
+ * question gives no window). A read with only an upper bound before the
+ * cache window, whose rows the cache holds none of, collects back to the
+ * 30-day limit; an upper bound inside the cache window stays a cache read,
+ * with the cache's window sentence. Undefined for any read the cache
+ * answers, and for a follow-up pinned to an earlier list.
+ */
+function liveSignInAsk(ctx: IntuneChatToolContext, params: unknown): LiveSignInAsk | undefined {
+  if (!ctx.liveSignIns || ctx.pinnedRows?.resource === "signIns") return undefined;
+  if (!params || typeof params !== "object" || (params as { resource?: unknown }).resource !== "signIns") return undefined;
+  let filters: GraphCacheQueryPredicate[] | undefined;
+  // A read that does not parse is refused by the cache tool with its usual hints.
+  try { filters = listItemFilters(ctx, "signIns", filtersParam(params)); } catch { return undefined; }
+  const now = Date.now();
+  const { lower, upper } = readWindow(filters);
+  const questionStart = ctx.liveSignIns.questionDays ? now - ctx.liveSignIns.questionDays * DAY_MS : undefined;
+  const snapshot = ctx.store.getGraphCacheStatus(ctx.tenantId, [definitionForResource("signIns")])[0];
+  const cacheStart = (snapshot?.refreshedAt ? Date.parse(snapshot.refreshedAt) : now) - GRAPH_CACHE_LOG_WINDOW_DAYS * DAY_MS;
+  const lowers = [lower, questionStart].filter((value): value is number => value !== undefined);
+  let start = lowers.length ? Math.min(...lowers) : undefined;
+  if (start === undefined) {
+    if (upper === undefined || upper >= cacheStart) return undefined;
+    start = now - LONGEST_SIGN_IN_RETENTION_DAYS * DAY_MS;
+  }
+  if (start >= cacheStart) return undefined;
+  const openEnded = questionStart !== undefined || upper === undefined || upper >= now;
+  const end = openEnded ? now : upper;
+  if (end <= start) return undefined;
+  return { start: new Date(start).toISOString(), end: new Date(end).toISOString(), ...(openEnded ? { openEnded: true } : {}) };
+}
+
+/**
+ * A count_cached or query_cache read on sign-ins past the cached window:
+ * the host collects (once per answer) and counts with the read's own
+ * filters, within the read's own interval intersected with what was
+ * collected. The result holds counts, coverage and field names only, no
+ * row value; liveSignInResult writes the answer and the tables.
+ */
+async function liveSignInRead(ctx: IntuneChatToolContext, tool: "query_cache" | "count_cached", params: unknown, asked: LiveSignInAsk): Promise<unknown> {
+  // The read is checked as the cache tool checks it, with nothing attached, noted or pinned.
+  const { attachTable: _attach, noteCacheList: _list, noteListing: _listing, forgetListing: _forget, noteTableOmission: _omission, liveSignIns: _live, ...quiet } = ctx;
+  if (tool === "count_cached") countCached(quiet, params); else queryCache(quiet, params);
+  const collection = await ctx.liveSignIns!.collect(asked);
+  const record = params as Record<string, unknown>;
+  const filters = listItemFilters(ctx, "signIns", filtersParam(params));
+  const groupBy = tool !== "count_cached" || record.groupBy === undefined ? [] : typeof record.groupBy === "string" ? [record.groupBy] : record.groupBy as string[];
+  const covered = collection.record.coveredInterval;
+  const { lower, upper } = readWindow(filters);
+  // The read's own interval: its bounds, or, without a lower bound, the interval it asked to collect.
+  const readStart = lower ?? Date.parse(asked.start);
+  const span = covered && Date.parse(covered.start) < Date.parse(covered.end)
+    ? { start: new Date(Math.max(readStart, Date.parse(covered.start))).toISOString(), end: new Date(Math.min(upper ?? Number.POSITIVE_INFINITY, Date.parse(covered.end))).toISOString() }
+    : null;
+  const window = span && Date.parse(span.start) <= Date.parse(span.end) ? span : null;
+  // Exact only when what was collected holds both ends of the read: back to its start (or to the 30-day limit, beyond
+  // which Entra keeps nothing), and up to its end. An explicit upper bound is compared with the covered end as it is.
+  // A read that runs until now is read up to a fixed cutoff, the covered end, which the answer states; it is exact only
+  // on a collection that itself ran until its own ask time, never on one that ended earlier.
+  const openEnded = upper === undefined;
+  const reachesStart = covered !== null && (readStart >= Date.parse(covered.start) || collection.reachedRetentionLimit);
+  const reachesEnd = covered !== null && (openEnded ? collection.openEnded === true : upper <= Date.parse(covered.end));
+  const exact = Boolean(window && reachesStart && reachesEnd);
+  const missing: LiveReadGap | undefined = exact ? undefined : !reachesEnd ? (reachesStart ? "newer" : "both") : "earlier";
+  const spanFilters: GraphCacheQueryPredicate[] = window ? [{ field: "createdDateTime", op: "gte", value: window.start }, { field: "createdDateTime", op: "lte", value: window.end }] : [];
+  const counted = window ? ctx.store.countChatAnswerRows({ tenantId: ctx.tenantId, conversationId: collection.conversationId, messageId: collection.messageId, filters: [...(filters ?? []), ...spanFilters] }) : { total: 0 };
+  if (!counted) throw new Error("The sign-ins collected for this answer were removed before they could be counted. Ask the question again to collect them.");
+  const worded = filters?.filter((filter) => filter.field !== "createdDateTime") ?? [];
+  const conditions = worded.length ? describeCacheFilters(worded) : "";
+  return {
+    resource: "signIns",
+    live: { ...collection, list: tool === "query_cache" || record.list === true, groupBy, span: window, cutoff: openEnded, countFilters: [...(filters ?? []), ...spanFilters], ...(missing ? { missing } : {}) },
+    coverage: liveCoverageText(collection, { exact, ...(missing ? { missing } : {}) }),
+    totalCount: counted.total,
+    // A count that is not exact is "at least" over its window.
+    exact,
+    complete: exact,
+    fieldNames: pathForResource("signIns").select ?? [],
+    queryDescription: `${tool} on signIns collected live${conditions ? ` where ${conditions}` : ", no filter"}${window ? ` from ${window.start} ${openEnded ? "up to" : "to"} ${window.end}` : ""}`,
+    note: "The host collected these sign-ins live and shows them in a table; the rows are not in this prompt. State totalCount and the coverage, and do not name or describe rows.",
+  };
+}
+
+/** A live sign-in read as the loop and the answer pack report it: metadata for the model, and the code-written answer. */
+export interface LiveSignInAnswer {
+  metadata: LargeResultMetadata;
+  /** The admin stopped the collection: the turn ends with this answer. */
+  stopped: boolean;
+  /** Attaches the rows or the breakdown as tables and returns the answer; no row value is in it. */
+  answer(): string;
+}
+
+/** The answer to a live sign-in read, or undefined for any other result. */
+export function liveSignInResult(ctx: IntuneChatToolContext, tool: string, params: unknown, result: unknown): LiveSignInAnswer | undefined {
+  if (tool !== "query_cache" && tool !== "count_cached") return undefined;
+  if (!result || typeof result !== "object" || !("live" in result)) return undefined;
+  const read = result as { live: LiveSignInCollection & { list: boolean; groupBy: string[]; span: { start: string; end: string } | null; countFilters: GraphCacheQueryPredicate[]; cutoff: boolean; missing?: LiveReadGap }; totalCount: number; exact: boolean; coverage: string; fieldNames: string[]; queryDescription: string };
+  const collection = read.live;
+  let filters: GraphCacheQueryPredicate[] | undefined;
+  try { filters = listItemFilters(ctx, "signIns", filtersParam(params)); } catch { return undefined; }
+  // The time window is said as the span ("from 6 Nov to 6 Dec"), not as raw timestamps.
+  const worded = filters?.filter((filter) => filter.field !== "createdDateTime") ?? [];
+  const conditions = worded.length ? describeCacheFilters(worded) : "";
+  const metadata: LargeResultMetadata = { rowCount: read.totalCount, complete: read.exact, coverage: read.coverage, fieldNames: read.fieldNames, queryDescription: read.queryDescription };
+  const source = { tenantId: ctx.tenantId, conversationId: collection.conversationId, messageId: collection.messageId, filters: collection.countFilters };
+  const span = collection.span;
+  const caption = `Interactive sign-ins${conditions ? ` where ${conditions}` : ""}${span ? `, ${liveDay(span.start)} to ${liveDay(span.end)}` : ""}`;
+  const table = (built: ChatDataTable | undefined): boolean => Boolean(built && ctx.attachTable?.({ ...built, partial: !read.exact, liveCoverage: read.coverage }) !== false);
+  return {
+    metadata,
+    stopped: collection.record.stopReason === "stopped",
+    answer() {
+      const total = read.totalCount;
+      let tableLine: string | undefined;
+      if (total > 0 && collection.list) {
+        let attached = false;
+        if (total <= CHAT_TABLE_ROW_CAP && ctx.attachTable) {
+          const rows = ctx.store.countChatAnswerRows({ ...source, listLimit: total })?.rows ?? [];
+          attached = table(chatCacheTable("signIns", caption, collection.collectedAt, rows, !read.exact));
+        }
+        tableLine = attached ? "The table lists them."
+          : total > CHAT_TABLE_ROW_CAP ? `Chat can list up to ${CHAT_TABLE_ROW_CAP.toLocaleString("en-US")} rows in a table, so they are not listed; narrow the question to see them.`
+            : "The full list exceeds the table limits for this answer; narrow the question to see it.";
+      }
+      if (total > 0 && collection.groupBy.length) {
+        const counted = ctx.store.countChatAnswerRows({ ...source, groupBy: collection.groupBy });
+        const shown = collection.groupBy.filter((field) => {
+          const buckets = Object.entries(counted?.groups[field] ?? {}).sort((a, b) => b[1] - a[1]);
+          return table({ resource: "signIns", filters: `${caption}, by ${field}`, refreshedAt: collection.collectedAt, totalCount: buckets.length, columns: [field, "Sign-ins"], rows: buckets.map(([value, rows]) => [value, String(rows)]) });
+        });
+        if (shown.length) tableLine = [tableLine, `The breakdown by ${shown.join(" and by ")} is in the table${shown.length > 1 ? "s" : ""}.`].filter(Boolean).join(" ");
+      }
+      // The rows were never shown to the model or pinned by cache id: a later "these" re-reads.
+      ctx.forgetListing?.("signIns");
+      return liveCountAnswer({ collection, conditions, total, span, exact: read.exact, cutoff: collection.cutoff, ...(collection.missing ? { missing: collection.missing } : {}), ...(tableLine ? { tableLine } : {}) });
+    },
   };
 }
 

@@ -891,3 +891,16 @@ export function relabelUnverifiedLearn(answer: string, learnCalled: boolean): st
     },
   )).join("");
 }
+
+/** The live step's detail while sign-ins are collected: "Collecting sign-ins: 12,400 entries back to 18 Nov". */
+export function liveCollectionProgressText(progress: { rows: number; oldestEntry?: string }): string {
+  const back = progress.oldestEntry
+    ? ` back to ${new Date(progress.oldestEntry).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" })}`
+    : "";
+  return `Collecting sign-ins: ${progress.rows.toLocaleString("en-US")} ${progress.rows === 1 ? "entry" : "entries"}${back}`;
+}
+
+/** The live step's detail while Microsoft's reporting limit holds requests back. */
+export function liveCollectionThrottleText(retryAfterMs: number): string {
+  return `Microsoft is limiting requests; waiting ${Math.max(1, Math.ceil(retryAfterMs / 1000))} s`;
+}

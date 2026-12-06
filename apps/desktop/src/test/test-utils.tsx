@@ -969,6 +969,7 @@ function createLocalDataSummary(
     chatConversationCount: 0,
     chatMessageCount: 0,
     chatToolCallCount: 0,
+    chatAnswerRowCount: 0,
     graphRowCount: 0,
     graphCacheStatusCount: 0,
     learningEventCount: 0,

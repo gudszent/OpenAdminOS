@@ -21,7 +21,7 @@ import type {
 import { GRAPH_CACHE_RESOURCES, asksAboutMicrosoftRoadmap, asksHowTo, pathForResource, resolveQuestionKind } from "./planner.js";
 import { buildIntuneChatSystemPrompt } from "../state-helpers.js";
 import { fenceTenantData, HostedRedactionResidueError, reasoningWithoutAnswerInChain, resolveContextWindow, stripTenantDataFences } from "@openadminos/runtime";
-import { cacheListResult, missingOptionalFieldNote, tenantDataSourceForTool } from "./tools.js";
+import { cacheCallWhere, cacheListResult, liveSignInResult, missingOptionalFieldNote, tenantDataSourceForTool } from "./tools.js";
 import { estimateRowTokens, largeResultAnswer, largeResultObservation, resultRowTokenLimit, resultSize } from "./result-size.js";
 import { writeMcpQuery } from "./mcp-query-writer.js";
 import { writeChatDebugEntry } from "./debug-log.js";
@@ -136,6 +136,16 @@ const EVIDENCE_TOOLS = new Set<string>([
  * all. A refreshed snapshot with zero rows is evidence: it is what
  * "the tenant has none" may be concluded from, with coverage noted.
  */
+/**
+ * A live sign-in read whose collection covered part of the asked interval.
+ * A refused or failed collection read nothing: the lookup stays pending,
+ * and the unchecked-answer guard applies.
+ */
+function liveCollected(result: unknown): boolean {
+  const live = (result as { live?: { record?: { coveredInterval?: unknown; stopReason?: unknown } } } | null | undefined)?.live;
+  return Boolean(live?.record?.coveredInterval) && live?.record?.stopReason !== "licence" && live?.record?.stopReason !== "error";
+}
+
 function isEvidenceResult(tool: string, result: unknown): boolean {
   if (!EVIDENCE_TOOLS.has(tool as never)) return false;
   if (tool !== "query_cache" && tool !== "count_cached") return true;
@@ -145,6 +155,8 @@ function isEvidenceResult(tool: string, result: unknown): boolean {
     snapshot?: { refreshedAt?: unknown } | null;
   };
   if (typeof record.returnedRows === "number" && record.returnedRows > 0) return true;
+  // Sign-ins collected live for the answer are read tenant data, when the collection covered something.
+  if (liveCollected(record)) return true;
   return typeof record.snapshot?.refreshedAt === "string" && record.snapshot.refreshedAt.length > 0;
 }
 const DEFAULT_OBSERVATION_CHAR_BUDGET = 36_000;
@@ -1029,8 +1041,9 @@ export async function runAgenticChat(
       if (execution.trace.error) invalidQueries.set(GRAPH_CACHE_RESOURCES.some(entry => entry.resource === resource) ? resource : 'unknown', execution.trace.error);
       // Only a read of a refreshed cache is evidence: a retry that found nothing cached (no refreshed snapshot, or
       // "cached": false) leaves the failed lookup pending.
+      // A live sign-in collection that covered something is evidence too.
       else if ((execution.result as { cached?: unknown; snapshot?: { refreshedAt?: string } } | undefined)?.cached !== false
-        && Boolean((execution.result as { snapshot?: { refreshedAt?: string } } | undefined)?.snapshot?.refreshedAt)) {
+        && (Boolean((execution.result as { snapshot?: { refreshedAt?: string } } | undefined)?.snapshot?.refreshedAt) || liveCollected(execution.result))) {
         invalidQueries.delete(resource); invalidQueries.delete('unknown');
         const graphKey = `graph:${pathForResource(resource as GraphCacheResourceKind).path}`;
         const result = execution.result as { availableFields?: string[]; snapshot?: { refreshedAt?: string; lastError?: string } };
@@ -1080,7 +1093,27 @@ export async function runAgenticChat(
     // A large or incomplete list result is reported by code for every provider: the model reads its metadata only,
     // and the table goes to the message's table data (SPEC "Large results", decided 2026-12-06; rules in result-size.ts).
     let large = false;
-    const listed = !input.voice && !execution.trace.error ? cacheListResult(input.tools, action.tool, action.params, execution.result) : undefined;
+    // Sign-ins collected live past the cached window are large whatever their size: code writes the answer and the
+    // tables from the answer's temporary rows, and the model reads metadata only (SPEC "30-day sign-ins").
+    const live = !input.voice && !execution.trace.error ? liveSignInResult(input.tools, action.tool, action.params, execution.result) : undefined;
+    if (live) {
+      large = true;
+      largeReads.add("signIns");
+      observed = largeResultObservation(live.metadata);
+      // Rule (a) of the large-result rule: code answers only a call that covers the question. Stop is the exception:
+      // the admin ended the collection, so the turn ends with what it covered and no further model call.
+      const where = cacheCallWhere((action.params ?? {}) as Record<string, unknown>);
+      const coverage = where ? callCoverage(input, input.adminQuestion ?? input.question, "signIns", { where }) : undefined;
+      const covered = Boolean(coverage?.covered && !coverage.drop?.length && !coverage.sameAs?.length && !coverage.rank);
+      writeChatDebugEntry({ kind: "large-result", iteration, reason: live.stopped ? "live collection stopped" : "live collection", covered, rowCount: live.metadata.rowCount });
+      if (live.stopped || (covered && invalidQueries.size === 0 && [...required].every(id => attemptedServers.has(id)))) {
+        // Code writes the answer and attaches its tables only when the turn ends with it.
+        return { ok: true, answer: live.answer(), toolTrace, iterations: iteration, ...(responseModel ? { model: responseModel } : {}), documentationSources: [], followUps: [] };
+      }
+      // The model answers: it reads the metadata, and no table of these rows is shown.
+      input.tools.forgetListing?.("signIns");
+    }
+    const listed = !live && !input.voice && !execution.trace.error ? cacheListResult(input.tools, action.tool, action.params, execution.result) : undefined;
     if (listed) {
       // After a large verdict, no later list read of that resource in this run reaches the model with rows, in any
       // shape or with any conditions (sorted, paged, grouped, rewritten, wider or narrower).

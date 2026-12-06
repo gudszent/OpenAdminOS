@@ -1602,7 +1602,9 @@ export function ChatSettingsSection() {
     cacheStatus?.resources.reduce((total, resource) => total + resource.rows, 0) ??
     0;
   const chatHistoryLabel = localDataSummary
-    ? `${localDataSummary.chatConversationCount.toLocaleString()} conversations · ${localDataSummary.chatMessageCount.toLocaleString()} messages`
+    ? `${localDataSummary.chatConversationCount.toLocaleString()} conversations · ${localDataSummary.chatMessageCount.toLocaleString()} messages${
+      // Live sign-ins collected for answers: removed with their conversation or after 24 hours.
+      localDataSummary.chatAnswerRowCount > 0 ? ` · ${localDataSummary.chatAnswerRowCount.toLocaleString()} collected sign-in rows, kept 24 hours` : ""}`
     : "Loading";
   const graphCacheLabel = activeTenant
     ? `${activeTenantCacheRows.toLocaleString()} rows for ${activeTenant.displayName}`

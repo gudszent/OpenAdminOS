@@ -4884,7 +4884,8 @@ export function ChatAnswerTable({ table }: { table: NonNullable<IntuneChatMessag
   const [exportError, setExportError] = useState<string>();
   const refreshedAt = formatCacheRefreshTime(table.refreshedAt, { locale: "en-GB", timeZone: "UTC" });
   const freshness = refreshedAt === "before the last write" ? refreshedAt : `${refreshedAt ?? table.refreshedAt} UTC`;
-  const heading = `${table.totalCount.toLocaleString()} rows · ${table.resource} · cached ${freshness}`;
+  // Live sign-ins were collected for this answer, not read from the cache.
+  const heading = `${table.totalCount.toLocaleString()} rows · ${table.resource} · ${table.liveCoverage ? "collected" : "cached"} ${freshness}`;
   const columns = useMemo(() => table.columns.map((header, index) => ({
     id: header, header, render: ({ cells }: { cells: string[] }) => cells[index],
   })), [table.columns]);
@@ -4914,7 +4915,9 @@ export function ChatAnswerTable({ table }: { table: NonNullable<IntuneChatMessag
           Export CSV
         </button>
       </div>
-      {table.partial ? <p className="mt-2 text-xs text-[var(--color-text-muted)]">Partial cache. Results cover the cached rows.</p> : null}
+      {table.liveCoverage
+        ? <p className="mt-2 text-xs text-[var(--color-text-muted)]">{table.liveCoverage}</p>
+        : table.partial ? <p className="mt-2 text-xs text-[var(--color-text-muted)]">Partial cache. Results cover the cached rows.</p> : null}
       {exportError ? <p role="alert" className="mt-2 text-sm">{exportError}</p> : null}
       {expanded ? (
         <>

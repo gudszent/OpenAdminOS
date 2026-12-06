@@ -1,0 +1,317 @@
+import { errorIsGraphSignInRejection, graphAccessDenialFromError, type DetectedEntraTier, type GraphRequestPacing, type RunGraphApi } from "@openadminos/agent-sdk";
+
+import { graphCacheRequestFromNextLink, unwrapGraphCollectionPage, type GraphCacheRequestPage } from "../state-helpers.js";
+import { pathForResource } from "./planner.js";
+import { CHAT_ANSWER_ROW_LIMIT, type ChatAnswerCollectionRecord } from "./sqlite-store.js";
+
+/**
+ * Live sign-in collection for one Chat answer whose window passes the
+ * cached 7 days (SPEC "Large results, live sign-ins and follow-ups",
+ * decided 2026-12-06). Paged `/beta/auditLogs/signIns` reads with the
+ * existing AuditLog.Read.All scope, in one-day createdDateTime slices,
+ * newest first, so the covered window is contiguous from the newest entry.
+ * Every row goes to the answer's temporary store (chat_answer_rows); the
+ * cache tables are never written.
+ *
+ * Graph behaviour relied on (Microsoft Learn, "List signIns", beta, read
+ * 2026-12-06): without a signInEventTypes filter only interactive sign-ins
+ * are returned; the page size is at most 1,000; the list is newest first
+ * and accepts $orderby=createdDateTime desc; a createdDateTime ge/le range
+ * is the documented filter; @odata.nextLink continues a page. Retention
+ * ("Microsoft Entra data retention"): sign-ins are kept 7 days on Entra ID
+ * Free and 30 days on P1 and P2.
+ */
+
+/** Per answer: at most 5 minutes of collection, pacer waits included. */
+export const LIVE_COLLECTION_TIME_LIMIT_MS = 5 * 60 * 1000;
+/** The longest sign-in retention Microsoft Entra offers (P1 and P2); no collection reads further back. */
+export const LONGEST_SIGN_IN_RETENTION_DAYS = 30;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Why a collection ended before covering the asked interval; null in the record means it covered it. */
+export type LiveStopReason = "row-budget" | "time-budget" | "stopped" | "retention" | "licence" | "error";
+
+/**
+ * Sign-in log retention the detected tier verifies (P1 and P2: 30 days), or
+ * null. A Free or unknown tier is not stated as a retention (owner decision,
+ * 2026-12-06): the collection reads at most 30 days and words only what
+ * Graph returned.
+ */
+export function knownSignInRetentionDays(tier: DetectedEntraTier | undefined): number | null {
+  return tier === "p1" || tier === "p2" ? 30 : null;
+}
+
+/** One answer's collection, as the tools read it back. */
+export interface LiveSignInCollection {
+  conversationId: string;
+  messageId: string;
+  /** When the collection ran: the table's time. */
+  collectedAt: string;
+  record: ChatAnswerCollectionRecord;
+  rowCount: number;
+  /** The oldest createdDateTime collected. */
+  oldestEntry?: string;
+  /** Code-written text for a licence refusal or an error stop; never Graph's or the system's own text. */
+  stopDetail?: string;
+  /** The collection read back to the 30-day limit: nothing older can be in Microsoft Entra. */
+  reachedRetentionLimit: boolean;
+  /** The collection ran up to its own ask time (no upper bound): its covered end is the cutoff "now" was read up to. */
+  openEnded?: boolean;
+}
+
+/** What a collection run reports while it reads. */
+export interface LiveCollectionProgress {
+  rows: number;
+  oldestEntry?: string;
+}
+
+export interface CollectSignInsInput {
+  graph: RunGraphApi;
+  /** The tenant's reporting-API pacer, shared with cache refresh. */
+  pacing?: GraphRequestPacing;
+  asked: { start: string; end: string };
+  knownRetentionDays: number | null;
+  entraTier?: DetectedEntraTier;
+  /** A hard stop (the turn or the organization closing): the collection discards its rows and rejects. */
+  signal?: AbortSignal;
+  /** The admin's Stop: the collection ends and keeps what it covered. */
+  stop?: AbortSignal;
+  now?: () => number;
+  rowLimit?: number;
+  timeLimitMs?: number;
+  /** Appends rows (possibly none) and saves the record; called before the first request and after every page. */
+  write(rows: unknown[], record: ChatAnswerCollectionRecord): void;
+  /** Removes what was written, so no record that claims a full collection is left behind. */
+  discard?(): void;
+  onProgress?(progress: LiveCollectionProgress): void;
+}
+
+export interface CollectSignInsResult {
+  record: ChatAnswerCollectionRecord;
+  rowCount: number;
+  oldestEntry?: string;
+  stopDetail?: string;
+  reachedRetentionLimit: boolean;
+  /** The raw error, for the debug log only. */
+  errorDetail?: string;
+}
+
+/** Graph's form of an instant in a $filter: whole seconds, UTC. */
+function filterTime(ms: number): string {
+  return new Date(Math.floor(ms / 1000) * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+class AnswerStoreError extends Error {}
+
+/**
+ * The designed copy for a collection that ended on an error, by class:
+ * licence, other 403, rejected sign-in, timeout, network, Graph service
+ * error, throttling that did not end, the local store, anything else.
+ */
+export function liveCollectionErrorCopy(error: unknown, entraTier?: DetectedEntraTier): { reason: "licence" | "error"; copy: string } {
+  // Only a verified P1 or P2 tier is passed on. A Free or unknown tier is never read as the cause of a 403 (owner
+  // decision, 2026-12-06): licence versus another refusal is then decided from Graph's own error code alone.
+  const tier: DetectedEntraTier = entraTier === "p1" || entraTier === "p2" ? entraTier : "unknown";
+  const denial = graphAccessDenialFromError(error, { path: "/auditLogs/signIns", entraTier: tier });
+  if (denial?.cause === "missing-licence") {
+    return { reason: "licence", copy: `This organization's licence does not include sign-in logs through Microsoft Graph; they need Microsoft Entra ID P1 or P2. ${denial.recovery}` };
+  }
+  if (denial) return { reason: "error", copy: `Microsoft Graph refused access to the sign-in logs (HTTP 403). ${denial.recovery}` };
+  if (error instanceof AnswerStoreError) return { reason: "error", copy: "The collected sign-ins could not be saved on this device. Check the free disk space, then ask again." };
+  // A rejected token, and MSAL finding no valid account or refresh token ("... Reconnect the tenant.").
+  if (errorIsGraphSignInRejection(error) || /\bReconnect the tenant\.\s*$/.test(error instanceof Error ? error.message : String(error))) return { reason: "error", copy: "Microsoft rejected this organization's sign-in. Reconnect the organization, then ask again." };
+  const message = error instanceof Error ? error.message : String(error);
+  if (/^Graph request timed out after /.test(message)) return { reason: "error", copy: "Microsoft Graph did not answer in time. Try again in a few minutes." };
+  if (/^Graph request failed \(/.test(message)) return { reason: "error", copy: "Microsoft Graph could not be reached. Check the network connection, then ask again." };
+  const status = /^Graph responded with HTTP (\d{3})\b/.exec(message)?.[1];
+  if (status === "429") return { reason: "error", copy: "Microsoft kept limiting requests. Try again in a few minutes." };
+  if (status?.startsWith("5")) return { reason: "error", copy: `Microsoft Graph had a service error (HTTP ${status}). Try again in a few minutes.` };
+  return { reason: "error", copy: "Collection stopped on an error OpenAdminOS does not recognise. The Chat debug log has the details; ask again to retry." };
+}
+
+export async function collectSignIns(input: CollectSignInsInput): Promise<CollectSignInsResult> {
+  const now = input.now ?? Date.now;
+  const rowLimit = input.rowLimit ?? CHAT_ANSWER_ROW_LIMIT;
+  const timeLimit = input.timeLimitMs ?? LIVE_COLLECTION_TIME_LIMIT_MS;
+  const started = now();
+  const endMs = Date.parse(input.asked.end);
+  const askedStartMs = Date.parse(input.asked.start);
+  // No tier keeps sign-ins longer than 30 days, so no collection reads further back, whatever the tier.
+  const limitMs = started - (input.knownRetentionDays ?? LONGEST_SIGN_IN_RETENTION_DAYS) * DAY_MS;
+  const floorMs = Math.max(askedStartMs, limitMs);
+  const request = pathForResource("signIns");
+  const record: ChatAnswerCollectionRecord = {
+    askedInterval: { ...input.asked },
+    coveredInterval: null,
+    knownRetentionDays: input.knownRetentionDays,
+    stopReason: null,
+    interactiveOnly: true,
+  };
+  const seen = new Set<string>();
+  let rowCount = 0;
+  let oldestMs: number | undefined;
+  let reachedRetentionLimit = false;
+  const write = (rows: unknown[]) => {
+    try {
+      input.write(rows, record);
+    } catch (error) {
+      throw new AnswerStoreError(error instanceof Error ? error.message : String(error));
+    }
+  };
+  // The deadline also ends a long pacer wait; the clock check before each request is what a fake clock drives.
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(), timeLimit);
+  (timer as { unref?: () => void }).unref?.();
+  const requestSignal = AbortSignal.any([deadline.signal, ...(input.signal ? [input.signal] : []), ...(input.stop ? [input.stop] : [])]);
+  const setCovered = (startMs: number) => {
+    record.coveredInterval = { start: new Date(startMs).toISOString(), end: input.asked.end };
+  };
+  const finish = (reason: LiveStopReason | null, stopDetail?: string, errorDetail?: string): CollectSignInsResult => {
+    record.stopReason = reason;
+    try {
+      write([]);
+    } catch (error) {
+      // The final record could not be saved: nothing may be left that reads as a fuller collection than it was.
+      try { input.discard?.(); } catch { /* the store refuses writes; reads of the answer then find nothing */ }
+      record.stopReason = "error";
+      record.coveredInterval = null;
+      return { record, rowCount: 0, reachedRetentionLimit: false, stopDetail: liveCollectionErrorCopy(error).copy, errorDetail: error instanceof Error ? error.message : String(error) };
+    }
+    return {
+      record, rowCount, reachedRetentionLimit,
+      ...(oldestMs !== undefined ? { oldestEntry: new Date(oldestMs).toISOString() } : {}),
+      ...(stopDetail ? { stopDetail } : {}),
+      ...(errorDetail ? { errorDetail } : {}),
+    };
+  };
+  try {
+    write([]);
+    let sliceEnd = endMs;
+    while (sliceEnd > floorMs) {
+      const sliceStart = Math.max(floorMs, sliceEnd - DAY_MS);
+      let oldestInSlice: number | undefined;
+      let next: GraphCacheRequestPage | undefined = {
+        path: request.path,
+        query: {
+          ...(request.select ? { $select: request.select.join(",") } : {}),
+          $top: "1000",
+          $orderby: "createdDateTime desc",
+          // Whole seconds, widened outwards so no asked instant is cut; the rows are kept to the asked interval below.
+          $filter: `createdDateTime ge ${filterTime(sliceStart)} and createdDateTime le ${filterTime(Math.ceil(sliceEnd / 1000) * 1000)}`,
+        },
+      };
+      while (next) {
+        input.signal?.throwIfAborted();
+        if (input.stop?.aborted) return finish("stopped");
+        if (now() - started >= timeLimit || deadline.signal.aborted) return finish("time-budget");
+        const response = await input.graph.request({
+          method: "GET",
+          path: next.path,
+          ...(next.query ? { query: next.query } : {}),
+          signal: requestSignal,
+          ...(input.pacing ? { pacing: input.pacing } : {}),
+        });
+        const page = unwrapGraphCollectionPage(response);
+        // Slices meet at one instant (both bounds are inclusive), and a page can repeat a row: each id counts once.
+        const fresh = page.rows.filter((row) => {
+          const id = row && typeof row === "object" && "id" in row ? String((row as { id: unknown }).id) : undefined;
+          if (id === undefined) return true;
+          if (seen.has(id)) return false;
+          seen.add(id);
+          return true;
+        });
+        // Graph's bounds are whole seconds: entries outside the asked interval itself are not kept.
+        const inside = fresh.filter((row) => {
+          const created = Date.parse(String((row as { createdDateTime?: unknown } | null)?.createdDateTime ?? ""));
+          return !Number.isFinite(created) || (created >= floorMs && created <= endMs);
+        });
+        const room = rowLimit - rowCount;
+        const taken = inside.slice(0, Math.max(0, room));
+        let pageOldestInSlice = oldestInSlice;
+        let pageOldest = oldestMs;
+        for (const row of taken) {
+          const created = Date.parse(String((row as { createdDateTime?: unknown } | null)?.createdDateTime ?? ""));
+          if (!Number.isFinite(created)) continue;
+          pageOldestInSlice = Math.min(pageOldestInSlice ?? created, created);
+          pageOldest = Math.min(pageOldest ?? created, created);
+        }
+        const over = inside.length > taken.length;
+        const sliceDone = !page.nextLink && !over;
+        // Newest first, so what was read of a slice reaches back to its oldest entry; a finished slice covers its start.
+        // A slice read in part covers only what is after its oldest kept entry: entries sharing that instant may be
+        // on the next page, or past the budget.
+        const previous = record.coveredInterval;
+        setCovered(sliceDone ? sliceStart : pageOldestInSlice !== undefined ? pageOldestInSlice + 1 : previous ? Date.parse(previous.start) : sliceEnd);
+        try {
+          write(taken);
+        } catch (error) {
+          // Nothing of this page was stored: the coverage stays what the committed rows cover.
+          record.coveredInterval = previous;
+          throw error;
+        }
+        rowCount += taken.length;
+        oldestInSlice = pageOldestInSlice;
+        oldestMs = pageOldest;
+        input.onProgress?.({ rows: rowCount, ...(oldestMs !== undefined ? { oldestEntry: new Date(oldestMs).toISOString() } : {}) });
+        if (over) return finish("row-budget");
+        next = page.nextLink ? graphCacheRequestFromNextLink(page.nextLink, undefined) : undefined;
+      }
+      sliceEnd = sliceStart;
+    }
+    reachedRetentionLimit = floorMs === limitMs;
+    // A retention line only when the asked whole days exceed it: a 30-day ask at 10:00 is not cut by a 30-day limit.
+    const askedWholeDays = Math.floor((endMs - askedStartMs) / DAY_MS);
+    return finish(reachedRetentionLimit && askedWholeDays > (input.knownRetentionDays ?? LONGEST_SIGN_IN_RETENTION_DAYS) ? "retention" : null);
+  } catch (error) {
+    if (input.signal?.aborted) {
+      input.discard?.();
+      throw error;
+    }
+    if (input.stop?.aborted) return finish("stopped");
+    if (deadline.signal.aborted || now() - started >= timeLimit) return finish("time-budget");
+    const { reason, copy } = liveCollectionErrorCopy(error, input.entraTier);
+    return finish(reason, copy, error instanceof Error ? error.message : String(error));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Turns the admin's Stop into a collection stop while a live collection
+ * runs: the collection ends, and the answer shows what it covered as
+ * partial. Outside a collection, Stop ends the turn as before.
+ */
+export class LiveCollectionStop {
+  private readonly turn = new AbortController();
+  private readonly collection = new AbortController();
+  private running = 0;
+
+  constructor(user: AbortSignal | undefined) {
+    if (!user) return;
+    const onAbort = () => {
+      if (this.running > 0) this.collection.abort();
+      else this.turn.abort(user.reason);
+    };
+    if (user.aborted) onAbort();
+    else user.addEventListener("abort", onAbort, { once: true });
+  }
+
+  /** The signal the rest of the turn uses. */
+  get turnSignal(): AbortSignal {
+    return this.turn.signal;
+  }
+
+  /** Aborted when Stop came during a collection. */
+  get stopSignal(): AbortSignal {
+    return this.collection.signal;
+  }
+
+  async during<T>(work: () => Promise<T>): Promise<T> {
+    this.running += 1;
+    try {
+      return await work();
+    } finally {
+      this.running -= 1;
+    }
+  }
+}

@@ -98,13 +98,14 @@ export function addCacheTable(tables: ChatDataTable[], table: ChatDataTable): bo
   return true;
 }
 
-export function cacheTableAnswer(content: string, tableCount: number, notices: Set<string>, usedCacheList: boolean): string {
+export function cacheTableAnswer(content: string, tableCount: number, notices: Set<string>, usedCacheList: boolean, collected = false): string {
   const attachmentClaim = /(?:^|(?<=[.!?\n]))[ \t]*(?:(?:I(?: have|'ve)? |we(?: have|'ve)? )(?:attached|exported)\b|attached (?:is|are)\b|(?:the )?attachment (?:follows|contains|includes)\b|(?:the |a )?(?:complete |full )?(?:cached )?(?:data|list|table|results|CSV|file)(?: of [^.!?\n]+?)? (?:is|are|has been|have been) attached\b|(?:you can )?download (?:the |a )?(?:complete |full )?(?:data|list|table|results|CSV|file)\b|(?:the )?CSV export (?:is ready|is available)\b)[^.!?\n]*(?:[.!?]|$)/gi;
   const stripped = usedCacheList && !tableCount ? content.replace(attachmentClaim, "").trim() : content;
   return [
     stripped || content,
     ...notices,
-    tableCount ? "Open the cached results below or export them as CSV." : "",
+    // Tables of sign-ins collected live for the answer are not cache rows.
+    tableCount ? `Open the ${collected ? "collected" : "cached"} results below or export them as CSV.` : "",
   ].filter(Boolean).join("\n\n");
 }
 
