@@ -15,6 +15,8 @@ export const CHAT_COPY = {
     stopped: "Response stopped.",
     failed: "The answer could not be completed.",
   },
+  /** The host refused a send because this conversation is still answering; it sent nothing. */
+  turnRunning: "An answer is still running in this conversation, so nothing was sent. Wait for it to finish or stop it, then send again.",
 } as const;
 
 /** Chat with a model and nothing connected, and the inline model choice (SPEC.md 4a, 2026-11-08). */

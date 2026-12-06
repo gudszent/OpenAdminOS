@@ -265,6 +265,40 @@ describe("IntuneChat model fit (mockup 36)", () => {
     await waitFor(() => expect(screen.queryByRole("region", { name: "llama3.1 cannot fit this request" })).toBeNull());
   });
 
+  it("keeps the choices when the host refuses the retry because an answer is still running (D8)", async () => {
+    const bridge = fitBridge();
+    const stream = bridge.streamIntuneChatMessage;
+    const running = "An answer is still running in this conversation, so nothing was sent. Wait for it to finish or stop it, then send again.";
+    let refusals = 2;
+    bridge.streamIntuneChatMessage = vi.fn<OpenAdminOSApi["streamIntuneChatMessage"]>(async (input, onEvent, options) => {
+      if (input.modelOverride && refusals > 0) {
+        refusals -= 1;
+        throw new Error(`Error invoking remote method 'openadminos:stream-intune-chat-message': ChatTurnRunningError: ${running}`);
+      }
+      return stream(input, onEvent, options);
+    });
+    const { user, notice } = await sendTooLarge(bridge);
+    const retry = async () => {
+      const offer = await screen.findByRole("region", { name: "llama3.1 cannot fit this request" });
+      await user.click(within(offer).getByRole("button", { name: "Run with Codex" }));
+      await user.click(within(await screen.findByRole("dialog", { name: "Run this request with Codex?" })).getByRole("button", { name: "Send through Codex" }));
+    };
+    expect(notice).toBeInTheDocument();
+    // Two refusals: the choices come back after each one.
+    for (const calls of [2, 3]) {
+      await retry();
+      await waitFor(() => expect(bridge.streamIntuneChatMessage).toHaveBeenCalledTimes(calls));
+      expect(await screen.findByText(running)).toBeInTheDocument();
+      expect(within(await screen.findByRole("region", { name: "llama3.1 cannot fit this request" })).getByRole("button", { name: "Run with Codex" })).toBeEnabled();
+    }
+    // Once the running answer has ended, the same choice goes through.
+    await retry();
+    await waitFor(() => expect(bridge.streamIntuneChatMessage).toHaveBeenCalledTimes(4));
+    expect(vi.mocked(bridge.streamIntuneChatMessage).mock.calls[3]![0].modelOverride).toBeDefined();
+    expect(await screen.findByText("Answered by")).toBeInTheDocument();
+    expect(screen.queryByText(running)).toBeNull();
+  });
+
   it("does not show the choices again when the host says the offer has ended", async () => {
     const bridge = fitBridge();
     const stream = bridge.streamIntuneChatMessage;

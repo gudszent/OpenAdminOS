@@ -6,8 +6,8 @@ import { Badge } from "./ui";
 import { LOCAL_RESET_COPY, userFacingErrorReason } from "../copy";
 import { LOCAL_RESET_PHRASE } from "../shared/local-reset";
 import type { LocalResetInfo } from "../shared/openAdminOS";
+import { REMOTE_ERROR_PREFIX } from "../shared/remote-error";
 
-const REMOTE_ERROR_PREFIX = /^Error invoking remote method ['"][^'"]+['"]: (?:\w*Error: )?/;
 const RESET_REFUSAL_PREFIX = /^Error invoking remote method ['"][^'"]+['"]: LocalResetRequestError: /;
 
 /**

@@ -2877,3 +2877,62 @@ it.each([
   if (visible) expect(link).toHaveAttribute("href", "/settings/data?resource=managedDevices");
   else expect(link).not.toBeInTheDocument();
 });
+
+describe("IntuneChat refused send (D8)", () => {
+  const RUNNING = "An answer is still running in this conversation, so nothing was sent. Wait for it to finish or stop it, then send again.";
+  const conversation: IntuneChatConversation = {
+    id: "conversation-running", title: "Stale devices", createdAt: "2026-12-06T09:00:00.000Z", updatedAt: "2026-12-06T09:00:01.000Z", scopeKind: "single-tenant",
+  };
+  const earlier: IntuneChatMessage[] = [
+    { id: "user-1", conversationId: conversation.id, role: "user", content: "Stale devices?", status: "completed", createdAt: conversation.createdAt },
+    { id: "assistant-1", conversationId: conversation.id, role: "assistant", content: "Twelve devices have not synced.", status: "completed", createdAt: conversation.updatedAt },
+  ];
+  const send = async (rejection: unknown) => {
+    const user = userEvent.setup();
+    const bridge = makeMockBridge({
+      listIntuneChatConversations: vi.fn(async () => [conversation]),
+      getIntuneChatMessages: vi.fn(async () => earlier),
+      streamIntuneChatMessage: vi.fn<OpenAdminOSApi["streamIntuneChatMessage"]>(async () => {
+        throw rejection;
+      }),
+    });
+    renderRoute(<IntuneChat />, { path: "/chat/:conversationId?", route: `/chat/${conversation.id}`, bridge });
+    await screen.findByText("Twelve devices have not synced.");
+    await user.type(screen.getByLabelText(CHAT_COPY.composerLabel), "And Entra?");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(bridge.streamIntuneChatMessage).toHaveBeenCalledOnce());
+  };
+  const wrapped = (name: string, message: string) =>
+    new Error(`Error invoking remote method 'openadminos:stream-intune-chat-message': ${name}: ${message}`);
+
+  it("shows the host's wait-or-stop guidance once and keeps the question, with no failed turn, step or generic error", async () => {
+    await send(wrapped("ChatTurnRunningError", RUNNING));
+
+    await waitFor(() => expect(screen.getAllByText(RUNNING)).toHaveLength(1));
+    expect(screen.getByText(RUNNING).closest("[role=status]")).not.toBeNull();
+    expect(screen.getByLabelText(CHAT_COPY.composerLabel)).toHaveValue("And Entra?");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(document.body).not.toHaveTextContent(/Error invoking remote method|ChatTurnRunningError|Chat answer failed|could not be completed/);
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Open Settings" })).toBeNull();
+    expect(screen.queryByText("Build answer context")).toBeNull();
+    // The earlier turn stays; the refused question is not in the transcript.
+    expect(screen.getByText("Twelve devices have not synced.")).toBeInTheDocument();
+    expect(screen.queryByText("And Entra?", { selector: ":not(textarea)" })).toBeNull();
+  });
+
+  it("keeps Retry for other failures and shows only the host's reason", async () => {
+    await send(wrapped("Error", "Provider stopped responding."));
+    const alert = await screen.findByRole("alert", {}, { timeout: 3000 });
+    expect(alert).toHaveTextContent("Provider stopped responding.");
+    expect(document.body).not.toHaveTextContent(/Error invoking remote method/);
+    expect(within(alert).getByRole("button", { name: "Retry" })).toBeInTheDocument();
+  });
+
+  it("shows a rejection that is not an Error as its string", async () => {
+    await send(503);
+    const alert = await screen.findByRole("alert", {}, { timeout: 3000 });
+    expect(alert).toHaveTextContent("503");
+    expect(document.body).not.toHaveTextContent(/Unknown OpenAdminOS error/);
+  });
+});

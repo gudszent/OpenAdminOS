@@ -86,7 +86,7 @@ import {
 } from "../shared/openAdminOS";
 import { csvCell } from "../shared/csv";
 import { copyTextToClipboard } from "../shared/clipboard";
-import { CHAT_COPY, FIRST_RUN_CHAT_COPY, HOSTED_CONFIRM_COPY, LOCAL_BOUNDARY_COPY, PROVIDER_COMPANIES, PROVIDER_DETECTION_COPY, PROVIDER_TOOL_NAMES, chatErrorCopy, deriveTrustCopy, modelTrustNote, promptsGoTo, providerDataLocation, providerDataLocationDetail, sendsThroughTool } from "../copy";
+import { CHAT_COPY, FIRST_RUN_CHAT_COPY, HOSTED_CONFIRM_COPY, LOCAL_BOUNDARY_COPY, PROVIDER_COMPANIES, PROVIDER_DETECTION_COPY, PROVIDER_TOOL_NAMES, chatErrorCopy, deriveTrustCopy, modelTrustNote, promptsGoTo, providerDataLocation, providerDataLocationDetail, sendsThroughTool, userFacingErrorReason } from "../copy";
 import { ModelChoice, NoTenantChatHome, NotConnectedCard } from "../components/chat/ChatFirstRun";
 import { isProviderReady } from "../shared/provider-detection";
 import {
@@ -103,6 +103,7 @@ import { createPendingIntent, type PendingIntent } from "../setup/pending-intent
 import { ModelFitNotice, modelFitModelName } from "../components/ModelFitNotice";
 import { MODEL_FIT_COPY } from "../copy/model-fit";
 import { MODEL_FIT_RESEND, modelFitChoices, type ModelFitChoice } from "../shared/model-fit";
+import { toHostError } from "../shared/remote-error";
 import { useModelFitChoices } from "../state/use-model-fit-choices";
 import { currentReturnTo, useSetupFlow } from "../setup/SetupFlowContext";
 import { Badge, DataTable, IconButton, Menu, SegmentedControl } from "../components/ui";
@@ -272,6 +273,9 @@ function IntuneChatContent() {
   const [messages, setMessages] = useState<IntuneChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
+  // The host's wait-or-stop guidance after it refused a send it never started.
+  const [sendRefusal, setSendRefusal] = useState<string | null>(null);
+  useEffect(() => setSendRefusal(null), [activeConversationId, state.activeTenantId]);
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [sendState, dispatchSend] = useReducer(chatSendReducer, initialChatSendState);
@@ -993,6 +997,7 @@ function IntuneChatContent() {
     setModelFitAccept(null);
     setError(null);
     setNotice(null);
+    setSendRefusal(null);
     clearProgressTimer();
     setChatProgress(initialProgress);
     setProgressAssistantMessageId(pendingAssistantId);
@@ -1201,7 +1206,33 @@ function IntuneChatContent() {
       // tenant composer. The finally block still resets send state.
       if (!tenantStillActive()) return;
       setOptimisticDraft(null);
-      const errorMessage = caught instanceof Error ? caught.message : String(caught);
+      const hostError = caught instanceof Error ? toHostError(caught) : new Error(String(caught));
+      // See the comment at the call below.
+      const restoreRefusedOffer = (errorMessage: string, everyTime = false) => {
+        const offerEnded = errorMessage.includes(MODEL_FIT_RESEND);
+        if (offerBeforeRetry && !offerEnded && !reachedTerminal && !startedSeen && (everyTime || !restoredOfferIdsRef.current.has(offerBeforeRetry.issue.offerId))) {
+          if (!everyTime) restoredOfferIdsRef.current.add(offerBeforeRetry.issue.offerId);
+          setModelFitOffer(offerBeforeRetry);
+        }
+      };
+      if (hostError.name === "ChatTurnRunningError") {
+        // Another answer is still running here, so the host started nothing: the question goes back
+        // to the composer, the optimistic turn and its steps go, and only the host's guidance shows.
+        dispatchSend({ type: "reset" });
+        clearProgressTimer();
+        setChatProgress(null);
+        setProgressAssistantMessageId(null);
+        setMessages((current) =>
+          current.filter((message) => message.id !== pendingUserId && message.id !== pendingAssistantId),
+        );
+        if (!keepDraft) setInput(content);
+        setSendRefusal(userFacingErrorReason(hostError.message) ?? CHAT_COPY.turnRunning);
+        // The host refused this before it looked at the offer, so the choices come back every time,
+        // not once: the admin can retry when the running answer ends.
+        restoreRefusedOffer(hostError.message, true);
+        return;
+      }
+      const errorMessage = hostError.message;
       if (!reachedTerminal) dispatchSend({ type: "fail" });
       setError(errorMessage);
       // The host refused the retry before it started (and before it used the offer), so the choices
@@ -1211,11 +1242,7 @@ function IntuneChatContent() {
       // refused too, and the admin is not looped through the same refusal.
       // A refusal that ends the offer (expired, used, another question, the model changed) tells the
       // admin to send the question again instead, so its choices do not come back.
-      const offerEnded = errorMessage.includes(MODEL_FIT_RESEND);
-      if (offerBeforeRetry && !offerEnded && !reachedTerminal && !startedSeen && !restoredOfferIdsRef.current.has(offerBeforeRetry.issue.offerId)) {
-        restoredOfferIdsRef.current.add(offerBeforeRetry.issue.offerId);
-        setModelFitOffer(offerBeforeRetry);
-      }
+      restoreRefusedOffer(errorMessage);
       setFailedRequest({ content, conversationId: targetConversationId });
       if (!keepDraft) setInput(content);
       setChatProgress({
@@ -2183,8 +2210,10 @@ function IntuneChatContent() {
               onRetry={failedRequest ? () => void handleRetryFailedSend() : undefined}
               onReload={handleReloadAfterError}
               onOpenSettings={() => navigate("/settings/providers")}
+              refusal={sendRefusal}
               onDismissError={() => setError(null)}
               onDismissNotice={() => setNotice(null)}
+              onDismissRefusal={() => setSendRefusal(null)}
             />
             <p role="status" aria-live="polite" className="sr-only">
               {/* Only for the provider it was about: a switch to another ready provider drops it. */}
@@ -2478,8 +2507,10 @@ function IntuneChatContent() {
               onRetry={failedRequest ? () => void handleRetryFailedSend() : undefined}
               onReload={handleReloadAfterError}
               onOpenSettings={() => navigate("/settings/providers")}
+              refusal={sendRefusal}
               onDismissError={() => setError(null)}
               onDismissNotice={() => setNotice(null)}
+              onDismissRefusal={() => setSendRefusal(null)}
             />
             {renderComposer("docked")}
           </div>
@@ -3178,9 +3209,13 @@ function ChatNotices({
   onOpenSettings,
   onDismissError,
   onDismissNotice,
+  refusal,
+  onDismissRefusal,
 }: {
   error: string | null;
   notice: string | null;
+  refusal?: string | null;
+  onDismissRefusal?: () => void;
   retryLabel?: string;
   onRetry?: () => void;
   onReload?: () => void;
@@ -3211,6 +3246,14 @@ function ChatNotices({
               <IconButton size="sm" label="Dismiss error" tooltip="Dismiss" icon={<IconClose size={12} />} onClick={onDismissError} />
             ) : null}
           </div>
+        </div>
+      ) : null}
+      {refusal ? (
+        <div role="status" className="mb-3 flex items-start justify-between gap-4 rounded-[10px] bg-[var(--color-warning-soft)] px-3 py-2 text-sm text-[var(--color-warning)] ring-1 ring-[var(--color-warning)]/25">
+          <span className="min-w-0">{refusal}</span>
+          {onDismissRefusal ? (
+            <IconButton size="sm" label="Dismiss notice" tooltip="Dismiss" icon={<IconClose size={12} />} onClick={onDismissRefusal} />
+          ) : null}
         </div>
       ) : null}
       {notice ? (
