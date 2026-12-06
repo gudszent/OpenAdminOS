@@ -51,6 +51,8 @@ export async function voiceDeviceEvidenceAnswer(question: string, statuses: Grap
   const { kind } = query;
   const status = statuses.find(s => s.resource === 'managedDevices');
   if (!status?.refreshedAt) return 'Device inventory is unavailable. Open Cache to resolve the connection or permission error; I cannot establish which devices match.';
+  // The revision the rows are read from, read with them: a later "these" means the devices this answer listed.
+  const revision = ctx.noteListing ? ctx.store.graphCacheRevision(ctx.tenantId, 'managedDevices') ?? {} : undefined;
   const result = ctx.store.queryGraphCache({ tenantId: ctx.tenantId, resource: 'managedDevices', limit: 50,
     filters: query.filters });
   const now = new Date().toISOString();
@@ -79,6 +81,11 @@ export async function voiceDeviceEvidenceAnswer(question: string, statuses: Grap
   progress(`Reading reported ${kind === 'encryption' ? 'encryption' : 'compliance'}: ${result.returnedRows} of ${result.totalCount} matching cached devices.`);
   if (kind !== 'causes') {
     const names = rows.map(r => String(r.deviceName || r.id || 'Unnamed device'));
+    // The listed devices, in the order shown, are the rows a follow-up's "these" means (SPEC "Follow-ups on pinned ids").
+    const ids = rows.map(r => r.id);
+    if (revision && !query.countOnly && ids.length && ids.every((id): id is string => typeof id === 'string')) {
+      ctx.noteListing?.({ resource: 'managedDevices', filters: query.filters, order: { kind: 'query' }, window: { offset: 0, rows: ids.length }, ids, total: result.totalCount, revision });
+    }
     const unknown = kind === 'encryption' ? ' Missing encryption values are unknown, not counted as encrypted or unencrypted.' : '';
     return `${prefix}\n${result.totalCount} ${label} in this snapshot.${partial || status.lastError ? ' This does not establish the current tenant-wide count.' : ''}${unknown}${!query.countOnly && result.totalCount > rows.length ? ` Showing the first ${rows.length}; this is not the complete list.` : ''}\n${query.countOnly ? '' : names.map(n => `- ${n}`).join('\n')}`;
   }

@@ -2497,7 +2497,7 @@ export class IntuneChatService {
     // Neither does one after a model answer, whose memory may hold a standing instruction code cannot apply.
     // A follow-up on pinned rows ("why are these devices noncompliant?") is answered on them, never by a direct answer over every device.
     const directDeviceAnswer = !checks && !roadmapQuestion && !noTenant && !planned.hasWriteIntent && !accessBlockedMessage && answerPlan.sources.kind !== "docs" && !input.workspaceContext && !modelAnsweredBefore(history) && !pin
-      ? codeAnswer() ?? await voiceDeviceEvidenceAnswer(content, cacheStatus, this.buildChatToolContext(tenant), answerGeneratedAt, () => {}, entry => { (toolTrace ??= []).push(entry); }, this.host.timestampLocale) ??
+      ? codeAnswer() ?? await voiceDeviceEvidenceAnswer(content, cacheStatus, { ...this.buildChatToolContext(tenant), noteListing: (listing) => { listings.push(listing); } }, answerGeneratedAt, () => {}, entry => { (toolTrace ??= []).push(entry); }, this.host.timestampLocale) ??
         voiceAppPlatformCountAnswer(
           content, cacheStatus,
           (resource) => this.graphAggregatesFor(store, tenant.id, [resource])[resource],
@@ -3412,7 +3412,7 @@ export class IntuneChatService {
     const directVoiceAnswer = checks || roadmapQuestion || noTenant || accessBlockedMessage || answerPlan?.sources.kind === "docs" || (!options.voice && input.workspaceContext) || modelAnsweredBefore(history) || pin
       ? undefined
       : codeAnswer() ?? await voiceDeviceEvidenceAnswer(
-          content, cacheStatus, this.buildChatToolContext(tenant, options.signal), answerGeneratedAt,
+          content, cacheStatus, { ...this.buildChatToolContext(tenant, options.signal), noteListing: (listing) => { listings.push(listing); } }, answerGeneratedAt,
           message => sendProgress({ message, stage: "running-tools" }),
           entry => { (toolTrace ??= []).push(entry); },
           this.host.timestampLocale,

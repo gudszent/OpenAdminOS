@@ -158,6 +158,25 @@ describe("follow-ups on pinned ids", () => {
     });
   });
 
+  it("pins the devices a direct device answer listed, in display order (e2e D3)", async () => {
+    await withHarness(async ({ store, cache, calls, loop }) => {
+      // Always investigative, as in the e2e: no computed answer, the direct device answer lists the devices.
+      await store.setChatInvestigationMode("always-agentic");
+      const first = await send(store, "Which Windows devices are non-compliant?");
+      assert.equal(calls.length, 0, "code answered the list");
+      assert.match(first.assistantMessage.content, /12 Windows devices are marked non-compliant/);
+      const stored = readChatResultContext(cache, first.conversation.id, tenant.id)!;
+      assert.equal(stored?.version, 2);
+      const shown = [...first.assistantMessage.content.matchAll(/^- (W\d\d)$/gm)].map((match) => `md-0${match[1]!.slice(1)}`);
+      assert.deepEqual(stored.ids, shown, "the ids in the order the answer listed them");
+      assert.equal(stored.total, 12);
+      loop("count_cached", { resource: "managedDevices", where: { isEncrypted: false }, list: true }, "W01, W02 and W08 have encryption off.");
+      const followUp = (await send(store, "Which of these have encryption off?", first.conversation.id)).assistantMessage;
+      assert.match(observation(calls), /"totalCount":\s*3\b/, "counted on the 12 pinned devices");
+      assert.ok(!followUp.content.includes("re-read"), followUp.content);
+    });
+  });
+
   it("uses display order for 'the first five'", async () => {
     await withHarness(async ({ store, calls, loop }) => {
       const first = await send(store, "Which Windows devices are not compliant?");
