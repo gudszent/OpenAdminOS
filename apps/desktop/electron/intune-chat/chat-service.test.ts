@@ -2205,3 +2205,50 @@ it("saves a complete structured list on the chat answer", async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+describe("one turn per conversation (e2e round 2, U1)", () => {
+  it("refuses a second send to a conversation while its answer runs, and accepts one once it ended", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "openadminos-chat-turn-"));
+    const statePath = join(dir, "state.json");
+    await writeFile(statePath, JSON.stringify({ activeProviderId: "ollama", providerChosenByUser: true, activeModelByProviderId: { ollama: "mock-chat" }, installedAgents: [], runs: [], tenants: [] }));
+    let release: () => void = () => {};
+    let streaming: () => void = () => {};
+    const modelCalled = new Promise<void>((resolve) => { streaming = resolve; });
+    let calls = 0;
+    const llm: RunLlmApi = {
+      available: true,
+      defaultModel: "mock-chat",
+      async complete() { return { text: "Intune manages devices.", model: "mock-chat" }; },
+      async *stream() {
+        calls += 1;
+        if (calls === 1) await new Promise<void>((resolve) => { release = resolve; streaming(); });
+        yield { delta: "Intune manages devices.", accumulated: "Intune manages devices.", done: true, model: "mock-chat" };
+      },
+    };
+    const store = new AppStateStore({ filePath: statePath, userDataPath: dir, statsApiUrl: "", tokenStore, llmFactory: () => llm });
+    try {
+      await store.setChatInvestigationMode("always-deterministic");
+      let conversationId: string | undefined;
+      let started: () => void = () => {};
+      const startedSeen = new Promise<void>((resolve) => { started = resolve; });
+      const first = store.streamIntuneChatMessage({ content: "What is Intune?" }, (event) => {
+        if (event.type === "started") { conversationId = event.conversation.id; started(); }
+      });
+      await startedSeen;
+      await assert.rejects(
+        store.streamIntuneChatMessage({ content: "And Entra?", conversationId }, () => {}),
+        { name: "ChatTurnRunningError", message: "An answer is still running in this conversation, so nothing was sent. Wait for it to finish or stop it, then send again." },
+      );
+      await assert.rejects(store.sendIntuneChatMessage({ content: "And Entra?", conversationId }), { name: "ChatTurnRunningError" });
+      assert.equal((await store.getIntuneChatMessages(conversationId!)).filter((message) => message.role === "user").length, 1, "the refused sends stored nothing");
+      await modelCalled;
+      release();
+      assert.equal((await first).assistantMessage.status, "completed");
+      const next = await store.streamIntuneChatMessage({ content: "And Entra?", conversationId }, () => {});
+      assert.equal(next.assistantMessage.status, "completed");
+    } finally {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

@@ -608,6 +608,8 @@ export function deterministicChatSystemPrompt(isLocalProvider: boolean, voice: b
 export class IntuneChatService {
   /** Requests the local model could not do, each of which may be run again once with another provider. */
   private readonly modelFitOffers = new ModelFitOffers();
+  /** Conversations with a turn running: a second send to one is refused (e2e round 2, U1: overlapping collections). */
+  private readonly runningChatTurns = new Set<string>();
   private readonly preloadJobs = new Map<
     string,
     {
@@ -2223,7 +2225,15 @@ export class IntuneChatService {
     }
     // A per-request provider is offered only in the streaming Chat the renderer uses.
     if (input.modelOverride || input.hostedProviderConsent?.modelFitOfferId !== undefined) throw new ModelOverrideError("Choosing another provider for one request works only in Chat. Send the question there.");
+    const turnClaim = this.claimChatTurn(input.conversationId);
+    try {
+      return await this.sendIntuneChatTurn(input, content, turnClaim);
+    } finally {
+      turnClaim.release();
+    }
+  }
 
+  private async sendIntuneChatTurn(input: SendIntuneChatMessageInput, content: string, turnClaim: ChatTurnClaim): Promise<SendIntuneChatMessageResult> {
     const store = this.host.requireIntelligenceStore();
     const persisted = await this.host.read();
     // Chat sends with a model and no tenant (SPEC.md 4a, 2026-11-08).
@@ -2294,6 +2304,7 @@ export class IntuneChatService {
         now,
       });
     }
+    turnClaim.bind(conversation.id);
 
     const history = store.listMessages(conversation.id);
     const conversationMemory = boundedConversationMemory(history);
@@ -2841,6 +2852,15 @@ export class IntuneChatService {
     if (!content) {
       throw new Error("Chat message must not be empty.");
     }
+    const turnClaim = this.claimChatTurn(input.conversationId);
+    try {
+      return await this.streamIntuneChatTurn(input, content, onEvent, options, turnClaim);
+    } finally {
+      turnClaim.release();
+    }
+  }
+
+  private async streamIntuneChatTurn(input: SendIntuneChatMessageInput, content: string, onEvent: (event: IntuneChatStreamEvent) => void, options: IntuneChatStreamOptions, turnClaim: ChatTurnClaim): Promise<SendIntuneChatMessageResult> {
 
     const store = this.host.requireIntelligenceStore();
     const persisted = await this.host.read();
@@ -2986,6 +3006,7 @@ export class IntuneChatService {
         now,
       });
     }
+    turnClaim.bind(conversation.id);
 
     const voiceContext = options.voice
       ? voiceConversationContext(content, input.conversationId ? store.listMessages(conversation.id) : [], providerId === "apple-foundation", options.voiceHistory)
@@ -4070,6 +4091,24 @@ export class IntuneChatService {
     return dropped.length
       ? `${answer.content}\n\nChat attaches at most 3 tables to one answer, so ${dropped.length === 1 ? "this one was" : "these were"} not attached: ${dropped.join("; ")}. Ask to run checks on one of sign-ins or devices at a time to see ${dropped.length === 1 ? "it" : "them"}.`
       : answer.content;
+  }
+
+  /**
+   * Marks a conversation as answering until the claim is released. A send to a conversation that is still answering
+   * is refused before anything is stored or sent: a second turn would start a second sign-in collection beside the
+   * first. A new conversation is bound once it is created.
+   */
+  private claimChatTurn(conversationId: string | undefined): ChatTurnClaim {
+    if (conversationId && this.runningChatTurns.has(conversationId)) throw new ChatTurnRunningError();
+    const claimed = new Set<string>();
+    const bind = (id: string) => {
+      if (claimed.has(id)) return;
+      if (this.runningChatTurns.has(id)) throw new ChatTurnRunningError();
+      this.runningChatTurns.add(id);
+      claimed.add(id);
+    };
+    if (conversationId) bind(conversationId);
+    return { bind, release: () => { for (const id of claimed) this.runningChatTurns.delete(id); claimed.clear(); } };
   }
 
   /**
@@ -5360,6 +5399,19 @@ function packRowTokenLimit(providerIsLocal: boolean, llm: RunLlmApi, selectedMod
     const contextWindow = await resolveContextWindow(llm, model, signal);
     return resultRowTokenLimit({ providerIsLocal: true, ...(model ? { model } : {}), ...(contextWindow ? { contextWindow } : {}) });
   })());
+}
+
+interface ChatTurnClaim {
+  bind(conversationId: string): void;
+  release(): void;
+}
+
+/** A send to a conversation whose answer is still running. */
+export class ChatTurnRunningError extends Error {
+  constructor() {
+    super("An answer is still running in this conversation, so nothing was sent. Wait for it to finish or stop it, then send again.");
+    this.name = "ChatTurnRunningError";
+  }
 }
 
 /** Drops a resource's query_cache pages: their rows were withheld and no table was attached. */
