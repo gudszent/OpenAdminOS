@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto";
 
 import { GRAPH_CACHE_LOG_WINDOW_DAYS, type ChatDataTable, type GraphCacheResourceKind, type IntuneChatMessage, type IntuneChatToolTraceEntry } from "@openadminos/agent-sdk";
-import { checksForResource, gateCheck, runCheck, type AggregateRow, type CheckAccess, type CheckCoverageInput, type CheckDefinition, type CheckResult } from "@openadminos/checks";
+import { checksForResource, gateCheck, runCheck, type CheckAccess, type CheckCoverageInput, type CheckDefinition, type CheckResult } from "@openadminos/checks";
 
 import { formatChatDateTime, type ChatDateTimeLocale } from "../../src/shared/chat-date-time.js";
 import { chatCacheTable } from "./cache-table.js";
+import { inProcessChecks, type ChecksEvaluator, type ChecksJobResult } from "./checks-thread.js";
 import { liveCoverageText, pinnedChangeLine, reReadLine } from "./count-answer.js";
 import { definitionForResource } from "./planner.js";
-import type { ChatAnswerRowsRef, IntelligenceSqliteStore } from "./sqlite-store.js";
+import type { ChatAnswerRowsRef, IntelligenceSqliteStore, ProjectRowsInput } from "./sqlite-store.js";
 import { followUpReference, pinnedRowChanges, type ChatResultContext } from "./structured-question.js";
 
 /**
@@ -183,18 +184,24 @@ export interface ChecksAnswer {
 }
 
 /**
- * Runs the requested checks and writes the answer. Rows are projected in
- * SQL and drained synchronously (projectRows reads the live table). A check
- * the organization's grants or licence do not allow reads nothing.
+ * Runs the requested checks and writes the answer. Main reads what the
+ * coverage needs; `evaluate` projects the rows in SQL and runs the checks
+ * (the host passes a worker thread, B8b; the default runs in process). A
+ * check the organization's grants or licence do not allow reads nothing.
+ * Requests run one after another. A failed evaluation, or rows refreshed
+ * or removed while it ran, is said for that resource; an abort of the
+ * evaluator rejects.
  */
-export function answerWithChecks(input: {
+export async function answerWithChecks(input: {
   store: IntelligenceSqliteStore;
   tenantId: string;
   conversationId: string;
   access: CheckAccess;
   requests: readonly ChecksRequest[];
   timestampLocale?: ChatDateTimeLocale | undefined;
-}): ChecksAnswer {
+  evaluate?: ChecksEvaluator | undefined;
+  signal?: AbortSignal | undefined;
+}): Promise<ChecksAnswer> {
   if (input.requests.length === 0) return { content: CHECKS_UNSUPPORTED_RESOURCE, tables: [], trace: [], results: [], detail: "No check ran: Checks cover sign-ins and devices only" };
   const parts: string[] = [];
   const tables: ChatDataTable[] = [];
@@ -202,22 +209,46 @@ export function answerWithChecks(input: {
   const results: CheckResult[] = [];
   const details: string[] = [];
   const time = (iso: string) => formatChatDateTime(new Date(iso), { ...input.timestampLocale, year: "numeric" }) ?? iso;
+  const evaluate = input.evaluate ?? inProcessChecks(input.store);
   for (const request of input.requests) {
     const checks = checksForResource(request.resource);
     const label = LABELS[request.resource] ?? definitionForResource(request.resource).label;
     const noun = NOUNS[request.resource] ?? "rows";
-    const read = checks.some((check) => gateCheck(check, input.access).allowed) ? readRows(input, request, checks, time) : undefined;
+    let read = checks.some((check) => gateCheck(check, input.access).allowed) ? readRows(input, request, checks, time) : undefined;
     const lines: string[] = [];
     if (read?.unread) {
       parts.push(read.unread);
       continue;
     }
-    const coverage: CheckCoverageInput = read?.coverage ?? { organization: input.tenantId, revision: "", capped: false };
-    const evaluated = checks.map((check) => runCheck(check, { rows: read?.rows ?? [], coverage, access: input.access }));
+    let coverage: CheckCoverageInput = read?.coverage ?? { organization: input.tenantId, revision: "", capped: false };
+    let outcome: ChecksJobResult | undefined;
+    if (read?.projection) {
+      try {
+        outcome = await evaluate({ projection: read.projection, checks: checks.map((check) => check.id), coverage, access: input.access });
+      } catch (error) {
+        if (input.signal?.aborted) throw error;
+        const reason = (error instanceof Error ? error.message : String(error)).trim().replace(/([^.])$/, "$1.");
+        parts.push(`The checks on ${label} could not run: ${reason} Nothing was evaluated. Ask again; if it fails again, restart OpenAdminOS and ask again.`);
+        continue;
+      }
+      // The rows were read away from this thread: a refresh, clear or expiry since this thread's look (including one
+      // that made the evaluator find an answer's rows gone) would not match the coverage, so nothing is shown.
+      if (read.stamp() !== read.stampAtRead) {
+        parts.push(`${label} changed while the checks ran (refreshed, cleared or expired), so no result is shown. Ask again to run the checks on the rows as they are now.`);
+        continue;
+      }
+      if (outcome.kind === "expired" && read.expired) {
+        // Unchanged here yet gone for the evaluator (it read with a later clock): said as expired.
+        read = read.expired;
+        coverage = read.coverage;
+      }
+    }
+    const evaluated = outcome?.kind === "evaluated" ? outcome.results : checks.map((check) => runCheck(check, { rows: [], coverage, access: input.access }));
+    const rowCount = outcome?.kind === "evaluated" ? outcome.rowCount : 0;
     results.push(...evaluated);
     const ran = evaluated.filter((result) => result.state !== "not-evaluated");
     // "Checks ran on 44 devices" is said only when a check did run on them.
-    if (read && ran.length) lines.push(leadLine(request, read.rows.length, noun));
+    if (read && ran.length) lines.push(leadLine(request, rowCount, noun));
     lines.push(...(read?.notes ?? []));
     for (const result of evaluated) lines.push(resultLine(result, label, noun, read?.refreshedAt, time));
     if (ran[0]) lines.push(coverageLine(ran[0], noun, read?.refreshedAt, time));
@@ -260,7 +291,7 @@ export function answerWithChecks(input: {
     if (read && ran.length) {
       const now = new Date().toISOString();
       const findings = withFindings.reduce((sum, result) => sum + result.findings.length, 0);
-      const summary = `Checks on ${read.rows.length.toLocaleString("en-US")} ${noun} · ${findings} ${findings === 1 ? "finding" : "findings"}`;
+      const summary = `Checks on ${rowCount.toLocaleString("en-US")} ${noun} · ${findings} ${findings === 1 ? "finding" : "findings"}`;
       details.push(summary);
       trace.push({
         id: `tool_${randomUUID()}`,
@@ -278,7 +309,11 @@ export function answerWithChecks(input: {
 }
 
 interface RowsRead {
-  rows: AggregateRow[];
+  /** What the evaluator reads; none when nothing can be read (an expired answer). */
+  projection?: ProjectRowsInput;
+  /** Identifies the rows read: compared with stampAtRead after the evaluation. */
+  stamp: () => string | undefined;
+  stampAtRead: string | undefined;
   coverage: CheckCoverageInput;
   refreshedAt?: string;
   status?: { rows: number; lastError?: string };
@@ -292,6 +327,8 @@ interface RowsRead {
   unread?: string;
   /** The full rows behind evidence ids, for the evidence table. */
   evidenceRows: (ids: string[]) => unknown[];
+  /** An answer's live rows as read when they are gone: used when the evaluator finds them expired. */
+  expired?: RowsRead;
 }
 
 function readRows(
@@ -310,19 +347,21 @@ function readRows(
     const scope = { tenantId, ...ref };
     const collection = store.getChatAnswerCollection(scope);
     const pinnedIds = source.kind === "pinned" ? source.ids : undefined;
-    const iterator = collection
-      ? store.projectRows({ source: { kind: "answer", ...scope }, fields, ...(pinnedIds ? { ids: pinnedIds } : source.kind === "live-list" ? { filters: source.context.filters } : {}) })
-      : undefined;
     const evidenceRows = (ids: string[]) => store.countGraphCache({ tenantId, resource, ids, listLimit: ids.length, answer: ref }).rows ?? [];
-    if (!collection || !iterator) {
-      return { rows: [], coverage: { organization: tenantId, revision: live.messageId, capped: false, expired: true }, notes: [], evidenceRows };
-    }
-    const rows = [...iterator] as AggregateRow[];
+    const stamp = () => {
+      const current = store.getChatAnswerCollection(scope);
+      return current ? `${current.collectedAt}#${current.rowCount}` : undefined;
+    };
+    const expired: RowsRead = { stamp, stampAtRead: undefined, coverage: { organization: tenantId, revision: live.messageId, capped: false, expired: true }, notes: [], evidenceRows };
+    if (!collection) return expired;
     const { coveredInterval: covered, stopReason } = collection;
     // The covered interval is exact: every entry in it was collected, so it is the window and nothing in it is cut.
     // How the collection stopped short of the asked interval is said with the coverage. Nothing covered: no window.
     return {
-      rows,
+      projection: { source: { kind: "answer", ...scope }, fields, ...(pinnedIds ? { ids: pinnedIds } : source.kind === "live-list" ? { filters: source.context.filters } : {}) },
+      stamp,
+      stampAtRead: `${collection.collectedAt}#${collection.rowCount}`,
+      expired,
       refreshedAt: collection.collectedAt,
       coverage: {
         organization: tenantId,
@@ -341,26 +380,35 @@ function readRows(
   const definition = definitionForResource(resource);
   const label = LABELS[resource] ?? definition.label;
   const status = store.getGraphCacheStatus(tenantId, [definition])[0];
+  // What the rows and the coverage come from: the snapshot and the refresh's record. An empty refreshed cache and a
+  // cleared one differ (refreshedAt), as do two refreshes with the same rows (snapshot id).
+  const stampOf = (current: typeof status) => JSON.stringify([
+    store.graphCacheRevision(tenantId, resource)?.snapshotId ?? null,
+    current?.refreshedAt ?? null, current?.rows ?? null, current?.pageLimitReached ?? null, current?.tenantTotal ?? null,
+  ]);
+  const stamp = () => stampOf(store.getGraphCacheStatus(tenantId, [definition])[0]);
   if (!status?.refreshedAt) {
     const failed = status?.lastError ? ` The last refresh failed: ${status.lastError}` : "";
-    return { rows: [], coverage: { organization: tenantId, revision: "", capped: false }, notes: [], evidenceRows: () => [], unread: `${label} are not in the cache yet, so no check ran.${failed} Refresh ${label} in ${REFRESH_PLACE}, then ask again.` };
+    return { stamp, stampAtRead: undefined, coverage: { organization: tenantId, revision: "", capped: false }, notes: [], evidenceRows: () => [], unread: `${label} are not in the cache yet, so no check ran.${failed} Refresh ${label} in ${REFRESH_PLACE}, then ask again.` };
   }
   const notes = status.lastError ? [`The last refresh of ${label} failed: ${status.lastError} The checks ran on the rows cached ${time(status.refreshedAt)}.`] : [];
   const log = checks.some((check) => check.timeField);
   const revision = store.graphCacheRevision(tenantId, resource);
   const base = {
+    stamp,
+    stampAtRead: stampOf(status),
     refreshedAt: status.refreshedAt,
     status: { rows: status.rows, ...(status.lastError ? { lastError: status.lastError } : {}) },
     evidenceRows: (ids: string[]) => store.countGraphCache({ tenantId, resource, ids, listLimit: ids.length }).rows ?? [],
   };
   if (source.kind === "pinned") {
-    const rows = [...store.projectRows({ source: { kind: "cache", tenantId, resource }, fields, ids: source.ids })] as AggregateRow[];
+    const projection: ProjectRowsInput = { source: { kind: "cache", tenantId, resource }, fields, ids: source.ids };
     const changes = pinnedRowChanges(store, tenantId, { context: source.context, ids: source.ids });
     const line = changes ? pinnedChangeLine({ resource, ...changes }) : undefined;
     // The pinned rows are the whole input: no cache window and no cap, so their own times are the coverage.
-    return { ...base, rows, coverage: { organization: tenantId, revision: revision?.snapshotId ?? status.refreshedAt, capped: false }, notes: [...(line ? [line] : []), ...notes] };
+    return { ...base, projection, coverage: { organization: tenantId, revision: revision?.snapshotId ?? status.refreshedAt, capped: false }, notes: [...(line ? [line] : []), ...notes] };
   }
-  const rows = [...store.projectRows({ source: { kind: "cache", tenantId, resource }, fields })] as AggregateRow[];
+  const projection: ProjectRowsInput = { source: { kind: "cache", tenantId, resource }, fields };
   const coverage: CheckCoverageInput = {
     organization: tenantId,
     revision: revision?.snapshotId ?? status.refreshedAt,
@@ -369,7 +417,7 @@ function readRows(
     capped: status.pageLimitReached === true || (!log && status.tenantTotal !== undefined && status.rows < status.tenantTotal),
   };
   const reRead = source.kind === "cache" && source.reReadReason ? [reReadLine(source.reReadReason)] : [];
-  return { ...base, rows, coverage, notes: [...reRead, ...notes] };
+  return { ...base, projection, coverage, notes: [...reRead, ...notes] };
 }
 
 function leadLine(request: ChecksRequest, rows: number, noun: string): string {

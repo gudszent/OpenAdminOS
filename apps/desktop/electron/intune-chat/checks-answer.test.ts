@@ -205,7 +205,7 @@ describe("Checks trigger (closed English phrase list)", () => {
 
   it("answers a request with no resource that has checks in code, running nothing", async () => {
     await withApp({ seed: seedDevices }, async ({ cache }) => {
-      const answer = answerWithChecks({ store: cache, tenantId: tenant.id, conversationId: "none", access: {}, requests: [] });
+      const answer = await answerWithChecks({ store: cache, tenantId: tenant.id, conversationId: "none", access: {}, requests: [] });
       assert.equal(answer.content, CHECKS_UNSUPPORTED_RESOURCE);
       assert.deepEqual([answer.tables, answer.trace, answer.results], [[], [], []]);
     });
@@ -228,7 +228,7 @@ describe("Checks trigger (closed English phrase list)", () => {
 describe("Checks parity: Chat and the run-checks step give the same findings on the same rows", () => {
   it("sign-in fixture", async () => {
     await withApp({ seed: seedSignIns() }, async ({ cache }) => {
-      const chat = answerWithChecks({ store: cache, tenantId: tenant.id, conversationId: "none", access: { grantedScopes: tenant.grantedScopes, entraTier: "p1" }, requests: [{ resource: "signIns", source: { kind: "cache" } }] });
+      const chat = await answerWithChecks({ store: cache, tenantId: tenant.id, conversationId: "none", access: { grantedScopes: tenant.grantedScopes, entraTier: "p1" }, requests: [{ resource: "signIns", source: { kind: "cache" } }] });
       const agent = await runtimeChecks({ path: "/auditLogs/signIns", scopes: ["AuditLog.Read.All"], services: ["entra"], tier: "p1", checks: SIGN_IN_CHECKS, rows: signInRows() });
       assert.deepEqual(verdicts(chat.results), verdicts(agent));
       assert.deepEqual(chat.results.map((result) => result.state), ["findings", "findings"]);
@@ -237,7 +237,7 @@ describe("Checks parity: Chat and the run-checks step give the same findings on 
 
   it("device fixture (the Chat side of compliance overview's parity)", async () => {
     await withApp({ seed: seedDevices }, async ({ cache }) => {
-      const chat = answerWithChecks({ store: cache, tenantId: tenant.id, conversationId: "none", access: {}, requests: [{ resource: "managedDevices", source: { kind: "cache" } }] });
+      const chat = await answerWithChecks({ store: cache, tenantId: tenant.id, conversationId: "none", access: {}, requests: [{ resource: "managedDevices", source: { kind: "cache" } }] });
       const agent = await runtimeChecks({ path: "/deviceManagement/managedDevices", scopes: ["DeviceManagementManagedDevices.Read.All"], services: ["intune"], tier: "free", checks: ["devices.noncompliant-by-os-version"], rows: deviceFixture() });
       assert.deepEqual(verdicts(chat.results), verdicts(agent));
       const result = chat.results[0]!;
@@ -270,7 +270,7 @@ describe("Checks parity (B7): package, run-checks step and Chat on the same fixt
     ["bucket edges and time zones", bucketEdgeSignIns],
   ];
   const access = { grantedScopes: tenant.grantedScopes, entraTier: "p1" as const };
-  const chatOn = (cache: IntelligenceSqliteStore) =>
+  const chatOn = async (cache: IntelligenceSqliteStore) =>
     answerWithChecks({ store: cache, tenantId: tenant.id, conversationId: "none", access, requests: [{ resource: "signIns", source: { kind: "cache" } }], timestampLocale: { locale: "en-GB", timeZone: "Asia/Kathmandu" } });
   const packageOn = (rows: AggregateRow[], chat: readonly CheckResult[], capped = false) =>
     runChecks(SIGN_IN_CHECKS, { rows, coverage: { organization: tenant.id, revision: chat[0]!.coverage.revision, window: chat[0]!.coverage.askedWindow!, capped }, access });
@@ -280,7 +280,7 @@ describe("Checks parity (B7): package, run-checks step and Chat on the same fixt
     it(`sign-ins: ${label}`, async () => {
       const rows = fixture();
       await withApp({ seed: seedSignIns(rows as Array<Record<string, unknown>>) }, async ({ cache }) => {
-        const chat = chatOn(cache);
+        const chat = await chatOn(cache);
         const agent = await runtimeChecks({ path: "/auditLogs/signIns", scopes: ["AuditLog.Read.All"], services: ["entra"], tier: "p1", checks: SIGN_IN_CHECKS, rows });
         assert.deepEqual(chat.results, packageOn(rows, chat.results));
         assert.deepEqual(verdicts(chat.results), verdicts(agent));
@@ -309,7 +309,7 @@ describe("Checks parity (B7): package, run-checks step and Chat on the same fixt
   it("shared-IP false positive: factual title and the error-code split, in every consumer, no attack wording", async () => {
     const rows = sharedIpSignIns();
     await withApp({ seed: seedSignIns(rows as Array<Record<string, unknown>>) }, async ({ cache }) => {
-      const chat = chatOn(cache);
+      const chat = await chatOn(cache);
       const agent = await runtimeChecks({ path: "/auditLogs/signIns", scopes: ["AuditLog.Read.All"], services: ["entra"], tier: "p1", checks: SIGN_IN_CHECKS, rows });
       const title = "Failed sign-ins for 9 users from one IP in 15 minutes (threshold: 8)";
       for (const results of [chat.results, agent, packageOn(rows, chat.results)]) {
@@ -328,7 +328,7 @@ describe("Checks parity (B7): package, run-checks step and Chat on the same fixt
   it("cap-truncated window: Chat equals the package on the capped read and says none for the covered window only", async () => {
     const rows = cappedSignIns();
     await withApp({ seed: seedSignIns(rows as Array<Record<string, unknown>>, { pageLimitReached: true, refreshedAt: CAPPED_ASKED_WINDOW.to }) }, async ({ cache }) => {
-      const chat = chatOn(cache);
+      const chat = await chatOn(cache);
       assert.deepEqual(chat.results[0]!.coverage.askedWindow, CAPPED_ASKED_WINDOW);
       assert.deepEqual(chat.results, packageOn(rows, chat.results, true));
       for (const result of chat.results) {
@@ -348,7 +348,7 @@ describe("Checks parity (B7): package, run-checks step and Chat on the same fixt
 
   it("bucket edges: UTC buckets in the results, shown in the device time zone in Chat", async () => {
     await withApp({ seed: seedSignIns(bucketEdgeSignIns() as Array<Record<string, unknown>>) }, async ({ cache }) => {
-      const chat = chatOn(cache);
+      const chat = await chatOn(cache);
       const finding = chat.results[0]!.state === "findings" ? chat.results[0]!.findings[0]! : undefined;
       assert.deepEqual(finding?.bucket, { from: "2026-12-01T10:15:00.000Z", to: "2026-12-01T10:30:00.000Z" });
       assert.equal(chat.tables.find((table) => table.id === "checks-signins.failures-per-user-15m")!.rows[0]![2], "1 Dec 2026, 16:00 to 1 Dec 2026, 16:15");
@@ -357,7 +357,7 @@ describe("Checks parity (B7): package, run-checks step and Chat on the same fixt
 
   it("devices: same findings and rows set apart in all three", async () => {
     await withApp({ seed: seedDevices }, async ({ cache }) => {
-      const chat = answerWithChecks({ store: cache, tenantId: tenant.id, conversationId: "none", access: {}, requests: [{ resource: "managedDevices", source: { kind: "cache" } }] });
+      const chat = await answerWithChecks({ store: cache, tenantId: tenant.id, conversationId: "none", access: {}, requests: [{ resource: "managedDevices", source: { kind: "cache" } }] });
       const agent = await runtimeChecks({ path: "/deviceManagement/managedDevices", scopes: ["DeviceManagementManagedDevices.Read.All"], services: ["intune"], tier: "free", checks: ["devices.noncompliant-by-os-version"], rows: deviceFixture() });
       const direct = runChecks(["devices.noncompliant-by-os-version"], { rows: deviceFixture(), coverage: { organization: tenant.id, revision: chat.results[0]!.coverage.revision, capped: false }, access: {} });
       assert.deepEqual(chat.results, direct);
@@ -545,11 +545,11 @@ describe("Checks in Chat", () => {
     await withApp({ seed: seedSignIns([...burst, ...newer], { pageLimitReached: true }) }, async ({ cache }) => {
       const ids = burst.map((row) => row.id);
       const context = { version: 2 as const, tenantId: tenant.id, question: "Which sign-ins failed?", resource: "signIns" as const, filters: [], label: "sign-ins", total: 12, ids, computedAt: REFRESHED_AT };
-      const pinned = answerWithChecks({ store: cache, tenantId: tenant.id, conversationId: "none", access: {}, requests: [{ resource: "signIns", source: { kind: "pinned", context, ids } }] });
+      const pinned = await answerWithChecks({ store: cache, tenantId: tenant.id, conversationId: "none", access: {}, requests: [{ resource: "signIns", source: { kind: "pinned", context, ids } }] });
       assert.equal(pinned.results[0]!.state, "findings");
       assert.match(pinned.content, /12 failed sign-ins for one user in 15 minutes/);
       // The same rows as the capped cache window lose that oldest bucket, and say so.
-      const window = answerWithChecks({ store: cache, tenantId: tenant.id, conversationId: "none", access: {}, requests: [{ resource: "signIns", source: { kind: "cache" } }] });
+      const window = await answerWithChecks({ store: cache, tenantId: tenant.id, conversationId: "none", access: {}, requests: [{ resource: "signIns", source: { kind: "cache" } }] });
       assert.equal(window.results[0]!.state, "none");
       assert.match(window.content, /is covered only from/);
     });
@@ -557,7 +557,7 @@ describe("Checks in Chat", () => {
 
   it("links each finding to its rows in the evidence table", async () => {
     await withApp({ seed: seedSignIns() }, async ({ cache }) => {
-      const answer = answerWithChecks({ store: cache, tenantId: tenant.id, conversationId: "none", access: {}, requests: [{ resource: "signIns", source: { kind: "cache" } }] });
+      const answer = await answerWithChecks({ store: cache, tenantId: tenant.id, conversationId: "none", access: {}, requests: [{ resource: "signIns", source: { kind: "cache" } }] });
       const evidence = answer.tables.find((table) => table.id === "checks-evidence-signIns")!;
       const idColumn = evidence.columns.indexOf("id");
       const evidenceIds = new Set(evidence.rows.map((row) => row[idColumn]));

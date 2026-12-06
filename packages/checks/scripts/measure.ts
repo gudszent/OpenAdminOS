@@ -1,7 +1,7 @@
 // Measures Checks runtime and memory (plan item B8). Not a test and not in
 // the test glob. Synthetic rows only: no tenant data, no network, no model.
 //
-//   node --import tsx packages/checks/scripts/measure.ts --rows 10000,100000 [--runs 5]
+//   node --import tsx packages/checks/scripts/measure.ts --rows 10000,100000 [--runs 5] [--scenarios a,b] [--built]
 //
 // Each scenario runs in a fresh child process per run, so peak RSS belongs
 // to that scenario alone. Stores are seeded once per row count in a temp
@@ -10,7 +10,10 @@
 // checks), the longest single synchronous call, the peak RSS increase over
 // the child's baseline after setup (sampled every millisecond from a worker
 // thread; the largest over all runs), and the heap still in use right after
-// the call, before any forced collection.
+// the call, before any forced collection. The worker-* scenarios run Chat's
+// path since B8b (projection and checks in a worker thread, checks-thread.ts):
+// for them "longest sync" is the longest main-thread event-loop stall during
+// the call, sampled by a 1 ms timer, and RSS includes the worker's heap.
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { cpus, tmpdir, totalmem } from "node:os";
@@ -27,7 +30,10 @@ const END = Date.parse("2026-12-06T00:00:00.000Z");
 const DAYS = 7;
 const SIGNIN_CHECKS = BUILT_IN_CHECKS.filter((check) => check.resource === "signIns");
 const DEVICE_CHECKS = BUILT_IN_CHECKS.filter((check) => check.resource === "managedDevices");
-const SCENARIOS = ["memory-signins", "memory-devices", "cache-signins", "cache-devices", "answer-signins", "run-checks-transform"] as const;
+const SCENARIOS = [
+  "memory-signins", "memory-devices", "cache-signins", "cache-devices", "answer-signins", "run-checks-transform",
+  "worker-cache-signins", "worker-cache-devices", "worker-answer-signins",
+] as const;
 type Scenario = (typeof SCENARIOS)[number];
 
 /** Deterministic PRNG (mulberry32), so every run sees the same rows. */
@@ -224,8 +230,42 @@ async function child(scenario: Scenario, count: number, dbPath: string): Promise
     checks.map((check) => timed(check.id, () => runCheck(check, { rows, coverage: { organization: TENANT, revision: "bench", capped: false }, access: {} })));
 
   let results: CheckResult[] = [];
+  let stall: (() => number) | undefined;
   const start = performance.now();
-  if (scenario === "memory-signins") results = checkAll(SIGNIN_CHECKS, input!);
+  if (scenario.startsWith("worker-")) {
+    // --built: the worker the app ships (dist-electron, after `npm run build:electron -w @openadminos/desktop`), not the .ts source through tsx.
+    const { checksInWorker } = (process.env.CHECKS_MEASURE_BUILT === "1"
+      ? await import("../../../apps/desktop/dist-electron/electron/intune-chat/checks-thread.js" as string)
+      : await import("../../../apps/desktop/electron/intune-chat/checks-thread.js")) as typeof import("../../../apps/desktop/electron/intune-chat/checks-thread.js");
+    const signins = scenario !== "worker-cache-devices";
+    const checks = signins ? SIGNIN_CHECKS : DEVICE_CHECKS;
+    // The main thread's longest gap between 1 ms timer ticks while the worker runs.
+    let last = performance.now();
+    let longest = 0;
+    const ticker = setInterval(() => {
+      const now = performance.now();
+      longest = Math.max(longest, now - last);
+      last = now;
+    }, 1);
+    stall = () => longest;
+    const outcome = await checksInWorker(dbPath, {
+      projection: {
+        source: scenario === "worker-answer-signins"
+          ? { kind: "answer", tenantId: TENANT, conversationId: CONVERSATION, messageId: MESSAGE }
+          : { kind: "cache", tenantId: TENANT, resource: signins ? "signIns" : "managedDevices" },
+        fields: fieldsOf(checks),
+      },
+      checks: checks.map((check) => check.id),
+      coverage: { organization: TENANT, revision: "bench", capped: false },
+      access: {},
+    });
+    longest = Math.max(longest, performance.now() - last);
+    clearInterval(ticker);
+    if (outcome.kind !== "evaluated") throw new Error("The seeded answer rows are gone or expired.");
+    if (outcome.rowCount !== count) throw new Error(`Expected ${count} rows, read ${outcome.rowCount}.`);
+    phases.worker = performance.now() - start;
+    results = outcome.results;
+  } else if (scenario === "memory-signins") results = checkAll(SIGNIN_CHECKS, input!);
   else if (scenario === "memory-devices") results = checkAll(DEVICE_CHECKS, input!);
   else if (scenario === "cache-signins" || scenario === "cache-devices") {
     const signins = scenario === "cache-signins";
@@ -273,7 +313,7 @@ async function child(scenario: Scenario, count: number, dbPath: string): Promise
   const peakRssDeltaMb = Math.max(0, (await sampler.stop()) - baselineRss) / MB;
   store?.close();
   const findings = Object.fromEntries(results.map((result) => [result.check.id, result.state === "findings" ? result.findings.length : result.state]));
-  const syncPhases = scenario === "run-checks-transform" ? { "Run checks": phases["Run checks"] ?? wallMs } : phases;
+  const syncPhases = stall ? { stall: stall() } : scenario === "run-checks-transform" ? { "Run checks": phases["Run checks"] ?? wallMs } : phases;
   return { scenario, rows: count, wallMs, phases, longestSyncMs: Math.max(...Object.values(syncPhases)), peakRssDeltaMb, heapDeltaMb, findings };
 }
 
@@ -322,6 +362,7 @@ async function main(): Promise<void> {
   const counts = option("--rows", "10000,100000").split(",").map(Number);
   const runs = Number(option("--runs", "5"));
   const only = option("--scenarios", SCENARIOS.join(",")).split(",") as Scenario[];
+  if (args.includes("--built")) process.env.CHECKS_MEASURE_BUILT = "1";
   console.log(`Node ${process.version}, ${cpus()[0]?.model ?? "unknown CPU"} (${cpus().length} cores), ${Math.round(totalmem() / 1024 ** 3)} GB, ${process.platform} ${process.arch}`);
   console.log(`Median of ${runs} runs, each in a fresh process. Peak RSS delta is the largest over the runs.\n`);
   const dir = mkdtempSync(join(tmpdir(), "openadminos-checks-bench-"));

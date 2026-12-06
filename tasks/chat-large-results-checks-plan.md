@@ -779,6 +779,68 @@ Chunking the projection needs a read snapshot first, because `projectRows`
 reads the live table and must be drained with no await between rows. 10,000 rows
 stay under every limit (longest call 50 ms).
 
+**B8b (2026-12-06, Neumann, uncommitted on b32b3987; revised after the
+Astra and Fable reviews): Chat's Checks run in a worker thread.**
+`row-projection.ts` now holds `projectRows`, `chatAnswerCollection` and the
+SQL helpers they share with the store (predicates, field paths, `readJson`,
+`utcIso`); it imports nothing at run time beyond Node. The store's
+`projectRows` and `getChatAnswerCollection` call it on the store's
+connection, so there is one copy of the SQL. `checks-thread.ts` holds
+`evaluateChecks` (a projection drained, then `runCheck` per id) and
+`checksInWorker`, which starts `checks-worker.ts` per resource request. The
+worker opens the database itself with node:sqlite `readOnly`, loads only
+`row-projection.ts` and `@openadminos/checks` (not the store or
+`@openadminos/runtime`), and posts only the `CheckResult` objects and the row
+count. Main keeps gating, the coverage inputs, the evidence rows and the
+answer text. One worker at a time per answer (requests run in turn). Stop
+terminates the worker; the turn then ends as stopped. A worker failure says
+"The checks on <label> could not run: <reason> Nothing was evaluated. Ask
+again; …".
+
+Because rows are read off the main thread, main stamps what it based the
+coverage on and compares after the evaluation, before any other branch. For
+the cache the stamp is the snapshot id plus the refresh record (refreshedAt,
+row count, pageLimitReached, tenantTotal), so an empty refreshed cache and a
+cleared one differ (Astra). For an answer's live rows it is the collection's
+time and row count, and gone reads as a change, so an expiry during the run
+says "<label> changed while the checks ran …" instead of a result (Astra).
+The agent `run-checks` transform stays in process: its rows are already in
+memory from the Graph step, and copying 100,000 rows to a worker costs about
+what the checks cost. Worker parity on every B7 fixture (12,000 rows, capped
+window, devices) and on answer rows, abort, tenant and conversation
+isolation, error mapping and both stamp races:
+`electron/intune-chat/checks-thread.test.ts`.
+
+Re-measured after the revision (same machine and data as above; "longest
+sync" for worker runs is the longest main-thread event-loop stall, sampled
+by a 1 ms timer; RSS includes the worker). `--built` runs the shipped
+`dist-electron` worker; tsx runs the source. Before the revision the worker
+loaded the store and runtime: 100,000 sign-ins took 916-965 ms and +256 to
++264 MB.
+
+| Rows | Scenario | Wall ms (tsx / built) | Main-thread stall ms | Peak RSS MB (tsx / built) |
+| ---: | --- | ---: | ---: | ---: |
+| 10,000 | worker: cache + 2 sign-in checks | 105 / 105 | 1 | +54 / +38 |
+| 10,000 | worker: cache + device check | 63 / 61 | 1-2 | +32 / +30 |
+| 10,000 | worker: answer rows + 2 sign-in checks | 103 / 97 | 1-2 | +39 / +43 |
+| 100,000 | worker: cache + 2 sign-in checks | 844 / 723 | 1 | +192 / +188 |
+| 100,000 | worker: cache + device check | 326 / 287 | 1-2 | +109 / +102 |
+| 100,000 | worker: answer rows + 2 sign-in checks | 722 / 669 | 1-2 | +192 / +190 |
+
+The in-process figures in the same run were 726 ms / +173 MB (cache
+sign-ins), 283 ms / +72 MB (cache devices) and 689 ms / +173 MB (answer
+rows) at 100,000 rows. The main-thread block is now 1-2 ms (was up to
+797 ms). A worker start costs about 8 ms and +9 MB in plain Node (was
+115 ms and +79 MB). Shipped total time is within 0-5 % of in process, and
+peak memory is about 15-30 MB above it. Everything stays under 2 s and
+256 MB.
+
+Packaged path: an asar holding the built `dist-electron` ran under Electron
+42.8.1 (main process). The worker and `row-projection.js` loaded from inside
+the asar, opened the database with node:sqlite, and returned results equal
+to the in-process ones on 12,000 rows in 86 ms. No electron-builder package
+was built.
+
 ### B9. In-app verification and docs (Semmelweis, Arany)
 
 Status 2026-12-06: in-app rounds done (see the Execution log); SPEC records the results and known limits. No result is logged for item 4 (sign-ins part not granted); parity with the Sign-in failure explainer (item 2) cannot run until B5 is built. Agent READMEs are not changed because B5 and B5b are not built.

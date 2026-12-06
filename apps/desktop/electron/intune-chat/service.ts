@@ -163,6 +163,7 @@ import {
   type StructuredQuery,
 } from "./structured-question.js";
 import { answerWithChecks, checksRequests, type ChecksRequest } from "./checks-answer.js";
+import { workerChecks } from "./checks-thread.js";
 import { liveCoverageText, missingValueLines, pinnedChangeLine, reReadLine } from "./count-answer.js";
 import {
   GRAPH_CACHE_RESOURCES,
@@ -2536,7 +2537,7 @@ export class IntuneChatService {
       assistantContent = writeIntentBlockedMessage(agentSuggestions);
       responseModel = undefined;
     } else if (checks) {
-      assistantContent = this.checksAnswer({ store, tenant, conversationId: conversation.id, requests: checks, steps, attach: loopAttachTable, trace: (entries) => { (toolTrace ??= []).push(...entries); } });
+      assistantContent = await this.checksAnswer({ store, tenant, conversationId: conversation.id, requests: checks, steps, attach: loopAttachTable, trace: (entries) => { (toolTrace ??= []).push(...entries); } });
       responseModel = undefined;
     } else if (accessBlockedMessage) {
       assistantContent = accessBlockedMessage;
@@ -3543,7 +3544,7 @@ export class IntuneChatService {
       responseModel = undefined;
       emitDelta(assistantContent);
     } else if (checks) {
-      assistantContent = this.checksAnswer({ store, tenant, conversationId: conversation.id, requests: checks, steps, attach: loopAttachTable, trace: (entries) => { (toolTrace ??= []).push(...entries); } });
+      assistantContent = await this.checksAnswer({ store, tenant, conversationId: conversation.id, requests: checks, steps, attach: loopAttachTable, trace: (entries) => { (toolTrace ??= []).push(...entries); }, signal: options.signal });
       responseModel = undefined;
       emitDelta(assistantContent);
     } else if (accessBlockedMessage) {
@@ -4144,20 +4145,31 @@ export class IntuneChatService {
 
   /**
    * The code-written answer to a Checks question (checks-answer.ts): its
-   * text, with the findings as "Checks" tables the model never sees.
+   * text, with the findings as "Checks" tables the model never sees. The
+   * rows are read and checked in a worker thread (B8b); a Stop ends it, and
+   * the caller's stop check then ends the turn as stopped.
    */
-  private checksAnswer(input: { store: IntelligenceSqliteStore; tenant: TenantRecord; conversationId: string; requests: readonly ChecksRequest[]; steps: ChatStepRecorder; attach: (table: ChatDataTable) => boolean; trace: (entries: IntuneChatToolTraceEntry[]) => void }): string {
+  private async checksAnswer(input: { store: IntelligenceSqliteStore; tenant: TenantRecord; conversationId: string; requests: readonly ChecksRequest[]; steps: ChatStepRecorder; attach: (table: ChatDataTable) => boolean; trace: (entries: IntuneChatToolTraceEntry[]) => void; signal?: AbortSignal | undefined }): Promise<string> {
     const step = input.steps.start({ kind: "tool", title: "Running checks", origin: "device", originLabel: ON_DEVICE });
-    const answer = answerWithChecks({
-      store: input.store,
-      tenantId: input.tenant.id,
-      conversationId: input.conversationId,
-      // The recorded grants, as the service registry reads them. Only a verified P1 or P2 tier is passed: a Free or
-      // unknown one never blocks a check (owner decision 2026-12-06), as for live collection.
-      access: { grantedScopes: input.tenant.grantedScopes, ...(input.tenant.entraTier === "p1" || input.tenant.entraTier === "p2" ? { entraTier: input.tenant.entraTier } : {}) },
-      requests: input.requests,
-      timestampLocale: this.host.timestampLocale,
-    });
+    let answer: Awaited<ReturnType<typeof answerWithChecks>>;
+    try {
+      answer = await answerWithChecks({
+        store: input.store,
+        tenantId: input.tenant.id,
+        conversationId: input.conversationId,
+        // The recorded grants, as the service registry reads them. Only a verified P1 or P2 tier is passed: a Free or
+        // unknown one never blocks a check (owner decision 2026-12-06), as for live collection.
+        access: { grantedScopes: input.tenant.grantedScopes, ...(input.tenant.entraTier === "p1" || input.tenant.entraTier === "p2" ? { entraTier: input.tenant.entraTier } : {}) },
+        requests: input.requests,
+        timestampLocale: this.host.timestampLocale,
+        evaluate: workerChecks(input.store.path, input.signal),
+        signal: input.signal,
+      });
+    } catch (error) {
+      // Stopped: the step stays active, and the turn's stop handling settles it as stopped.
+      if (!input.signal?.aborted) throw error;
+      return "";
+    }
     input.steps.finish(step, { detail: answer.detail });
     input.trace(answer.trace);
     // A table the answer's table limit leaves out is said, never dropped silently.
