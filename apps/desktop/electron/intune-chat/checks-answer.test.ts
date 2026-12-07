@@ -372,6 +372,19 @@ describe("Checks in Chat", () => {
   const hosted = { id: "anthropic" as const, model: "claude-sonnet-5-5", local: false };
   const consent = { hostedProviderConsent: { tenantId: tenant.id, providerId: "anthropic" as const, model: hosted.model, acknowledgedAt: new Date().toISOString() } };
 
+  it("runs the device checks from a fresh conversation before tool selection", async () => {
+    await withApp({ seed: seedDevices }, async ({ store, prompts }) => {
+      const input = { content: "Run the device checks", refreshIfStale: false };
+      const sent = await store.sendIntuneChatMessage(input);
+      const streamed = await store.streamIntuneChatMessage(input, () => {});
+      assert.equal(prompts.length, 0);
+      for (const { assistantMessage } of [sent, streamed]) {
+        assert.ok(assistantMessage.steps?.some((step) => step.title === "Running checks"));
+        assert.match(assistantMessage.content, /non-compliant devices/i);
+      }
+    });
+  });
+
   it("is written by code with no model call, the same for a local and a mocked hosted provider, on both send paths", async () => {
     const answers: string[] = [];
     for (const provider of [undefined, hosted]) {

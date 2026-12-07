@@ -6017,6 +6017,7 @@ rows in every consumer.
 - **Chat consumer (built).** The closed English phrase list "what stands out",
   "anything unusual", "anything suspicious" and "run checks", each tested, on a
   resource that has checks, named in the question or taken from the current result.
+  The standalone command “Run the device checks” (with optional “the”) also selects managed devices.
   A negated or quoted use of a phrase does not trigger it. There is no button, and
   broader phrasing is deferred. The answer is written by code for every provider
   with no model call: a "Checks" table per check (its own title field, key, bucket,

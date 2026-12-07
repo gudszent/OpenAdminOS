@@ -98,6 +98,7 @@ function normalize(question: string): string {
 /** The question asks for the checks: a phrase of the list, worded as a request. */
 export function isChecksQuestion(question: string): boolean {
   const text = normalize(question);
+  if (/^run (?:the )?device checks[.!?]?$/.test(text)) return true;
   return TRIGGER.test(text) && !NOT_A_REQUEST.some((pattern) => pattern.test(text));
 }
 

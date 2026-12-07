@@ -44,6 +44,8 @@ All notable changes to OpenAdminOS are recorded here. Format follows [Keep a Cha
 
 ### Fixed
 
+- Chat runs “Run the device checks” against cached managed devices before calling a model or offering external search.
+
 - Chat keeps rows of a large or incomplete live Graph read (`graph_get`) and of large results in voice answers from the model, as for cache reads: the model gets counts and coverage, the rows go to a table.
 - Chat re-attaches to a running answer after the window reloads: the answer so far and its later events are shown, and Stop still works.
 - Chat answers "run checks" on a resource without checks (users, apps, groups, policies) by saying Checks cover sign-ins and devices only, instead of running device checks.
