@@ -6,6 +6,7 @@ import { GraphAccessDeniedError, type GraphAccessContext } from "@openadminos/ag
 import type {
   GraphRequestInput as SdkGraphRequestInput,
   GraphRequestPacing,
+  GraphRetryEvent,
   ManagedDeviceRecord,
   RunGraphApi,
   RunLogLevel,
@@ -289,6 +290,7 @@ export function createGraphAdapter(options: GraphAdapterOptions): RunGraphApi {
         writeAudit: options.writeAudit,
         unauditedWrites: options.unauditedWrites,
         ...(input.pacing ? { pacing: input.pacing } : {}),
+        ...(input.onRetry ? { onRetry: input.onRetry } : {}),
         ...(input.signal ? { signal: options.signal ? AbortSignal.any([options.signal, input.signal]) : input.signal } : {}),
       });
     },
@@ -352,6 +354,8 @@ interface GraphRequestInput {
   signal?: AbortSignal;
   /** See SdkGraphRequestInput.pacing. */
   pacing?: GraphRequestPacing;
+  /** See SdkGraphRequestInput.onRetry. */
+  onRetry?: (event: GraphRetryEvent) => void;
 }
 
 /** What the requests of one call showed, for the audit result of a write. */
@@ -624,7 +628,9 @@ async function sendGraphRequest<T>(input: GraphRequestInput, exchange: GraphExch
             },
           );
         }
-        await sleep(backoffMs(input.retryBackoffMs, attempt), input.signal);
+        const waitMs = backoffMs(input.retryBackoffMs, attempt);
+        input.onRetry?.({ reason: isTimeout ? "timeout" : "network-error", attempt: attempt + 1, maxAttempts: input.maxRetries + 1, waitMs });
+        await sleep(waitMs, input.signal);
         continue;
       }
       if (input.log) {
@@ -747,7 +753,9 @@ async function sendGraphRequest<T>(input: GraphRequestInput, exchange: GraphExch
     }
     if (retryable && attempt < input.maxRetries) {
       if (!(response.status === 429 && input.pacing)) {
-        await sleep((parseRetryAfter(retryAfterHeader) ?? 2) * 1000, input.signal);
+        const waitMs = (parseRetryAfter(retryAfterHeader) ?? 2) * 1000;
+        input.onRetry?.({ reason: response.status === 429 ? "throttled" : "service-error", status: response.status, attempt: attempt + 1, maxAttempts: input.maxRetries, waitMs });
+        await sleep(waitMs, input.signal);
       }
       continue;
     }

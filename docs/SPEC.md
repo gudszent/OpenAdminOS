@@ -5912,7 +5912,14 @@ is deferred and not built.
   large whatever its size.
 - **Live states.** Code writes every state in English: progress ("Collecting
   sign-ins: 12,400 entries back to 18 Nov"), Stop (the covered part is shown as
-  partial), throttling ("Microsoft is limiting requests; waiting 30 s"), retention
+  partial), throttling ("Microsoft is limiting requests; waiting 30 s"), a slow or
+  retried page ("Microsoft Graph is slow to respond; still waiting" after 15 s,
+  then per adapter retry "Microsoft Graph is slow to respond; retrying (attempt 2
+  of 4)", or the network, 5xx or unpaced 429 equivalent; added 2026-12-07 after a
+  30-day read sat on "0 entries" for about 4 minutes through three 60-second
+  timeouts; the Graph adapter reports each retry to a host-only `onRetry`, and the
+  last failed attempt ends in the existing timeout state "Microsoft Graph did not
+  answer in time. Try again in a few minutes."), retention
   shorter than asked, for a verified P1 or P2 tier only ("This organization's
   Microsoft Entra ID P1 or P2 licence keeps sign-in logs for 30 days; covered 30
   of the 45 days asked"), licence (the existing missing-licence copy), a row or time

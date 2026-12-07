@@ -210,6 +210,7 @@ import {
   type DocsIndexPassage,
   liveCollectionProgressText,
   liveCollectionThrottleText,
+  liveCollectionWaitText,
 } from "./chat-steps.js";
 import { collectSignIns, knownSignInRetentionDays, LiveCollectionStop, type LiveSignInCollection } from "./log-collection.js";
 import { TenantValueIndex } from "./tenant-values.js";
@@ -4521,6 +4522,7 @@ export class IntuneChatService {
           write: (rows, record) => { store.appendChatAnswerRows({ ...scope, resource: "signIns", rows, record, collectedAt }); },
           discard: () => store.resetChatAnswerRows(scope),
           onProgress: (progress) => { detail = liveCollectionProgressText(progress); input.steps.update(step, { detail }); },
+          onWait: (wait) => input.steps.update(step, { detail: `${detail}. ${liveCollectionWaitText(wait)}` }),
         });
         const { errorDetail, ...result } = input.stop ? await input.stop.during(work) : await work();
         const collection: LiveSignInCollection = { ...scope, collectedAt, ...result, ...(asked.openEnded ? { openEnded: true } : {}) };

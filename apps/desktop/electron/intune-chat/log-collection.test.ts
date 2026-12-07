@@ -16,7 +16,9 @@ import { readChatResultContext } from "./structured-question.js";
 import { executeIntuneChatTool, liveSignInResult, type IntuneChatToolContext } from "./tools.js";
 import { runAgenticChat } from "./agentic-loop.js";
 import { largeResultObservation } from "./result-size.js";
-import { liveCollectionProgressText, liveCollectionThrottleText } from "./chat-steps.js";
+import { liveCollectionProgressText, liveCollectionThrottleText, liveCollectionWaitText } from "./chat-steps.js";
+import { createGraphAdapter } from "@openadminos/runtime";
+import type { LiveCollectionWait } from "./log-collection.js";
 
 const DAY = 24 * 60 * 60 * 1000;
 const NOW = Date.parse("2026-12-06T12:00:00.000Z");
@@ -166,6 +168,56 @@ describe("live sign-in collection", () => {
       assert.deepEqual(throttled, ["Microsoft is limiting requests; waiting 30 s"]);
       assert.equal(collection.record.stopReason, null);
       assert.equal(collection.rowCount, 1_500);
+    });
+  });
+
+  it("says while a page is slow, and on each timeout that Graph is retrying, then collects the page", async () => {
+    await withStore(async (_store, collect) => {
+      const waits: string[] = [];
+      let fetches = 0;
+      const timeout = Object.assign(new Error("aborted"), { name: "AbortError" });
+      // The real adapter: the first two attempts time out, the third answers after the slow notice.
+      const graph = createGraphAdapter({
+        tokenProvider: async () => "t",
+        retryBackoffMs: 0,
+        fetchImpl: (async () => {
+          fetches += 1;
+          if (fetches <= 2) throw timeout;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          return new Response(JSON.stringify({ value: signIns(3, 30) }), { status: 200 });
+        }) as typeof fetch,
+      });
+      const collection = await collect({ graph, asked: thirtyDays, knownRetentionDays: 30, now: () => NOW, slowRequestMs: 20, onWait: (wait) => waits.push(liveCollectionWaitText(wait)) });
+      assert.deepEqual(waits, [
+        "Microsoft Graph is slow to respond; retrying (attempt 2 of 4)",
+        "Microsoft Graph is slow to respond; retrying (attempt 3 of 4)",
+      ]);
+      assert.equal(collection.record.stopReason, null);
+      assert.equal(collection.rowCount, 3);
+    });
+    await withStore(async (_store, collect) => {
+      const waits: LiveCollectionWait[] = [];
+      const graph = fakeGraph(signIns(3, 30), { before: () => new Promise((resolve) => setTimeout(resolve, 50)) });
+      await collect({ graph, asked: thirtyDays, knownRetentionDays: 30, now: () => NOW, slowRequestMs: 20, onWait: (wait) => waits.push(wait) });
+      assert.deepEqual(waits.map(liveCollectionWaitText), ["Microsoft Graph is slow to respond; still waiting"]);
+    });
+  });
+
+  it("after the last timed-out attempt ends in the designed timeout state with its recovery", async () => {
+    await withStore(async (_store, collect) => {
+      const waits: string[] = [];
+      let fetches = 0;
+      const graph = createGraphAdapter({
+        tokenProvider: async () => "t",
+        retryBackoffMs: 0,
+        fetchImpl: (async () => { fetches += 1; throw Object.assign(new Error("aborted"), { name: "AbortError" }); }) as typeof fetch,
+      });
+      const collection = await collect({ graph, asked: thirtyDays, knownRetentionDays: 30, now: () => NOW, onWait: (wait) => waits.push(liveCollectionWaitText(wait)) });
+      assert.equal(fetches, 4);
+      assert.deepEqual(waits, [2, 3, 4].map((attempt) => `Microsoft Graph is slow to respond; retrying (attempt ${attempt} of 4)`));
+      assert.equal(collection.record.stopReason, "error");
+      assert.equal(collection.stopDetail, "Microsoft Graph did not answer in time. Try again in a few minutes.");
+      assert.equal(liveCoverageText(collection, { exact: false }), "No interactive sign-ins were collected. Microsoft Graph did not answer in time. Try again in a few minutes. Earlier entries were not collected.");
     });
   });
 

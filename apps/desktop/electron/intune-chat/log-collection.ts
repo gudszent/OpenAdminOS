@@ -1,4 +1,4 @@
-import { errorIsGraphSignInRejection, graphAccessDenialFromError, type DetectedEntraTier, type GraphRequestPacing, type RunGraphApi } from "@openadminos/agent-sdk";
+import { errorIsGraphSignInRejection, graphAccessDenialFromError, type DetectedEntraTier, type GraphRequestPacing, type GraphRetryEvent, type RunGraphApi } from "@openadminos/agent-sdk";
 
 import { graphCacheRequestFromNextLink, unwrapGraphCollectionPage, type GraphCacheRequestPage } from "../state-helpers.js";
 import { pathForResource } from "./planner.js";
@@ -29,6 +29,8 @@ import { CHAT_ANSWER_ROW_LIMIT, type ChatAnswerCollectionRecord } from "./sqlite
 
 /** Per answer: at most 5 minutes of collection, pacer waits included. */
 export const LIVE_COLLECTION_TIME_LIMIT_MS = 5 * 60 * 1000;
+/** A request still unanswered after this long is reported as slow, before the adapter's own timeout. */
+export const SLOW_GRAPH_REQUEST_MS = 15_000;
 /** The longest sign-in retention Microsoft Entra offers (P1 and P2); no collection reads further back. */
 export const LONGEST_SIGN_IN_RETENTION_DAYS = 30;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -70,6 +72,9 @@ export interface LiveCollectionProgress {
   oldestEntry?: string;
 }
 
+/** Why a page has not arrived yet: Graph is slow to answer, or the adapter is retrying a failed attempt. */
+export type LiveCollectionWait = { reason: "slow" } | GraphRetryEvent;
+
 export interface CollectSignInsInput {
   graph: RunGraphApi;
   /** The tenant's reporting-API pacer, shared with cache refresh. */
@@ -89,6 +94,9 @@ export interface CollectSignInsInput {
   /** Removes what was written, so no record that claims a full collection is left behind. */
   discard?(): void;
   onProgress?(progress: LiveCollectionProgress): void;
+  /** A page is late: slow, timed out or failed and being retried. The next progress report replaces it. */
+  onWait?(wait: LiveCollectionWait): void;
+  slowRequestMs?: number;
 }
 
 export interface CollectSignInsResult {
@@ -214,13 +222,31 @@ export async function collectSignIns(input: CollectSignInsInput): Promise<Collec
       input.signal?.throwIfAborted();
       if (input.stop?.aborted) return finish("stopped");
       if (now() - started >= timeLimit || deadline.signal.aborted) return finish("time-budget");
-      const response = await input.graph.request({
-        method: "GET",
-        path: next.path,
-        ...(next.query ? { query: next.query } : {}),
-        signal: requestSignal,
-        ...(input.pacing ? { pacing: input.pacing } : {}),
-      });
+      // A page that takes long says so, once, unless a retry has already said more. The clock starts when the pacer
+      // admits the attempt, so a throttling wait the pacer reports is not called slow.
+      let retried = false;
+      let slow: ReturnType<typeof setTimeout> | undefined;
+      const armSlow = () => {
+        clearTimeout(slow);
+        if (!input.onWait || retried) return;
+        slow = setTimeout(() => { if (!retried) input.onWait?.({ reason: "slow" }); }, input.slowRequestMs ?? SLOW_GRAPH_REQUEST_MS);
+        (slow as { unref?: () => void }).unref?.();
+      };
+      const pacing = input.pacing;
+      if (!pacing) armSlow();
+      let response: unknown;
+      try {
+        response = await input.graph.request({
+          method: "GET",
+          path: next.path,
+          ...(next.query ? { query: next.query } : {}),
+          signal: requestSignal,
+          ...(pacing ? { pacing: { beforeAttempt: async (signal) => { clearTimeout(slow); await pacing.beforeAttempt(signal); armSlow(); }, onThrottled: (ms) => pacing.onThrottled(ms) } } : {}),
+          ...(input.onWait ? { onRetry: (event: GraphRetryEvent) => { retried = true; clearTimeout(slow); input.onWait?.(event); } } : {}),
+        });
+      } finally {
+        clearTimeout(slow);
+      }
       const page = unwrapGraphCollectionPage(response);
       // A page can repeat a row: each id counts once.
       const fresh = page.rows.filter((row) => {

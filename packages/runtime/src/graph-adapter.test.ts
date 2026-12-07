@@ -10,7 +10,7 @@ import {
   isGraphHost,
   type GraphWriteAuditSink,
 } from "./graph-adapter.js";
-import { GraphAccessDeniedError } from "@openadminos/agent-sdk";
+import { GraphAccessDeniedError, type GraphRetryEvent } from "@openadminos/agent-sdk";
 
 interface RecordedCall {
   url: string;
@@ -337,8 +337,32 @@ describe("createGraphAdapter transient network faults", () => {
       ),
     });
 
-    await adapter.request({ method: "GET", path: "/users" });
+    const retries: GraphRetryEvent[] = [];
+    await adapter.request({ method: "GET", path: "/users", onRetry: (event) => retries.push(event) });
     assert.equal(calls.length, 2);
+    assert.deepEqual(retries, [{ reason: "timeout", attempt: 2, maxAttempts: 3, waitMs: 0 }]);
+  });
+
+  it("reports each throttled or failed attempt it retries without pacing", async () => {
+    const calls: RecordedCall[] = [];
+    const adapter = createGraphAdapter({
+      tokenProvider: async () => "t",
+      maxRetries: 3,
+      fetchImpl: mockFetch(
+        [
+          new Response("slow down", { status: 429, headers: { "retry-after": "0" } }),
+          new Response("unavailable", { status: 503, headers: { "retry-after": "0" } }),
+          jsonResponse({ value: [] }),
+        ],
+        calls,
+      ),
+    });
+    const retries: GraphRetryEvent[] = [];
+    await adapter.request({ method: "GET", path: "/users", onRetry: (event) => retries.push(event) });
+    assert.deepEqual(retries, [
+      { reason: "throttled", status: 429, attempt: 2, maxAttempts: 3, waitMs: 0 },
+      { reason: "service-error", status: 503, attempt: 3, maxAttempts: 3, waitMs: 0 },
+    ]);
   });
 
   it("gives up after the retry budget and reports the network error", async () => {
@@ -491,7 +515,9 @@ describe("Graph throttling", () => {
         beforeAttempt: async () => { events.push("attempt"); },
         onThrottled: (retryAfterMs) => { events.push(`throttled ${retryAfterMs}`); },
       },
+      onRetry: (event) => { events.push(`retry ${event.reason}`); },
     });
+    // The pacer reports this wait; the retry callback does not repeat it.
     assert.deepEqual(events, ["attempt", "throttled 120000", "attempt"]);
     assert.equal(calls.length, 2);
     assert.ok(Date.now() - started < 1000, "the adapter did not wait out Retry-After itself");

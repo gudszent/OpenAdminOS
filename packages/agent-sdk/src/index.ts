@@ -4880,6 +4880,25 @@ export interface GraphRequestInput {
    * `beforeAttempt` holds the retry until the pacer allows it.
    */
   pacing?: GraphRequestPacing;
+  /**
+   * Host only; never crosses the agent sandbox. Hears each retry the
+   * adapter makes after a timeout, a network error, a 5xx or a 429, before
+   * it waits. With `pacing`, a 429 goes to the pacer instead.
+   */
+  onRetry?(event: GraphRetryEvent): void;
+}
+
+/** A Graph request attempt failed and the adapter is about to retry it. */
+export interface GraphRetryEvent {
+  reason: "timeout" | "network-error" | "throttled" | "service-error";
+  /** The attempt about to be sent, counting the first as 1. */
+  attempt: number;
+  /** The most attempts this request makes for this reason. */
+  maxAttempts: number;
+  /** How long the adapter waits before that attempt. */
+  waitMs: number;
+  /** The HTTP status, for throttled and service-error. */
+  status?: number;
 }
 
 /** Attempt boundary a host pacer puts around each Graph request attempt. */

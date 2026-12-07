@@ -6,6 +6,7 @@ All notable changes to OpenAdminOS are recorded here. Format follows [Keep a Cha
 
 ### Added
 
+- Chat's live sign-in collection says when Microsoft Graph is slow to answer and when it retries a timed-out, failed or throttled request ("retrying (attempt 2 of 4)"), instead of showing an unchanged count for minutes.
 - Chat text answers are formatted as Markdown, with tables for breakdowns and multi-item comparisons and no duplicate of a host-attached table.
 - `run-chat-docs-check.ts` runs documentation questions through the Chat loop on a local model and reports, over repeated runs, whether each answered in the JSON protocol, looked a Graph path up, reached for a tenant tool and gave follow-ups. The cache eval covers tenant questions only.
 - Recorded in `docs/research/prompt-necessity-review-2026-12-05.md` that removing prompt text no code reads changes a 4B model's answers: without the unread `next` lines Qwen3.5-4B grouped one eval question by the wrong field in 18 of 24 runs, against 1 of 24 with them, and 1 of 24 with filler of the same length in their place. The model depends on the prompt's layout there, not on what the lines say. No prompt text was removed.

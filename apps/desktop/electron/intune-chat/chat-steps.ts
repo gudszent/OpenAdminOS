@@ -1,4 +1,5 @@
 import { isSophosReadTool } from "../sophos/reads.js";
+import type { LiveCollectionWait } from "./log-collection.js";
 import type {
   GraphCacheResourceKind,
   IntuneChatDocumentationSource,
@@ -903,4 +904,20 @@ export function liveCollectionProgressText(progress: { rows: number; oldestEntry
 /** The live step's detail while Microsoft's reporting limit holds requests back. */
 export function liveCollectionThrottleText(retryAfterMs: number): string {
   return `Microsoft is limiting requests; waiting ${Math.max(1, Math.ceil(retryAfterMs / 1000))} s`;
+}
+
+/** The live step's detail while a page is late: Graph is slow, or the adapter retries a failed attempt. */
+export function liveCollectionWaitText(wait: LiveCollectionWait): string {
+  if (wait.reason === "slow") return "Microsoft Graph is slow to respond; still waiting";
+  const retry = `retrying (attempt ${wait.attempt} of ${wait.maxAttempts})`;
+  switch (wait.reason) {
+    case "timeout":
+      return `Microsoft Graph is slow to respond; ${retry}`;
+    case "network-error":
+      return `Microsoft Graph could not be reached; ${retry}`;
+    case "throttled":
+      return `Microsoft Graph asked to wait ${Math.max(1, Math.ceil(wait.waitMs / 1000))} s; ${retry}`;
+    case "service-error":
+      return `Microsoft Graph had a service error${wait.status ? ` (HTTP ${wait.status})` : ""}; ${retry}`;
+  }
 }
