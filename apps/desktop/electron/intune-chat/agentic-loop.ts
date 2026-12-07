@@ -1845,6 +1845,7 @@ function agenticSystemParts(input: RunAgenticChatInput, questionKind: IntuneChat
     input.askTitle && !input.voice ? TITLE_PROTOCOL : "",
     "",
     "Answer style: concise admin-facing prose, cite caveats and stale or missing data, no hype, no exclamation marks.",
+    input.voice ? "" : "Format the answer as Markdown. Open with one short sentence that gives the direct answer; no headings in a short answer. Put every breakdown or count per category in a Markdown table (one per breakdown, with a Count column), never in bullets; also use a table to compare items with attributes. Use bullets only for short lists without values, and bold key numbers sparingly. When the host shows a results table, do not repeat its rows or refer to it.",
     "",
     input.noTenant
       ? "No organization is active, so there is no tenant data to read. A request to explain a product, or to write a query or script the admin runs themselves, is docs. Choose tenant or mixed only when the answer needs facts about the admin's own tenant."

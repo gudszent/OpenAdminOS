@@ -1635,6 +1635,7 @@ describe("system prompt prefix stability", () => {
       assert.match(shared, /Available tools:/);
       assert.match(shared, /JSON protocol:/);
       assert.match(shared, /Answer style:/);
+      assert.match(shared, /Format the answer as Markdown\./);
       assert.doesNotMatch(shared, /Generated at:/);
     } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
   });

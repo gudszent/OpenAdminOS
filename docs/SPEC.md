@@ -2333,6 +2333,8 @@ repeatable, reviewed workflows; chat is where an admin asks broad natural-langua
 questions, inspects tenant state, and routes repeatable work into installed agents
 as skills.
 
+Answer formatting (decided 2026-12-06): text Chat answers are Markdown that open with one short direct-answer sentence and use a Markdown table to compare or list several items with attributes, bullets for short lists and sparing bold; they never repeat or point to a table the host attaches. Nova voice keeps its own rules.
+
 The chat surface is read-only by default. It can query cached or live Microsoft
 Graph data and ask the active LLM provider to explain the result, but it must not
 perform Graph writes or connector side effects directly. If the user asks for work
