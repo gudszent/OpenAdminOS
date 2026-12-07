@@ -13,7 +13,7 @@ Reviews Conditional Access policies for coverage, exclusions, report-only contro
 | Field | Value |
 | --- | --- |
 | Agent ID | `conditional-access-explainer` |
-| Version | `1.2.0` |
+| Version | `1.2.1` |
 | Mode | `read` |
 | Tier | `agent` |
 | Category | `policies` |
@@ -21,7 +21,7 @@ Reviews Conditional Access policies for coverage, exclusions, report-only contro
 | Preferred model | `llama3.1:8b` |
 | Minimum app version | `0.7.3-nightly.20261123094040` |
 | Author | OpenAdminOS · verified |
-| Last changed | 2026-11-23 · `ed141ed7` |
+| Last changed | 2026-12-05 · `1b864638` |
 
 ## Execution
 

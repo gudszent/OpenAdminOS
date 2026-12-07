@@ -176,6 +176,10 @@ export const AGENTIC_TOOL_PROTOCOL = [
   "Tenant rows are not supplied in this prompt and documentation is not tenant evidence. Call a tool before answering any question about tenant state.",
   "When you have enough evidence, return:",
   '```json\n{"final":true,"answer":"...","next":["..."]}\n```',
+  // The host drops next after tenant data was read, and these two lines stay all the same. With them removed
+  // Qwen3.5-4B grouped "sign-ins for each client app" by the wrong field in 18 of 24 runs, against 1 of 24
+  // with them. Filler of the same length in their place also gave 1 of 24, so it is the layout the model
+  // depends on, not what the lines say (2026-12-05). Change this text only behind repeated, interleaved runs.
   "next is optional: up to two short read-only questions the admin could ask next, each under 120 characters.",
   FOLLOW_UP_SCOPE,
 ].join("\n");
@@ -639,8 +643,8 @@ export async function runAgenticChat(
         role: "repair",
         content: [
           "That was not valid tool JSON. Reply with exactly one fenced JSON block and nothing else.",
-          "To read cached rows:",
-          '```json\n{"tool":"query_cache","params":{"resource":"managedDevices","limit":25}}\n```',
+          // Only calls this turn can make: a documentation question has no cache tool.
+          ...(questionKind === "docs" ? [] : ["To read cached rows:", cacheReadExample(input)]),
           "To find a Graph path when you do not know it:",
           '```json\n{"tool":"find_graph_endpoint","params":{"query":"conditional access named locations"}}\n```',
           "To finish:",
@@ -1775,6 +1779,16 @@ export function numberedMcpResults(results: readonly McpResultItem[], cites: rea
   return [...groups.values()].map((group) => [group.head, ...group.excerpts].join("\n")).join("\n\n");
 }
 
+/**
+ * A cache read as this turn's reply can make it: the first planned resource,
+ * and a count where a local model's reply schema offers only counts.
+ */
+function cacheReadExample(input: RunAgenticChatInput): string {
+  const resource = input.plannedResources[0] ?? "managedDevices";
+  const countOnly = input.providerIsLocal && questionShape(input.adminQuestion ?? input.question).countOnly;
+  return `\`\`\`json\n${JSON.stringify(countOnly ? { tool: "count_cached", params: { resource } } : { tool: "query_cache", params: { resource, limit: 25 } })}\n\`\`\``;
+}
+
 /** A tool call that reads tenant evidence: the first planned resource, or the cache inventory to choose one from. */
 function evidenceExample(resource: GraphCacheResourceKind | undefined): string {
   return resource
@@ -2244,7 +2258,24 @@ function isToolName(value: string, mcp: McpChatContext | undefined, splashtop?: 
   );
 }
 
-function trimObservation(value: string, limit: number,
+/** A key longer than this is a tenant value used as a key, and is left out as a whole: a cut key names nothing. */
+const OBSERVATION_KEY_MAX_CHARS = 200;
+
+/** A map of counts, such as the buckets of a groupBy: it holds one entry per value, like a list. */
+function isCountMap(entries: ReadonlyArray<[string, unknown]>): boolean {
+  return entries.length > 0 && entries.every(([, value]) => typeof value === "number");
+}
+
+/**
+ * Shortens one tool result to a size limit. Lists, maps of counts and long
+ * text shrink first, and a record keeps all of its fields for as long as
+ * anything else can give: a cache result ends with its rows, and cutting
+ * keys at the rate of list entries used to drop them while the counts beside
+ * them still said rows had been returned. Each list or count map that was
+ * cut is named with how many of its entries are shown, so the model can tell
+ * an excerpt from the whole.
+ */
+export function trimObservation(value: string, limit: number,
   notice = "observation truncated by host; omitted records are not absent, do not infer totals from excerpts",
   bytes = false): string {
   const size = (text: string) => bytes ? Buffer.byteLength(text) : text.length;
@@ -2252,21 +2283,47 @@ function trimObservation(value: string, limit: number,
   let parsed: unknown;
   try { parsed = JSON.parse(value); }
   catch { parsed = value; }
+  // Tried in order: fewer entries per list with shorter text, then one entry with very short text, and
+  // only then fewer fields per record.
   let entries = 20;
   let stringLimit = Math.min(2000, Math.max(0, limit));
-  const compact = (item: unknown): unknown => {
+  let keys = Number.POSITIVE_INFINITY;
+  let listsCut: Record<string, string> = {};
+  const compact = (item: unknown, path: string, inList: boolean): unknown => {
     if (typeof item === "string") return item.length > stringLimit ? `${item.slice(0, stringLimit)} [truncated]` : item;
-    if (Array.isArray(item)) return item.slice(0, entries).map(compact);
-    if (item && typeof item === "object") return Object.fromEntries(Object.entries(item)
-      .filter(([key]) => key.length <= stringLimit).slice(0, entries).map(([key, child]) => [key, compact(child)]));
+    if (Array.isArray(item)) {
+      // A list inside a list entry has one length per entry, so it is reported by what each entry keeps.
+      if (item.length > entries) listsCut[path || "list"] = inList ? `first ${entries} of each shown` : `${entries} of ${item.length} shown`;
+      return item.slice(0, entries).map((child) => compact(child, path, true));
+    }
+    if (item && typeof item === "object") {
+      const all = Object.entries(item).filter(([key]) => key.length <= OBSERVATION_KEY_MAX_CHARS);
+      // The buckets of a groupBy arrive largest first; the first ones are the ones an answer names.
+      const countMap = isCountMap(all) && all.length > entries;
+      if (countMap) listsCut[path || "map"] = inList ? `first ${entries} of each shown` : `${entries} of ${all.length} shown`;
+      return Object.fromEntries(all.slice(0, countMap ? entries : keys)
+        .map(([key, child]) => [key, compact(child, path ? `${path}.${key}` : key, inList)]));
+    }
     return item;
   };
   for (;;) {
-    const result = JSON.stringify({ _hostNotice: notice, observation: compact(parsed) });
+    listsCut = {};
+    const observation = compact(parsed, "", false);
+    const result = JSON.stringify({ _hostNotice: notice, ...(Object.keys(listsCut).length ? { listsCut } : {}), observation });
     if (size(result) <= limit) return result;
-    if (entries === 1 && stringLimit === 0) return JSON.stringify({ _hostNotice: notice });
-    entries = Math.max(1, Math.floor(entries / 2));
-    stringLimit = Math.floor(stringLimit / 2);
+    if (entries > 1) {
+      entries = Math.max(1, Math.floor(entries / 2));
+      stringLimit = Math.max(Math.min(256, stringLimit), Math.floor(stringLimit / 2));
+    } else if (keys === Number.POSITIVE_INFINITY && stringLimit > 16) {
+      stringLimit = Math.max(16, Math.floor(stringLimit / 2));
+    } else if (keys === Number.POSITIVE_INFINITY) {
+      keys = 20;
+    } else if (keys === 1 && stringLimit === 0) {
+      return JSON.stringify({ _hostNotice: notice });
+    } else {
+      keys = Math.max(1, Math.floor(keys / 2));
+      stringLimit = Math.floor(stringLimit / 2);
+    }
   }
 }
 

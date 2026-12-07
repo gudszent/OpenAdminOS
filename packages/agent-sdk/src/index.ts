@@ -545,6 +545,8 @@ export interface OfficeFinding {
 export interface OfficeHandoff {
   id: string; tenantId: string; sourcePersonaId: string; targetPersonaId: string;
   findingId: string; revision: number; sourceRunIds: string[]; question: string;
+  /** What the handoff is about: the finding's title. It comes from tenant data. */
+  subject?: string;
   createdAt: string; missionId?: string; reason: string;
 }
 export interface OfficeMessage {
@@ -555,6 +557,16 @@ export interface OfficeTaskContext {
   assessmentKey?: string;
   conversation?: {role: "user" | "assistant"; content: string}[];
   tenantId: string; question: string; instructions?: string;
+  /**
+   * What the teammate is asked to do. Fixed host text, never tenant data:
+   * a prompt reads `{{ task.directive }}` as an instruction, outside any fence.
+   */
+  directive?: string;
+  /**
+   * What the directive is about, such as a finding's title. It can come from
+   * tenant data, so a prompt gets `{{ task.subject }}` fenced.
+   */
+  subject?: string;
   evidence: { runId: string; agentSlug: string; finishedAt?: string; summary: string; result?: unknown }[];
 }
 
@@ -4557,11 +4569,11 @@ export interface LlmStep {
   label: string;
   detail?: string;
   /**
-   * Optional gating expression. The interpreter supports the literal string
-   * `ctx.llm.available` for v0.1 — when set, the skill is skipped (logged)
-   * if no LLM provider is configured for the run.
+   * Accepted and not read. An LLM step always needs a provider: the host
+   * checks for one before a run starts, and the step fails when it is gone.
    */
   when?: "ctx.llm.available";
+  /** Accepted and not read. A prompt references earlier steps directly, as `{{ step.output }}`. */
   inputs?: Record<string, string>;
   settings: {
     system?: string;

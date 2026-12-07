@@ -3078,12 +3078,22 @@ function resourceScopesForPath(path: string): string[] {
   return [...scopes];
 }
 
+const GRAPH_GET_QUERY_KEYS = ["$select", "$top", "$filter", "$orderby", "$count", "$search"];
+const GRAPH_GET_FILTER_MAX_CHARS = 600;
+const GRAPH_GET_QUERY_VALUE_MAX_CHARS = 300;
+
+/**
+ * The query graph_get sends. A key it cannot send, or a value too long to
+ * send whole, fails the call: dropping or cutting it would send Graph a
+ * different query and return its rows as the answer to this one.
+ */
 function cappedGraphQuery(queryInput: Record<string, unknown> | undefined): Record<string, string> {
   const query: Record<string, string> = {};
+  const unsupported = Object.keys(queryInput ?? {}).filter((key) => !GRAPH_GET_QUERY_KEYS.includes(key));
+  if (unsupported.length) {
+    throw new Error(`Unsupported graph_get query ${unsupported.length === 1 ? "parameter" : "parameters"}: ${unsupported.join(", ")}. graph_get sends only ${GRAPH_GET_QUERY_KEYS.join(", ")}; nothing was sent to Microsoft Graph. Remove ${unsupported.length === 1 ? "it" : "them"} and call graph_get again.`);
+  }
   for (const [key, value] of Object.entries(queryInput ?? {})) {
-    if (!["$select", "$top", "$filter", "$orderby", "$count", "$search"].includes(key)) {
-      continue;
-    }
     if (key === "$top") {
       const parsed = Number(value);
       query.$top = String(
@@ -3095,7 +3105,11 @@ function cappedGraphQuery(queryInput: Record<string, unknown> | undefined): Reco
     }
     const text = String(value).replace(/[\r\n]+/g, " ").trim();
     if (!text) continue;
-    query[key] = text.slice(0, key === "$filter" ? 600 : 300);
+    const maxChars = key === "$filter" ? GRAPH_GET_FILTER_MAX_CHARS : GRAPH_GET_QUERY_VALUE_MAX_CHARS;
+    if (text.length > maxChars) {
+      throw new Error(`graph_get ${key} is ${text.length} characters; the limit is ${maxChars} for $filter and ${GRAPH_GET_QUERY_VALUE_MAX_CHARS} for each other query value. Nothing was sent to Microsoft Graph. Shorten ${key} and call graph_get again.`);
+    }
+    query[key] = text;
   }
   if (!query.$top) query.$top = String(GRAPH_GET_ROW_CAP);
   return query;

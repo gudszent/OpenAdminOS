@@ -998,15 +998,15 @@ Hard rules:
 - Query values must be YAML strings, including numeric-looking OData values. Example: $top: "25".
 - Transform kinds available: group-by-age, filter-by-age, count-by-field, group-by-field, sort-by, correlate-stale-devices, compact-conditional-access.
 - Use definition.settings for user-adjustable values. Reference them as {{ settings.settingId }}. Supported setting types: string, integer, boolean.
-- Use a scheduled trigger only when the user asks for recurring checks. Always include a manual trigger too.
-- Use a map step when the user asks for per-item triage/rationale/classification. Put the per-item LLM step inside settings.do and add a small limit, e.g. limit: 25.
-- Use LLM inputs when the prompt consumes multiple prior outputs: inputs: { devices: "{{ load_devices.output }}", counts: "{{ by_state.output }}" }.
+- Always include a manual trigger. Add a scheduled trigger only when the user asks for recurring checks: it marks the agent as recurring and does not start runs, because the admin sets the schedule in OpenAdminOS after installing.
+- Use a map step when the user asks for per-item triage/rationale/classification. Put the per-item LLM step inside settings.do and add a small limit, e.g. limit: 25. Keep one LLM step at the top level as well, for the summary: a draft whose only LLM step sits inside a map is rejected.
+- An LLM prompt reads earlier steps by referencing them in its text, e.g. {{ by_state.output }} and {{ oldest.output | boundedJson(6000) }}. An LLM step has no inputs field, and {{ inputs.name }} renders as nothing.
 - Use connector steps only when the user explicitly asks to send/post results to Teams. Then merge a descriptor.connectors array into the single top-level descriptor and use a connector step with capability post-channel-message version 1.
 - EVERY agent MUST include at least one step with format: llm. This is what makes it an agent rather than a deterministic query. The LLM writes the headline summary an admin reads. Do not gate it with "when:". The runtime preflights the provider and fails the run if one isn't connected, so the gate is unnecessary and misleading.
-- definition.result.summary MUST reference the LLM step's output, e.g.: {{ summarize.output.text | default("Summary unavailable.") }}. Do not put raw counts in the summary line. Those belong in result.data.
-- Write-action kinds available: \`graph-write\` (the generic kind for any POST/PATCH/PUT/DELETE Graph endpoint, with typed-confirmation diff) and \`retire-managed-device\` (legacy alias for POST /deviceManagement/managedDevices/{id}/retire). Always prefer \`graph-write\` for new agents. For write agents, the LLM step should explain the planned actions in plain language and the write step's actionTemplate.label / actionTemplate.description should make every individual action self-explanatory. \`severity: destructive\` is the safe default unless the action is plainly reversible.
+- In a read agent, definition.result.summary MUST reference the LLM step's output, e.g.: {{ summarize.output.text | default("Summary unavailable.") }}. Do not put raw counts in the summary line. Those belong in result.data.
+- Write-action kinds available: \`graph-write\` (the generic kind for any POST/PATCH/PUT/DELETE Graph endpoint, with typed-confirmation diff) and \`retire-managed-device\` (legacy alias for POST /deviceManagement/managedDevices/{id}/retire). Always prefer \`graph-write\` for new agents. A manifest has at most one write step. For write agents, the LLM step should explain the planned actions in plain language, the write step's settings.summary must reference that text (the confirmation shows it; definition.result is not shown for a write agent), and the write step's actionTemplate.label / actionTemplate.description should make every individual action self-explanatory. \`severity: destructive\` is the safe default unless the action is plainly reversible.
 - The confirmationPhrase must spell out the operation count and noun in CAPS, e.g. "DISABLE {{ actions | size }} GUEST ACCOUNTS" or "REVOKE {{ actions | size }} SESSIONS". This is what the admin types to approve the plan.
-- Templating uses Liquid-subset {{ path.expr | filter }}. Filters available: size, total, sample(n), default("…"), join(", "), counts, top(n), boundedJson(maxChars).
+- Templating uses Liquid-subset {{ path.expr | filter }}. Filters available: size, total, sample(n), default("…"), join(", "), counts, top(n), boundedJson(maxChars), hoursAgo (a number of hours as the Graph datetime that long ago, for a log window: createdDateTime ge {{ settings.windowHours | hoursAgo }}).
 - Keep LLM prompts small enough for local models: send counts or a bounded sample, never a whole Graph collection. Use count-by-field for breakdowns, add top: 25 to a count-by-field step for fields with many values, and use sort-by with take plus \`| boundedJson(6000)\` for samples.
 - Always include a top-level "# yaml-language-server: $schema=../../schemas/agent-template.schema.json" comment.
 
@@ -1177,6 +1177,7 @@ skills:
       kind: graph-write
       source: "{{ stale.output }}"
       confirmationPhrase: "DISABLE {{ actions | size }} GUEST ACCOUNTS"
+      summary: '{{ explain_plan.output.text | default("Disable guest accounts that have not signed in for 90+ days.") }}'
       scopes:
         - User.ReadWrite.All
       actionTemplate:

@@ -1,9 +1,12 @@
-import { HostedRedactionResidueError } from "@openadminos/runtime";
+import { fenceTenantData, HostedRedactionResidueError } from "@openadminos/runtime";
 import { providerForModel } from "@openadminos/agent-sdk";
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { OfficeMemory } from "./office-memory.js";
+import { OFFICE_HANDOFF_DIRECTIVE, OFFICE_REVIEW_DIRECTIVE } from "./office-task.js";
+
+export { OFFICE_HANDOFF_DIRECTIVE, OFFICE_REVIEW_DIRECTIVE };
 import {
   nextOfficeRun,
   officeQuiet,
@@ -71,6 +74,23 @@ const active = (run: RunRecord) =>
 
 /** Host-owned persistence and bounded coordination. No model or tenant credentials
  * enter the Office renderer; every task uses the existing run service. */
+
+/**
+ * The request of one teammate model call. A planning call also carries the
+ * handoff's question as the assignment: the planner chooses workflows for it.
+ * The assignment names a finding taken from tenant data, so it stays inside
+ * the fence.
+ */
+export function officeModelPrompt(question: string, context: OfficeTaskContext, planning = false): string {
+  const data = {
+    tenantId: context.tenantId,
+    ...(planning ? { assignment: context.question } : {}),
+    evidence: context.evidence,
+    conversation: context.conversation,
+  };
+  return `${planning ? "Planning task" : "Admin question"}: ${question}\n\n${fenceTenantData(data, "office:context")}`;
+}
+
 export class OfficeService {
   private db: DatabaseSync;
   private memory: OfficeMemory;
@@ -570,7 +590,7 @@ export class OfficeService {
         const context = this.taskContext(p, [], c, handoff);
         const answer = await this.host.complete(
           p,
-          `Select only relevant assigned workflows. Return JSON {"agentSlugs":[...],"reason":"..."}. Allowed workflows: ${JSON.stringify(
+          `Select only the assigned workflows that are relevant to the assignment in the context. Return JSON {"agentSlugs":[...],"reason":"..."} with each slug at most once. Allowed workflows: ${JSON.stringify(
             p.agentSlugs.map((slug) => {
               const a = c.agents.find((a) => a.slug === slug)!;
               return { slug, description: a.description };
@@ -888,6 +908,11 @@ export class OfficeService {
       question:
         handoff?.question ??
         "Review the supplied evidence under the saved standing instructions.",
+      // The directive is fixed text and the subject is the finding's title, so an agent's
+      // prompt can follow the first and fence the second. A handoff saved before the
+      // subject existed falls back to its whole question as the subject.
+      directive: handoff ? OFFICE_HANDOFF_DIRECTIVE : OFFICE_REVIEW_DIRECTIVE,
+      ...(handoff ? { subject: handoff.subject ?? handoff.question } : {}),
       assessmentKey: createHash("sha256")
         .update(
           JSON.stringify([
@@ -1011,6 +1036,7 @@ export class OfficeService {
         revision: f.revision,
         sourceRunIds: f.runIds.slice(0, 2),
         question: `Investigate ${f.title}. Explain the change and recommend the next step using the supplied evidence.`,
+        subject: f.title,
         reason: `${watch.event} finding from ${this.persona(f.personaId).name}, revision ${f.revision}.`,
         createdAt: new Date(this.now()).toISOString(),
       };

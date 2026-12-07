@@ -3,6 +3,7 @@ import { novaSettingsHost } from "./nova-test-settings.js";
 import { it } from "node:test";
 import { NOVA_DOCUMENTATION_SETTINGS, NOVA_SESSION_CONTEXT_CHANGED } from "../src/shared/nova-session.js";
 import { NOVA_SETTINGS_UNREADABLE, NOVA_VOICE_CONSENT_NOT_KEPT } from "./nova-actions.js";
+import { NOVA_COMMAND_MODEL_TOO_SMALL, NOVA_NO_PENDING_PREVIEW, NovaCommandBudgetError } from "../src/shared/nova-command.js";
 import {
   NovaService,
   buildNovaInstructions,
@@ -698,6 +699,9 @@ it('interprets unfamiliar delivery wording, resolves corrections and keeps appro
   });
   const { sessionId } = await nova.handle({ action: 'start', mode: 'local', tenantId: 'tenant-a', consent: false });
   const ask = (text: string) => nova.handle({ action: 'answer', sessionId: sessionId!, text });
+  // An approval with nothing prepared is told so, without asking the model and without pointing to a button that is not there.
+  const nothingWaiting = await ask('Ok, send it');
+  assert.equal(nothingWaiting.text, NOVA_NO_PENDING_PREVIEW); assert.equal(nothingWaiting.pendingAction, undefined); assert.equal(contexts.length, 0);
   const clarification = await ask('Could you get the non-compliant device report over to me?');
   assert.match(clarification.text!, /specify the destination/); assert.equal(questions.length, 0);
   reply = { kind: 'send', connectorId: 'outlook', self: false, question: 'List non-compliant devices' };
@@ -706,6 +710,11 @@ it('interprets unfamiliar delivery wording, resolves corrections and keeps appro
   assert.equal(draft.pendingAction?.body, 'Verified report'); assert.equal(questions.length, 1);
   const spokenApproval = await ask('Yes please');
   assert.equal(spokenApproval.pendingAction?.id, draft.pendingAction?.id);
+  assert.equal(sends.length, 0); assert.equal(contexts.length, 2);
+  // A longer spoken approval keeps the same preview up too, and still sends nothing.
+  const longerApproval = await ask('Ok, send it');
+  assert.equal(longerApproval.pendingAction?.id, draft.pendingAction?.id);
+  assert.match(longerApproval.text!, /confirmation button/);
   assert.equal(sends.length, 0); assert.equal(contexts.length, 2);
   reply = { kind: 'send', connectorId: 'teams', self: false, question: null };
   const correction = await ask('Actually use Teams instead');
@@ -729,6 +738,7 @@ it('fails closed on interpretation failures and discards replaced or cross-tenan
       contexts.push(context); signal = options.signal;
       if (mode === 'invalid') return '{"kind":"send","connectorId":"outlook","self":false,"to":"invented"}';
       if (mode === 'error') throw new Error('Model failed');
+      if (mode === 'budget') throw new NovaCommandBudgetError(false);
       return new Promise<string>(r => { resolve = r; });
     },
     connectors: async () => [], send: async () => { throw new Error('Unexpected send'); }, startRun: async () => { throw new Error('Unexpected run'); },
@@ -737,6 +747,11 @@ it('fails closed on interpretation failures and discards replaced or cross-tenan
   const ask = (text: string) => nova.handle({ action: 'answer', sessionId: sessionId!, text });
   assert.match((await ask('Pop the report in my inbox')).text!, /could not reliably interpret/);
   mode = 'error'; assert.match((await ask('Outlook')).text!, /could not reliably interpret/);
+  // A request the reasoning model could not be given is reported as that, not as unclear wording.
+  mode = 'budget';
+  const tooSmall = await ask('Are my devices compliant?');
+  assert.equal(tooSmall.text, NOVA_COMMAND_MODEL_TOO_SMALL); assert.equal(tooSmall.answerError, NOVA_COMMAND_MODEL_TOO_SMALL);
+  assert.equal(chats, 0);
   await ask('Never mind');
   mode = 'pending';
   const pending = ask('Forward those findings');

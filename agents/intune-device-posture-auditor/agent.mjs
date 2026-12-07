@@ -52,8 +52,16 @@ const audit = buildAudit(devices);
 await log("info", `Analyzed ${devices.length} managed device records inside MXC.`);
 
 const llm = await brokerRequest("llm.complete", {
-  system:
+  // The report format belongs here: the broker fences the whole prompt as
+  // tenant data, and the model is told not to follow instructions inside a fence.
+  system: [
     "You are an Intune device posture auditor. Be concise, factual, and conservative. Use only the supplied figures. Do not recommend destructive cleanup from this read-only report.",
+    "Write a compact report with these sections:",
+    "1. Main finding.",
+    "2. Device posture risks.",
+    "3. Review queue.",
+    "Do not invent policy names or remediation actions. Mention that this is read-only.",
+  ].join("\n"),
   prompt: buildPrompt(audit),
   temperature: 0.2,
   maxTokens: 420,
@@ -268,13 +276,6 @@ function buildPrompt(audit) {
     `Stale sync counts: ${JSON.stringify(audit.staleSync)}`,
     `Missing primary user: ${audit.missingPrimaryUser.count}`,
     `Duplicate device-name groups: ${audit.duplicateNames.count}`,
-    "",
-    "Write a compact report with these sections:",
-    "1. Main finding.",
-    "2. Device posture risks.",
-    "3. Review queue.",
-    "",
-    "Do not invent policy names or remediation actions. Mention that this is read-only.",
   ].join("\n");
 }
 

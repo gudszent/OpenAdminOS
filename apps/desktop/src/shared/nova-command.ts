@@ -38,6 +38,23 @@ export const novaClarifications = {
   enable: 'Turn Nova abilities on in Settings, Nova. I can prepare turning one off, never on.',
 };
 
+/**
+ * The classifier's request did not fit the reasoning model's input budget,
+ * so the model was never asked. Nova says this, not that the request was
+ * unclear: repeating an unclear request helps, repeating this one does not
+ * when the fixed instructions alone are over the budget.
+ */
+export class NovaCommandBudgetError extends Error {
+  /** `requestCanFit` is false when no wording of the request fits, however short. */
+  constructor(readonly requestCanFit: boolean) {
+    super(requestCanFit ? NOVA_COMMAND_TOO_LONG : NOVA_COMMAND_MODEL_TOO_SMALL);
+    this.name = "NovaCommandBudgetError";
+  }
+}
+export const NOVA_COMMAND_TOO_LONG = "This command exceeds the reasoning model's input budget. Repeat it as one shorter request.";
+export const NOVA_COMMAND_MODEL_TOO_SMALL =
+  "The selected reasoning model is too small to interpret this wording. Ask a direct question, such as how many devices are noncompliant, or give a direct command, such as open Connectors or send this via Outlook. A larger reasoning model in Settings, Providers, understands free wording.";
+
 /** Text limits of a proposal; Settings applies the same ones when it saves. */
 const PROPOSAL_TEXT_MAX = 4000;
 const PROPOSAL_NAME_MAX = 40;
@@ -143,11 +160,45 @@ export function novaAttentionCommand(text: string): boolean {
   return /^(?:so )?(?:what|which things?|anything|is (?:there )?anything|does anything)(?: else)? (?:needs?|requires?|waits? for|is waiting (?:for|on)|needs? to be (?:reviewed|approved) by) (?:me|my (?:attention|review|approval)|us|our (?:attention|review|approval))(?: today| now| right now)?$|^(?:what(?:'s| is)|anything) (?:waiting|pending) (?:for|on) (?:me|my (?:review|approval))(?: today| now)?$|^anything for me(?: today| now)?$/i.test(q);
 }
 
+/**
+ * A spoken approval and nothing else: "yes", "go ahead", "yes, do it",
+ * "approve it", "ok, send it". Only these wordings keep a pending preview on
+ * screen; a classifier's reading of other wording never does, because a
+ * misread request would leave a replaced preview up for confirmation. A
+ * request that names anything more ("send it to Teams", "do it tomorrow")
+ * is not an approval. "send it" and "run it" alone ask for a new action, so
+ * they count only after an affirmation or with "now".
+ *
+ * It reads the words as spoken, not the request text: that drops a leading
+ * "ok" as filler, which here is the affirmation. Speech-to-text also puts a
+ * full stop inside a phrase ("Yes. Go ahead."), so one counts as a pause.
+ */
+const NOVA_AFFIRMATION = "(?:yes|yeah|yep|ok|okay|sure)";
+const NOVA_PAUSE = "[.,\\s]+";
+const NOVA_APPROVAL = new RegExp(
+  "^(?:" + [
+    "yes(?: please)?(?: do(?: (?:it|that))?)?",
+    `(?:${NOVA_AFFIRMATION}${NOVA_PAUSE})?(?:confirmed|approved)`,
+    `(?:${NOVA_AFFIRMATION}${NOVA_PAUSE})?(?:please${NOVA_PAUSE})?(?:(?:confirm|approve)(?: (?:it|that|this))?|proceed|go ahead|do (?:it|that))(?:${NOVA_PAUSE}(?:now|please))?`,
+    `${NOVA_AFFIRMATION}${NOVA_PAUSE}(?:please${NOVA_PAUSE})?(?:send|run) (?:it|that)(?:${NOVA_PAUSE}(?:now|please))?`,
+    "(?:send|run) it now",
+  ].join("|") + `)(?:${NOVA_PAUSE}(?:thanks|thank you))?$`,
+  "i",
+);
+
+/** The words as spoken, without the greeting and the closing punctuation. */
+function spokenText(text: string): string {
+  return text.replace(/[’‘]/g, "'").replace(/\s+/g, " ").trim().replace(/^(?:hey|hi|hello)[,\s]+nova[.,\s]*/i, "").replace(/[?.!,\s]+$/, "");
+}
+
+/** Said to a spoken approval when no preview is waiting: there is nothing the confirmation button could approve. */
+export const NOVA_NO_PENDING_PREVIEW = "There is no preview waiting for approval. Say what to send or run, and where to.";
+
 /** Fast paths are deliberately conservative. Unfamiliar wording goes to a bounded classifier. */
 export function novaCommand(text: string): NovaCommand | undefined {
   if (isNovaIntroduction(text)) return { kind: "capabilities", topic: "general" };
   const q = requestText(text).replace(/^(?:hey|hello|hi)[,\s]+(?=are|what|which)/i, '').replace(/[?.!]+$/, '').trim();
-  if (/^(?:yes|yes please|confirm|approve|do it|go ahead|send it now|run it now)$/i.test(q)) return { kind: 'clarify', reason: 'approval' };
+  if (NOVA_APPROVAL.test(q) || NOVA_APPROVAL.test(spokenText(text))) return { kind: 'clarify', reason: 'approval' };
   // Never interpret quoted examples, negation or conditional instructions as an action.
   if (/^(?:["“']|if\b|when\b|don't\b|do not\b|never\b|the (?:report|user|document)\b)/i.test(q)) return { kind: 'research' };
   if (novaAttentionCommand(text)) return { kind: 'attention' };

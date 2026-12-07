@@ -13,15 +13,15 @@ Clusters recent failed sign-ins by error, app, user, client app, Conditional Acc
 | Field | Value |
 | --- | --- |
 | Agent ID | `sign-in-failure-explainer` |
-| Version | `1.2.0` |
+| Version | `1.3.0` |
 | Mode | `read` |
 | Tier | `agent` |
 | Category | `policies` |
 | Required Entra tier | `p1` |
 | Preferred model | `llama3.1:8b` |
-| Minimum app version | `0.1.0` |
+| Minimum app version | `0.8.2-nightly.20261205165905` |
 | Author | OpenAdminOS · verified |
-| Last changed | 2026-11-19 · `e7327592` |
+| Last changed | 2026-12-05 · `d9f5b536` |
 
 ## Execution
 
@@ -49,7 +49,9 @@ This is a read-only agent. It does not declare write operations.
 
 ## Settings
 
-No user-configurable settings are declared.
+| Setting | Type | Default | Description |
+| --- | --- | --- | --- |
+| `windowHours` | integer | `24` | Sign-in failures from this many hours back are read. Entra keeps sign-in logs for 7 to 30 days, depending on the license. |
 
 ## Source
 

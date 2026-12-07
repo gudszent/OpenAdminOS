@@ -11,7 +11,7 @@ descriptor:
   id: find-inactive-devices
   name: Find inactive devices
   description: Reviews Intune-managed device inactivity by sync age, compliance, OS, ownership, and enrollment signals with review-first cleanup guidance.
-  version: 1.2.0
+  version: 1.2.1
   minAppVersion: 0.1.0
   author:
     name: OpenAdminOS
@@ -162,9 +162,10 @@ skills:
         business context. Use only the supplied counts and samples.
       prompt: |-
         Total managed devices: {{ load_devices.output | size }}.
-        Warn band (>= {{ settings.warnDays }} days): {{ categorize_by_age.output.warn | size }} devices.
-        Stale band (>= {{ settings.staleDays }} days): {{ categorize_by_age.output.stale | size }} devices.
-        Retire band (>= {{ settings.retireDays }} days): {{ categorize_by_age.output.retire | size }} devices.
+        Each inactive device is in one band only, the highest it reaches.
+        Warn band ({{ settings.warnDays }} to under {{ settings.staleDays }} days): {{ categorize_by_age.output.warn | size }} devices.
+        Stale band ({{ settings.staleDays }} to under {{ settings.retireDays }} days): {{ categorize_by_age.output.stale | size }} devices.
+        Retire band ({{ settings.retireDays }} days or more): {{ categorize_by_age.output.retire | size }} devices.
 
         Stale compliance breakdown: {{ stale_by_compliance.output }}.
         Retirement-candidate compliance breakdown: {{ retire_by_compliance.output }}.

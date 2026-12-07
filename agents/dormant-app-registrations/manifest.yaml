@@ -7,7 +7,7 @@ descriptor:
   id: dormant-app-registrations
   name: Dormant app registrations
   description: Reviews app registrations for stale experiments, risky exposure, credentials, and cleanup candidates with evidence-backed recommendations.
-  version: 1.2.0
+  version: 1.2.1
   minAppVersion: 0.6.3
   author:
     name: OpenAdminOS
@@ -110,7 +110,6 @@ skills:
     format: llm
     label: Review app registration cleanup posture
     detail: Evidence-backed cleanup clusters with explicit safe next steps.
-    when: ctx.llm.available
     settings:
       system: >-
         You are an Entra app registration auditor for Microsoft 365
@@ -123,10 +122,10 @@ skills:
         The tenant has {{ load_apps.output | size }} app registrations.
         Audience breakdown: {{ by_audience.output }}.
         Publisher domain breakdown: {{ by_publisher_domain_top.output }}.
-        Created-age groups overlap; do not add their counts:
-        Created 3y+ ago: {{ by_created_age.output.created 3y+ ago | size }}.
-        Created 1y+ ago: {{ by_created_age.output.created 1y+ ago | size }}.
-        Created 90d+ ago: {{ by_created_age.output.created 90d+ ago | size }}.
+        Created-age groups do not overlap; each app is counted once, in the oldest group it reaches:
+        Created 3 or more years ago: {{ by_created_age.output.created 3y+ ago | size }}.
+        Created 1 to 3 years ago: {{ by_created_age.output.created 1y+ ago | size }}.
+        Created 90 days to 1 year ago: {{ by_created_age.output.created 90d+ ago | size }}.
 
         Bounded evidence from the oldest 25 app registrations (JSON):
         {{ oldest_apps.output | boundedJson(6000) }}

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "revision": 17,
+  "revision": 22,
   "agents": [
     {
       "id": "compliance-overview",
@@ -32,7 +32,7 @@
       "slug": "conditional-access-explainer",
       "name": "Conditional Access explainer",
       "description": "Reviews Conditional Access policies for coverage, exclusions, report-only controls, overlaps, and common Zero Trust gaps.",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "mode": "read",
       "category": "policies",
       "tier": "agent",
@@ -50,14 +50,14 @@
       ],
       "minAppVersion": "0.7.3-nightly.20261123094040",
       "manifestUrl": "https://raw.githubusercontent.com/OpenAdminOS/OpenAdminOS/main/agents/conditional-access-explainer/manifest.yaml",
-      "manifestSha256": "7b52194cd96d57cb8648433562b94599043b8d5365c445958afbb508fabd37cb"
+      "manifestSha256": "8da731cd40de21826808b9bebb444ff8502ee15d61c1c9ca663b610a6b07882e"
     },
     {
       "id": "dormant-app-registrations",
       "slug": "dormant-app-registrations",
       "name": "Dormant app registrations",
       "description": "Reviews app registrations for stale experiments, risky exposure, credentials, and cleanup candidates with evidence-backed recommendations.",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "mode": "read",
       "category": "apps",
       "tier": "agent",
@@ -75,14 +75,14 @@
       ],
       "minAppVersion": "0.6.3",
       "manifestUrl": "https://raw.githubusercontent.com/OpenAdminOS/OpenAdminOS/main/agents/dormant-app-registrations/manifest.yaml",
-      "manifestSha256": "afc91b0ee52f3f2a1ee74220c7c0a24c3c83b02cc795c4ef5f4582aa0ad88ba4"
+      "manifestSha256": "5dd497e0d1d729bf42ecc4930792e5a4c6300b4f9466bedc833177599d652c0e"
     },
     {
       "id": "find-inactive-devices",
       "slug": "find-inactive-devices",
       "name": "Find inactive devices",
       "description": "Reviews Intune-managed device inactivity by sync age, compliance, OS, ownership, and enrollment signals with review-first cleanup guidance.",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "mode": "read",
       "category": "devices",
       "tier": "agent",
@@ -100,14 +100,14 @@
       ],
       "minAppVersion": "0.1.0",
       "manifestUrl": "https://raw.githubusercontent.com/OpenAdminOS/OpenAdminOS/main/agents/find-inactive-devices/manifest.yaml",
-      "manifestSha256": "ca12b30c4537fe10355c5ba5d7e585b4510f4e455717cc65485018dfa655ffa1"
+      "manifestSha256": "1afffc2bcefd08fee597157010d4388d3eb1c3bfed1cee2dc862ace7cd199d8b"
     },
     {
       "id": "intune-device-posture-auditor",
       "slug": "intune-device-posture-auditor",
       "name": "Intune Device Posture Auditor",
       "description": "Runs a read-only MXC-sandboxed audit of Intune managed-device posture, stale sync, compliance, ownership, enrollment, and duplicate-name signals.",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "mode": "read",
       "category": "devices",
       "tier": "agent",
@@ -132,7 +132,7 @@
         "timeoutMs": 45000
       },
       "manifestUrl": "https://raw.githubusercontent.com/OpenAdminOS/OpenAdminOS/main/agents/intune-device-posture-auditor/manifest.yaml",
-      "manifestSha256": "620c88c0e0d6ed279c22fdba45f7ea7317fe7a75b8311167003723190ab6c712"
+      "manifestSha256": "90dd547b3eb9b587700b6be5770b2790f66c331cd8aacb29d178ac79ccd51658"
     },
     {
       "id": "intune-rbac-auditor",
@@ -273,7 +273,7 @@
       "slug": "risky-sign-in-triage",
       "name": "Risky user triage",
       "description": "Classifies recent Entra risky users by risk level, state, detail, and processing status with conservative next-step guidance.",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "mode": "read",
       "category": "policies",
       "tier": "agent",
@@ -291,7 +291,7 @@
       ],
       "minAppVersion": "0.1.0",
       "manifestUrl": "https://raw.githubusercontent.com/OpenAdminOS/OpenAdminOS/main/agents/risky-sign-in-triage/manifest.yaml",
-      "manifestSha256": "d06c1358163d9b034c620cfafc96ee8fdfa56b4e84054c56ad3bfc4a32b6cc40"
+      "manifestSha256": "26878b859748276c4e0283fec3395ffb261b8ca6a14eeab156357ef76451749a"
     },
     {
       "id": "secure-score-prioritizer",
@@ -323,7 +323,7 @@
       "slug": "sign-in-failure-explainer",
       "name": "Sign-in failure explainer",
       "description": "Clusters recent failed sign-ins by error, app, user, client app, Conditional Access status, and location signals.",
-      "version": "1.2.0",
+      "version": "1.3.0",
       "mode": "read",
       "category": "policies",
       "tier": "agent",
@@ -339,9 +339,9 @@
       "services": [
         "entra"
       ],
-      "minAppVersion": "0.1.0",
+      "minAppVersion": "0.8.2-nightly.20261205165905",
       "manifestUrl": "https://raw.githubusercontent.com/OpenAdminOS/OpenAdminOS/main/agents/sign-in-failure-explainer/manifest.yaml",
-      "manifestSha256": "dcabb0098dce16ed6850378d71bc0b649a9230f8b41fad994c42949e2350484e"
+      "manifestSha256": "9c0c3c38a8159a99f1ee9704b51cc68131c25584daca6c9ad74b107caf2ef501"
     },
     {
       "id": "stale-guest-cleanup",
@@ -375,7 +375,7 @@
       "slug": "team-evidence-review",
       "name": "Team evidence review",
       "description": "Investigates evidence handed to an Agent Team persona without collecting tenant data again.",
-      "version": "1.0.1",
+      "version": "1.1.0",
       "mode": "read",
       "category": "compliance",
       "tier": "agent",
@@ -387,16 +387,16 @@
       },
       "scopes": [],
       "services": [],
-      "minAppVersion": "0.6.3",
+      "minAppVersion": "0.8.2-nightly.20261205165905",
       "manifestUrl": "https://raw.githubusercontent.com/OpenAdminOS/OpenAdminOS/main/agents/team-evidence-review/manifest.yaml",
-      "manifestSha256": "1c96070c3aa72510c5081407ec2e8b0aba5609b8c3d02b9324d81ff26ea54078"
+      "manifestSha256": "c6d8fe4b647e62e653249496f39bf266122c7c878187ddb20a25e8063b9e9491"
     },
     {
       "id": "team-script-draft",
       "slug": "team-script-draft",
       "name": "Team PowerShell draft",
       "description": "Prepares a PowerShell script for review from an Agent Team task and its supplied evidence.",
-      "version": "1.0.1",
+      "version": "1.1.0",
       "mode": "read",
       "category": "devices",
       "tier": "agent",
@@ -408,9 +408,9 @@
       },
       "scopes": [],
       "services": [],
-      "minAppVersion": "0.6.0",
+      "minAppVersion": "0.8.2-nightly.20261205165905",
       "manifestUrl": "https://raw.githubusercontent.com/OpenAdminOS/OpenAdminOS/main/agents/team-script-draft/manifest.yaml",
-      "manifestSha256": "f69de9ae482f4d187f8733dde1926cc6ed6c74506076c27891b60e80e6e6c92f"
+      "manifestSha256": "2296c56b0ce4773ba199cd75909530477591d1fe2a15636b1dcd74c18627ad9f"
     },
     {
       "id": "tenant-change-audit",

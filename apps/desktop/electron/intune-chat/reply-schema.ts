@@ -1,5 +1,6 @@
 import type { GraphCacheResourceKind } from "@openadminos/agent-sdk";
 import { filterableSchemaPaths, type CacheSchema, type CacheSchemaField } from "./cache-schema.js";
+import { QUERY_CACHE_ROW_CAP } from "./tools.js";
 
 /**
  * JSON Schema for one model reply in the tool loop, built from the cached
@@ -188,6 +189,20 @@ function naturalFilterOrder(paths: readonly string[], fields: ReadonlyMap<string
     .map(entry => entry.path);
 }
 
+/**
+ * The row property a field path belongs to, as query_cache's select names
+ * it. A property's own name can hold a dot ("@odata.type"), so the path is
+ * not split: the schema lists every property before the fields inside it,
+ * and the shortest listed path the field starts with is the property.
+ */
+function topLevelProperty(schema: CacheSchema, path: string): string {
+  let top = path;
+  for (const field of schema.fields) {
+    if (field.path.length < top.length && path.startsWith(`${field.path}.`)) top = field.path;
+  }
+  return top;
+}
+
 const kindProperties: Schema = {
   kind: { enum: ["docs", "tenant", "mixed"] },
   sources: { type: "array", items: { type: "string" } },
@@ -208,7 +223,7 @@ function cacheQuery(tool: "query_cache" | "count_cached", resource: string, sche
   const groupable = paths.filter(path => !fields.get(path)?.types.includes("datetime"));
   const groupField: Schema | undefined = !allowGroupBy ? undefined : schema ? (groupable.length ? { enum: groupable } : undefined) : { type: "string" };
   // Projection names top-level properties; nested objects come back whole.
-  const projectable: Schema = schema ? { enum: [...new Set(paths.map(path => path.split(".")[0]!))] } : { type: "string" };
+  const projectable: Schema = schema ? { enum: [...new Set(paths.map(path => topLevelProperty(schema, path)))] } : { type: "string" };
   const params: Schema = tool === "count_cached"
     ? {
       type: "object",
@@ -229,7 +244,8 @@ function cacheQuery(tool: "query_cache" | "count_cached", resource: string, sche
         where,
         select: { type: "array", items: projectable, minItems: 1, maxItems: 20 },
         sort: { type: "object", properties: { field: fieldName, direction: { enum: ["asc", "desc"] } }, required: ["field"], additionalProperties: false },
-        limit: { type: "integer", minimum: 1, maximum: 200 },
+        // The handler returns at most this many rows; a larger limit would be cut without notice.
+        limit: { type: "integer", minimum: 1, maximum: QUERY_CACHE_ROW_CAP },
         offset: { type: "integer", minimum: 0 },
       },
       required: requiredParams,

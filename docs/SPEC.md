@@ -874,7 +874,14 @@ shows the exact body and resolved destination, even when Conversation is hidden.
 “My WhatsApp” means the linked account itself; “my email” means the active tenant
 account username. Other sends use configured connector destinations. Nova can also
 prepare an installed agent by name. A click confirms each action; spoken approval
-cannot authorize it. Agent launches retain ordinary runtime preflight, write-plan
+cannot authorize it. A spoken approval keeps the pending preview on screen and
+repeats that the click confirms. Only fixed wordings count ("yes", "go ahead",
+"yes, do it", "approve it", "ok, send it"); the classifier's reading of other
+wording never keeps a preview, because a misread request would leave a replaced
+preview up for confirmation (2026-12-05). The wording is read as spoken: a leading
+"ok" is the affirmation here although the request parser drops it as filler, and
+a full stop inside the phrase counts as a pause. With no preview waiting, Nova
+says that nothing waits for approval. Agent launches retain ordinary runtime preflight, write-plan
 review and previously configured result delivery. Drafts expire after five minutes,
 are consumed once, and are invalidated by interruption, replacement or scope changes.
 Connector configuration is checked again before sending. Sends use the runtime
@@ -1250,7 +1257,10 @@ for the question and its evidence (12,000 bytes), so the profile does not crowd
 out evidence. A small on-device model (Apple Foundation Models) keeps its total
 of 3,000 bytes and gets 750 of it for the profile. When a block does not fit,
 the oldest notes are left out first, then the organization instructions and the
-standing instructions are cut at the end, marked as clipped. This is never
+standing instructions are cut at the end, marked as clipped. Each keeps as much
+text as the room allows (2026-12-05: the cut used to be twice the overage). An
+answer without an organization gives the profile a quarter of that request's
+budget, and the notice is decided with that smaller room. This is never
 silent: the Nova panel says so once when the conversation starts, and Settings >
 Nova names the limits and the order (round 5 review, 2026-11-12). Deterministic Chat places the block first, closed before all fixed
 rules, so the prompt never ends with the admin's text. Abilities are enforced in code: an action is refused when it is
@@ -4825,7 +4835,7 @@ Mac verification must distinguish SSH sessions from the logged-in desktop sessio
 Nova action routing normalizes leading conversational fillers (for example “Alright, so”) before matching a request. Connector capability follow-ups such as “Outlook is connected, why can’t you send an email?” use the app connector state instead of general research. Negation, quoted commands, and conditional examples remain non-actions; normalization never authorizes a send.
 
 
-Nova command interpretation uses one backend router for delivery, installed-agent runs, navigation, connector/agent/tenant capabilities, clarification, and research. Known commands and common inventory questions keep their direct paths. Unfamiliar wording uses the selected reasoning provider for a single bounded JSON classification, with no model tools, no cache records in its prompt, a 15-second deadline, strict route/connector/installed-agent validation, and the existing local/hosted trust scope. Input budgets include instructions and allowlisted agent names; oversized requests ask for a shorter command. Invalid or failed classification asks for clarification instead of falling through to generic research refusals.
+Nova command interpretation uses one backend router for delivery, installed-agent runs, navigation, connector/agent/tenant capabilities, clarification, and research. Known commands and common inventory questions keep their direct paths. Unfamiliar wording uses the selected reasoning provider for a single bounded JSON classification, with no model tools, no cache records in its prompt, a 15-second deadline, strict route/connector/installed-agent validation, and the existing local/hosted trust scope. Input budgets include instructions and allowlisted agent names; oversized requests ask for a shorter command. On Apple Foundation Models the instructions alone (4,066 bytes) exceed the 3,000-byte budget, so no wording fits: Nova then says the reasoning model is too small and names the direct wordings that work, and does not ask for a clearer request (2026-12-05). A shorter instruction set for that provider is open; it needs a check on the model itself. Invalid or failed classification asks for clarification instead of falling through to generic research refusals.
 
 The hosted transcript fallback forwards every settled substantive utterance, including short clarification replies and corrections, even when the speech model does not delegate. Known small talk stays conversational and does not replace pending work. Clarification/action context lasts at most five minutes and clears on cancellation, unrelated requests, completed decisions, or session invalidation. Corrections produce a new preview and invalidate the earlier preview; a destination-only correction can reuse the verified report. Spoken approval preserves a current preview but cannot execute it. Named recipients without a configured destination, multiple actions/destinations, and unsupported scheduling or destructive voice commands require clarification. Navigation requests open only known pages; questions about a page's data remain research. These checks reduce routing failures but do not guarantee every natural-language interpretation.
 
@@ -4853,6 +4863,8 @@ comparisons; the default Chat provider remains local.
 Hosted or write Team retries return to the owning Team assignment for review.
 Ordinary failed starts display their actionable error. Team evidence cannot be
 retargeted through the generic current-tenant retry button.
+
+(2026-12-05) A registry agent that reads a log asks Graph for a time window: the `hoursAgo` template filter turns a number of hours into a Graph datetime, and `sign-in-failure-explainer` uses it with a `windowHours` setting. An Agent Team run gives its agent the task in two parts: `task.directive`, fixed host text the prompt follows, and `task.subject`, the finding's title, which stays fenced. Agents that use either need `minAppVersion: 0.8.2`.
 
 Report templates may use `boundedJson(maxChars)` on an array to supply whole records
 within an explicit character budget. Its JSON envelope identifies total, included

@@ -1,7 +1,7 @@
 # Sign-in failure explainer
 
-Read-only investigator. Pulls the last 200 sign-in failures, groups
-them by error code, app, user, client app, Conditional Access status,
+Read-only investigator. Reads the sign-in failures of the last 24
+hours (the window is a setting), groups them by error code, app, user, client app, Conditional Access status,
 and sign-in risk signals, then asks the LLM to cluster them by likely
 root cause with a triage suggestion per cluster.
 
@@ -36,8 +36,10 @@ clusters.
 
 ## Caveats
 
-- Window is the last 200 failures (the Graph `signIns` endpoint
-  doesn't honour a clean time-window filter, so we cap by count).
+- The window is the `windowHours` setting, 24 by default. The query
+  asks Graph for failures created since then, so a busy tenant is not
+  read back to the start of its retained log. Entra keeps sign-in logs
+  for 7 to 30 days, depending on the license.
 - The LLM is conservative about claiming compromise. If you suspect
   account compromise, also run `risky-sign-in-triage`, which reads
   Entra risky-user records from Identity Protection.

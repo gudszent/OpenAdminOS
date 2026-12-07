@@ -13,15 +13,15 @@ Investigates evidence handed to an Agent Team persona without collecting tenant 
 | Field | Value |
 | --- | --- |
 | Agent ID | `team-evidence-review` |
-| Version | `1.0.1` |
+| Version | `1.1.0` |
 | Mode | `read` |
 | Tier | `agent` |
 | Category | `compliance` |
 | Required Entra tier | `free` |
 | Preferred model | `not pinned` |
-| Minimum app version | `0.6.3` |
+| Minimum app version | `0.8.2-nightly.20261205165905` |
 | Author | OpenAdminOS · verified |
-| Last changed | 2026-11-04 · `0b571ddb` |
+| Last changed | 2026-12-05 · `795e8386` |
 
 ## Execution
 

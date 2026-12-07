@@ -88,6 +88,17 @@ const FILTERS: Record<string, TemplateFilter> = {
     if (Array.isArray(value)) return value.join(sep);
     return value;
   },
+  // The instant that many hours before now, as Graph writes a datetime in
+  // a $filter (2026-12-04T13:00:00Z), so a log read can ask for a window
+  // instead of every retained entry.
+  hoursAgo(value) {
+    const hours = typeof value === "string" && value.trim() !== "" ? Number(value) : value;
+    // Ten years is past any log retention, and keeps the date one JavaScript can represent.
+    if (typeof hours !== "number" || !Number.isFinite(hours) || hours <= 0 || hours > 87_600) {
+      throw new Error("hoursAgo requires a number of hours above zero and at most 87,600 (ten years).");
+    }
+    return new Date(Date.now() - hours * 3_600_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  },
   upper(value) {
     return typeof value === "string" ? value.toUpperCase() : value;
   },
@@ -247,11 +258,12 @@ export function renderPromptTemplate(input: string, ctx: TemplateContext): strin
     const path = parseExpression(expr).path;
     const text = typeof value === "string" ? value : JSON.stringify(value) ?? "";
     if (value === undefined || value === null || typeof value === "number" || typeof value === "boolean") return text;
-    // Saved settings and admin-approved standing instructions stay trusted. Pipeline
-    // outputs, map bindings and task evidence can contain tenant-authored text.
+    // Saved settings, admin-approved standing instructions and the host's own task
+    // directive stay trusted. Pipeline outputs, map bindings, the task's subject and
+    // its evidence can contain tenant-authored text.
     const root = path.split(".")[0]!;
     if (ctx[PROMPT_INSTRUCTION_ROOTS]?.[root] === ctx[root] &&
-      /^(?:settings\.|descriptor\.|ctx\.|task\.instructions$)/.test(path)) return text;
+      /^(?:settings\.|descriptor\.|ctx\.|task\.(?:instructions|directive)$)/.test(path)) return text;
     return fenceTenantData(text, `template:${path}`);
   });
 }

@@ -4,7 +4,7 @@ import { readRedactionPreferences, resolveRedactionSettings, type RedactionPrefe
 import { redactSupportSecrets } from "./support-issue-format.js";
 import type { ChatDateTimeLocale } from "../src/shared/chat-date-time.js";
 import { activeModelProvider, isOnDeviceModel, providerForModel } from "@openadminos/agent-sdk";
-import { OfficeService } from "./office.js";
+import { officeModelPrompt, OfficeService } from "./office.js";
 import { describeNetworkFailure, timeoutWhenAborted, type ProxyResolver } from "./network-failure.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -78,7 +78,6 @@ import {
   probeSubscribedSkus,
   SubscribedSkusProbeError,
   findConnectorFactory,
-  fenceTenantData,
   withTenantDataInstructions,
   withTenantDataOutputFilter,
   wrapConnector,
@@ -2347,7 +2346,7 @@ export class AppStateStore {
           "The assigned provider did not answer within one minute. Check its status and try again.",
           this.tenantLifecycle.signal(p.tenantId),
         );
-        const prompt = `Admin question: ${question}\n\n${fenceTenantData({tenantId:p.tenantId,evidence:context.evidence,conversation:context.conversation}, "office:context")}`;
+        const prompt = officeModelPrompt(question, context, planning === true);
         // A planning reply is JSON, not an answer; only answers get the promise nudge.
         return planning ? once(prompt) : completeWithPromiseNudge(once, prompt);
       },
@@ -6114,14 +6113,15 @@ export class AppStateStore {
         throw new Error("Nova's tenant or provider changed. Start a new conversation.");
     };
     await check();
-    const { novaCommandInstructions } = await import("../src/shared/nova-command.js");
+    const { novaCommandInstructions, NovaCommandBudgetError } = await import("../src/shared/nova-command.js");
     const budget = options.scope.providerId === "apple-foundation" ? 3000 : 12000;
     const agents = context.agents.slice();
     const encode = () => JSON.stringify({ currentRequest: text, ...(context.previousRequest ? { previousRequest: context.previousRequest } : {}), agents });
     let prompt = encode();
     while (agents.length && Buffer.byteLength(novaCommandInstructions + prompt, "utf8") > budget) { agents.pop(); prompt = encode(); }
     if (Buffer.byteLength(novaCommandInstructions + prompt, "utf8") > budget)
-      throw new Error("This command exceeds the reasoning model's input budget. Repeat it as one shorter request.");
+      // When the fixed instructions with an empty request are over the budget, no wording fits.
+      throw new NovaCommandBudgetError(Buffer.byteLength(novaCommandInstructions + JSON.stringify({ currentRequest: "", agents: [] }), "utf8") <= budget);
     const llm = await this.buildLlm(options.scope.providerId, options.scope.model, undefined, {
       tenantIds: options.scope.tenantId ? [options.scope.tenantId] : [],
       ...(options.scope.sessionId ? { sessionKey: `nova:${options.scope.sessionId}` } : {}),

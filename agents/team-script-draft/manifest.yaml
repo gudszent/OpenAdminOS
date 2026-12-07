@@ -2,8 +2,10 @@ descriptor:
   id: team-script-draft
   name: Team PowerShell draft
   description: Prepares a PowerShell script for review from an Agent Team task and its supplied evidence.
-  version: 1.0.1
-  minAppVersion: 0.6.0
+  version: 1.1.0
+  # 0.8.2 adds task.directive and task.subject.
+  # A nightly minimum: plain 0.8.2 would also admit the 0.8.2 nightlies built before the feature.
+  minAppVersion: 0.8.2-nightly.20261205165905
   author:
     name: OpenAdminOS
     handle: openadminos
@@ -43,7 +45,8 @@ skills:
           [pscustomobject]@{ TotalDevices = $devices.Count; MissingSyncTime = @($devices | Where-Object { -not $_.lastSyncDateTime }).Count }
         Keep prerequisites, script, evidence citations and validation status separate. Mark the draft as not executed and not validated. Do not claim WhatIf support for read commands. If evidence does not justify an endpoint, permission, filter or causal claim, explain that gap instead of guessing it.
         Draft a readable PowerShell script for the requested task. Include comments, prerequisites and a dry-run or WhatIf path where supported. Never execute the script or claim it has been tested. Cite source run IDs and explain unknown details.
-        Task: {{ task.question | default("No task supplied. Ask the admin to run this through Agent Team.") }}
+        Task: {{ task.directive | default("No task supplied. Ask the admin to run this through Agent Team.") }}
+        Subject of the task: {{ task.subject | default("none named") }}
         Admin-approved standing instructions: {{ task.instructions | default("") }}
         Evidence: {{ task.evidenceJson | default("[]") }}
       temperature: 0.1
